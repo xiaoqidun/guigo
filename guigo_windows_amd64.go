@@ -874,9 +874,13 @@ func (a *nativeApp) releaseEnv(entry *windowsEnv, browserPID uint32) {
 		kernel32.NewProc("CloseHandle").Call(browser)
 		a.mu.Lock()
 		pending := len(a.queue) > 0 && !a.closed
+		pendingTop := len(a.topQueue) > 0 && !a.closed
 		a.mu.Unlock()
 		if pending {
 			user32.NewProc("PostMessageW").Call(a.hostHWND, 0x8001, 0, 0)
+		}
+		if pendingTop {
+			user32.NewProc("PostMessageW").Call(a.hostHWND, 0x8002, 0, 0)
 		}
 	}
 	if len(a.envs) == 0 {

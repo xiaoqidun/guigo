@@ -19,7 +19,9 @@ package guigo
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"unsafe"
 
@@ -395,6 +397,11 @@ func loadGTK() error {
 func loadWebKit(path string) error {
 	if err := loadGTK(); err != nil {
 		return err
+	}
+	if strings.Contains(path, "/") {
+		if abs, err := filepath.Abs(path); err == nil {
+			path = abs
+		}
 	}
 	linuxLoadMu.Lock()
 	defer linuxLoadMu.Unlock()
