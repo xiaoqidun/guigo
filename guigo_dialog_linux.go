@@ -29,8 +29,9 @@ import (
 // linuxDialogIDs 为原生异步对话框分配进程级递增标识
 var linuxDialogIDs atomic.Uint64
 
-// linuxDialog 保存异步对话框状态
+// linuxDialog 保存异步对话框状态及所属窗口
 type linuxDialog struct {
+	owner          *nativeWindow
 	object, cancel uintptr
 	mode           int
 	ctx            context.Context
@@ -47,11 +48,11 @@ type linuxDialogResult struct {
 // linuxDialogFinished 完成原生异步对话框并读取本地路径
 // 入参: object 对话框对象, result 异步结果, id 对话框标识
 func linuxDialogFinished(object, result, id uintptr) {
-	n := active.Load()
-	if n == nil {
+	a := activeApp.Load()
+	if a == nil {
 		return
 	}
-	dialog := n.dialogsPending[id]
+	dialog := a.dialogsPending[id]
 	if dialog == nil || dialog.object != object {
 		return
 	}
@@ -71,45 +72,45 @@ func linuxDialogFinished(object, result, id uintptr) {
 		if nativeErr != nil {
 			domain := nativeErr.Domain
 			code := nativeErr.Code
-			canceled = domain == gtk.DialogErrorQuark() && (code == 1 || code == 2) || domain == gtk.IOErrorQuark() && code == 19
+			canceled = domain == gtk.DialogErrorQuark() && (code == 1 || code == 2) || domain == glib.IOErrorQuark() && code == 19
 		}
 		err := nativeError(nativeErr)
 		if dialog.ctx.Err() != nil {
 			err = dialog.ctx.Err()
-		} else if n.ctx.Err() != nil {
+		} else if a.ctx.Err() != nil || dialog.owner != nil && dialog.owner.isClosed() {
 			err = ErrClosed
 		} else if err == nil || canceled {
 			err = ErrCanceled
 		}
-		n.finishDialog(id, nil, err)
+		a.finishDialog(id, nil, err)
 		return
 	}
-	defer gtk.Unref(value)
+	defer glib.Unref(value)
 	if err := dialog.ctx.Err(); err != nil {
-		n.finishDialog(id, nil, err)
+		a.finishDialog(id, nil, err)
 		return
 	}
-	if n.ctx.Err() != nil {
-		n.finishDialog(id, nil, ErrClosed)
+	if a.ctx.Err() != nil || dialog.owner != nil && dialog.owner.isClosed() {
+		a.finishDialog(id, nil, ErrClosed)
 		return
 	}
 	var paths []string
 	var err error
 	appendFile := func(file uintptr) {
-		path := gtk.FilePath(file)
+		path := glib.FilePath(file)
 		if path == nil {
 			err = errors.New("selected file has no local path")
 			return
 		}
 		paths = append(paths, nativeString(path))
-		gtk.Free(unsafe.Pointer(path))
+		glib.Free(unsafe.Pointer(path))
 	}
 	if dialog.mode == 3 {
-		count := gtk.ListCount(value)
+		count := glib.ListCount(value)
 		for i := uint32(0); i < count && err == nil; i++ {
-			file := gtk.ListItem(value, i)
+			file := glib.ListItem(value, i)
 			appendFile(file)
-			gtk.Unref(file)
+			glib.Unref(file)
 		}
 	} else {
 		appendFile(value)
@@ -119,7 +120,7 @@ func linuxDialogFinished(object, result, id uintptr) {
 	} else if len(paths) == 0 {
 		err = ErrCanceled
 	}
-	n.finishDialog(id, paths, err)
+	a.finishDialog(id, paths, err)
 }
 
 // linuxExistingDir 沿路径向上查找首个存在的目录
@@ -150,89 +151,93 @@ func linuxFilterSuffix(pattern string) (string, bool) {
 	return suffix, true
 }
 
-// dialog 选择单个文件或目录
-// 入参: ctx 调用上下文, o 对话框选项, mode 对话框类型
+// dialog 在应用原生主线程运行单结果原生对话框，按需懒加载GTK4
+// 入参: ctx 调用上下文, owner 所属窗口, o 对话框选项, mode 对话框类型
 // 返回: string 文件路径, error 对话框错误
-func (n *nativeWindow) dialog(ctx context.Context, o DialogOptions, mode int) (string, error) {
-	paths, err := n.dialogs(ctx, o, mode)
+func (a *nativeApp) dialog(ctx context.Context, owner *nativeWindow, o DialogOptions, mode int) (string, error) {
+	paths, err := a.dialogs(ctx, owner, o, mode)
 	if err != nil {
 		return "", err
 	}
 	return paths[0], nil
 }
 
-// dialogs 在GTK线程显示异步文件对话框，限制单窗口并发并响应上下文取消
-// 入参: ctx 调用上下文, o 对话框选项, mode 对话框类型
+// dialogs 在原生主线程按需加载GTK4并显示异步文件对话框，同时限制单一活动对话框并响应上下文与关闭
+// 入参: ctx 调用上下文, owner 所属窗口, o 对话框选项, mode 对话框类型
 // 返回: []string 文件路径, error 对话框错误
-func (n *nativeWindow) dialogs(ctx context.Context, o DialogOptions, mode int) ([]string, error) {
-	if n.isClosed() || n.ctx.Err() != nil {
+func (a *nativeApp) dialogs(ctx context.Context, owner *nativeWindow, o DialogOptions, mode int) ([]string, error) {
+	if a.isClosed() || a.ctx.Err() != nil || owner != nil && owner.isClosed() {
 		return nil, ErrClosed
 	}
 	result := make(chan linuxDialogResult, 1)
-	err := n.enqueueCleanup(func() {
+	err := a.enqueueCleanup(func() {
 		if err := ctx.Err(); err != nil {
 			result <- linuxDialogResult{err: err}
 			return
 		}
-		if n.ctx.Err() != nil {
+		if a.ctx.Err() != nil || owner != nil && owner.isClosed() {
 			result <- linuxDialogResult{err: ErrClosed}
 			return
 		}
-		if len(n.dialogsPending) > 0 {
+		if len(a.dialogsPending) > 0 {
 			result <- linuxDialogResult{err: ErrDialogBusy}
 			return
 		}
+		if err := a.ensureGTK(); err != nil {
+			result <- linuxDialogResult{err: err}
+			return
+		}
 		id := uintptr(linuxDialogIDs.Add(1))
-		dialog := &linuxDialog{object: gtk.DialogNew(), cancel: gtk.CancelNew(), mode: mode, ctx: ctx, result: result}
+		dialog := &linuxDialog{owner: owner, object: gtk.DialogNew(), cancel: glib.CancelNew(), mode: mode, ctx: ctx, result: result}
 		dialog.stop = context.AfterFunc(ctx, func() {
-			_ = n.enqueue(func() {
-				if activeDialog := n.dialogsPending[id]; activeDialog == dialog {
-					gtk.Cancel(activeDialog.cancel)
+			_ = a.enqueue(func() {
+				if activeDialog := a.dialogsPending[id]; activeDialog == dialog {
+					glib.Cancel(activeDialog.cancel)
 				}
 			})
 		})
-		n.dialogsPending[id] = dialog
-		gtk.DialogModal(dialog.object, 1)
+		a.dialogsPending[id] = dialog
+		gtk.DialogModal(dialog.object, linuxBool(owner != nil))
 		if o.Title != "" {
 			gtk.DialogTitle(dialog.object, o.Title)
 		}
 		if o.DefaultPath != "" {
 			path, err := filepath.Abs(o.DefaultPath)
 			if err != nil {
-				n.finishDialog(id, nil, err)
+				a.finishDialog(id, nil, err)
 				return
 			}
 			info, statErr := os.Stat(path)
 			if mode == 2 {
 				if dir := linuxExistingDir(path); dir != "" {
-					folder := gtk.FileNew(dir)
+					folder := glib.FileNew(dir)
 					gtk.DialogFolder(dialog.object, folder)
-					gtk.Unref(folder)
+					glib.Unref(folder)
 				}
 			} else if statErr == nil && info.IsDir() {
-				folder := gtk.FileNew(path)
+				folder := glib.FileNew(path)
 				gtk.DialogFolder(dialog.object, folder)
-				gtk.Unref(folder)
+				glib.Unref(folder)
 			} else if mode == 1 {
 				if dir := linuxExistingDir(filepath.Dir(path)); dir != "" {
-					parent := gtk.FileNew(dir)
+					parent := glib.FileNew(dir)
 					gtk.DialogFolder(dialog.object, parent)
-					gtk.Unref(parent)
+					glib.Unref(parent)
 				}
 				if o.DefaultName == "" {
 					gtk.DialogName(dialog.object, filepath.Base(path))
 				}
 			} else {
-				file := gtk.FileNew(path)
+				file := glib.FileNew(path)
 				gtk.DialogFile(dialog.object, file)
-				gtk.Unref(file)
+				glib.Unref(file)
 			}
 		}
 		if o.DefaultName != "" && mode != 2 {
 			gtk.DialogName(dialog.object, o.DefaultName)
 		}
 		if len(o.Filters) > 0 && mode != 2 {
-			list := gtk.ListNew(gtk.FilterType())
+			list := glib.ListNew(gtk.FilterType())
 			var firstFilter uintptr
 			for _, f := range o.Filters {
 				filter := gtk.FilterNew()
@@ -249,24 +254,24 @@ func (n *nativeWindow) dialogs(ctx context.Context, o DialogOptions, mode int) (
 					added++
 				}
 				if added == 0 {
-					gtk.Unref(filter)
+					glib.Unref(filter)
 					continue
 				}
 				if f.Name != "" {
 					gtk.FilterName(filter, f.Name)
 				}
-				gtk.ListAppend(list, filter)
+				glib.ListAppend(list, filter)
 				if firstFilter == 0 {
-					firstFilter = gtk.Ref(filter)
+					firstFilter = glib.Ref(filter)
 				}
-				gtk.Unref(filter)
+				glib.Unref(filter)
 			}
 			if firstFilter != 0 {
 				gtk.DialogFilters(dialog.object, list)
 				gtk.DialogDefaultFilter(dialog.object, firstFilter)
-				gtk.Unref(firstFilter)
+				glib.Unref(firstFilter)
 			}
-			gtk.Unref(list)
+			glib.Unref(list)
 		}
 		launch := gtk.DialogOpen
 		switch mode {
@@ -278,52 +283,76 @@ func (n *nativeWindow) dialogs(ctx context.Context, o DialogOptions, mode int) (
 			launch = gtk.DialogMultiple
 		}
 		if err := ctx.Err(); err != nil {
-			n.finishDialog(id, nil, err)
+			a.finishDialog(id, nil, err)
 			return
 		}
-		if n.ctx.Err() != nil {
-			n.finishDialog(id, nil, ErrClosed)
+		if a.ctx.Err() != nil || owner != nil && owner.isClosed() {
+			a.finishDialog(id, nil, ErrClosed)
 			return
 		}
-		launch(dialog.object, n.window, dialog.cancel, linuxCallbacks.dialog, id)
+		var parentWindow uintptr
+		if owner != nil {
+			parentWindow = owner.window
+		}
+		launch(dialog.object, parentWindow, dialog.cancel, linuxCallbacks.dialog, id)
 	}, func() { result <- linuxDialogResult{err: ErrClosed} })
 	if err != nil {
 		return nil, err
+	}
+	var ownerDone <-chan struct{}
+	if owner != nil {
+		ownerDone = owner.done
 	}
 	select {
 	case value := <-result:
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if n.ctx.Err() != nil {
+		if a.ctx.Err() != nil || owner != nil && owner.isClosed() {
 			return nil, ErrClosed
 		}
 		return value.paths, value.err
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case <-n.done:
+	case <-ownerDone:
+		return nil, ErrClosed
+	case <-a.done:
 		return nil, ErrClosed
 	}
 }
 
 // finishDialog 回收对话框资源并通知等待方
 // 入参: id 对话框标识, paths 选择路径, err 完成错误
-func (n *nativeWindow) finishDialog(id uintptr, paths []string, err error) {
-	dialog := n.dialogsPending[id]
+func (a *nativeApp) finishDialog(id uintptr, paths []string, err error) {
+	dialog := a.dialogsPending[id]
 	if dialog == nil {
 		return
 	}
-	delete(n.dialogsPending, id)
+	delete(a.dialogsPending, id)
 	if dialog.stop != nil {
 		dialog.stop()
 	}
-	gtk.Unref(dialog.object)
-	gtk.Unref(dialog.cancel)
+	glib.Unref(dialog.object)
+	glib.Unref(dialog.cancel)
 	select {
 	case dialog.result <- linuxDialogResult{paths: paths, err: err}:
 	default:
 	}
-	if n.closed && len(n.dialogsPending) == 0 {
-		n.shutdown()
+	if a.closed && len(a.dialogsPending) == 0 {
+		a.shutdown()
 	}
+}
+
+// dialog 选择依附当前窗口的单个文件或目录
+// 入参: ctx 调用上下文, o 对话框选项, mode 对话框类型
+// 返回: string 文件路径, error 对话框错误
+func (n *nativeWindow) dialog(ctx context.Context, o DialogOptions, mode int) (string, error) {
+	return n.app.dialog(ctx, n, o, mode)
+}
+
+// dialogs 选择依附当前窗口的多个文件
+// 入参: ctx 调用上下文, o 对话框选项, mode 对话框类型
+// 返回: []string 文件路径, error 对话框错误
+func (n *nativeWindow) dialogs(ctx context.Context, o DialogOptions, mode int) ([]string, error) {
+	return n.app.dialogs(ctx, n, o, mode)
 }

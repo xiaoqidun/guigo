@@ -300,16 +300,10 @@ func queryWindowsPrinter(o PrintOptions) (PrinterProfile, error) {
 	return p, nil
 }
 
-// listPrinters 在后台执行队列枚举并及时响应上下文取消和窗口关闭
+// listPrinters 在后台执行队列枚举并及时响应上下文取消
 // 入参: ctx 查询上下文
 // 返回: []PrinterInfo 系统打印队列, error 查询或取消错误
-func (n *nativeWindow) listPrinters(ctx context.Context) ([]PrinterInfo, error) {
-	n.mu.Lock()
-	closed := n.closed
-	n.mu.Unlock()
-	if closed {
-		return nil, ErrClosed
-	}
+func listPrinters(ctx context.Context) ([]PrinterInfo, error) {
 	type response struct {
 		printers []PrinterInfo
 		err      error
@@ -324,24 +318,19 @@ func (n *nativeWindow) listPrinters(ctx context.Context) ([]PrinterInfo, error) 
 		if r.err != nil {
 			return nil, r.err
 		}
-		return r.printers, ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return r.printers, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case <-n.done:
-		return nil, ErrClosed
 	}
 }
 
-// queryPrinter 在后台执行设备能力查询并及时响应上下文取消和窗口关闭
+// queryPrinter 在后台执行设备能力查询并及时响应上下文取消
 // 入参: ctx 查询上下文, o 待核对设备设置
 // 返回: PrinterProfile 设备能力及当前纸面, error 配置、查询或取消错误
-func (n *nativeWindow) queryPrinter(ctx context.Context, o PrintOptions) (PrinterProfile, error) {
-	n.mu.Lock()
-	closed := n.closed
-	n.mu.Unlock()
-	if closed {
-		return PrinterProfile{}, ErrClosed
-	}
+func queryPrinter(ctx context.Context, o PrintOptions) (PrinterProfile, error) {
 	type response struct {
 		profile PrinterProfile
 		err     error
@@ -356,21 +345,32 @@ func (n *nativeWindow) queryPrinter(ctx context.Context, o PrintOptions) (Printe
 		if r.err != nil {
 			return PrinterProfile{}, r.err
 		}
-		return r.profile, ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return PrinterProfile{}, err
+		}
+		return r.profile, nil
 	case <-ctx.Done():
 		return PrinterProfile{}, ctx.Err()
-	case <-n.done:
-		return PrinterProfile{}, ErrClosed
 	}
 }
 
-// showPrinterProperties 在STA最外层消息循环打开系统设备属性
-// 入参: ctx 调用上下文, name 系统队列名称
+// showPrinterProperties 在应用STA最外层消息循环打开系统设备属性，owner为空时独立弹出
+// 入参: ctx 调用上下文, owner 所属窗口, name 系统队列名称
 // 返回: error 不支持、取消或属性窗口错误
-func (n *nativeWindow) showPrinterProperties(ctx context.Context, name string) error {
-	return n.invokeTop(ctx, func() error {
-		if n.closed || n.quitting || n.ctx.Err() != nil {
+func (a *nativeApp) showPrinterProperties(ctx context.Context, owner *nativeWindow, name string) error {
+	if owner != nil && owner.isClosed() {
+		return ErrClosed
+	}
+	return a.invokeTop(ctx, func() error {
+		if a.closed || a.quitting || a.ctx.Err() != nil {
 			return ErrClosed
+		}
+		var ownerHWND uintptr
+		if owner != nil {
+			if owner.isClosed() || owner.ctx.Err() != nil {
+				return ErrClosed
+			}
+			ownerHWND = owner.hwnd
 		}
 		if err := ctx.Err(); err != nil {
 			return err
@@ -381,9 +381,9 @@ func (n *nativeWindow) showPrinterProperties(ctx context.Context, name string) e
 			return wrapPrinterError(name, err)
 		}
 		defer winspool.NewProc("ClosePrinter").Call(printer)
-		n.modalActive++
-		defer n.leaveModal()
-		ok, _, err = winspool.NewProc("PrinterProperties").Call(n.hwnd, printer)
+		a.modalActive++
+		defer a.leaveModal()
+		ok, _, err = winspool.NewProc("PrinterProperties").Call(ownerHWND, printer)
 		if ok == 0 {
 			if errors.Is(err, syscall.Errno(0)) || errors.Is(err, syscall.Errno(1223)) {
 				return ErrCanceled
@@ -392,4 +392,11 @@ func (n *nativeWindow) showPrinterProperties(ctx context.Context, name string) e
 		}
 		return ctx.Err()
 	})
+}
+
+// showPrinterProperties 打开依附当前窗口的系统设备属性
+// 入参: ctx 调用上下文, name 系统队列名称
+// 返回: error 不支持、取消或属性窗口错误
+func (n *nativeWindow) showPrinterProperties(ctx context.Context, name string) error {
+	return n.app.showPrinterProperties(ctx, n, name)
 }

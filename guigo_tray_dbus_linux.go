@@ -141,7 +141,7 @@ func trayCancellable(ctx context.Context) (uintptr, func()) {
 	if ctx.Done() == nil {
 		return 0, func() {}
 	}
-	cancel := gtk.CancelNew()
+	cancel := glib.CancelNew()
 	if cancel == 0 {
 		return 0, func() {}
 	}
@@ -150,7 +150,7 @@ func trayCancellable(ctx context.Context) (uintptr, func()) {
 	stop := context.AfterFunc(ctx, func() {
 		mu.Lock()
 		if !released {
-			gtk.Cancel(cancel)
+			glib.Cancel(cancel)
 		}
 		mu.Unlock()
 	})
@@ -159,7 +159,7 @@ func trayCancellable(ctx context.Context) (uintptr, func()) {
 		mu.Lock()
 		released = true
 		mu.Unlock()
-		gtk.Unref(cancel)
+		glib.Unref(cancel)
 	}
 }
 
@@ -281,7 +281,7 @@ func trayConnection(ctx context.Context) (uintptr, error) {
 		}
 		return 0, nativeError(failure)
 	}
-	defer gtk.Free(unsafe.Pointer(address))
+	defer glib.Free(unsafe.Pointer(address))
 	connection := gdbus.Connect(nativeString(address), 9, 0, cancel, &failure)
 	if connection == 0 {
 		if ctx.Err() != nil {

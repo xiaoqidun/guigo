@@ -40,13 +40,14 @@ const (
 	maxPendingEvents = 1024
 )
 
-// Win32与COM延迟加载库、当前宿主状态及原生回调入口
+// Win32与COM延迟加载库、当前应用宿主状态及原生回调入口
 var (
 	user32        = windows.NewLazySystemDLL("user32.dll")
 	ole32         = windows.NewLazySystemDLL("ole32.dll")
 	shell32       = windows.NewLazySystemDLL("shell32.dll")
 	kernel32      = windows.NewLazySystemDLL("kernel32.dll")
-	active        atomic.Pointer[nativeWindow]
+	activeApp     atomic.Pointer[nativeApp]
+	hostCallback  = syscall.NewCallback(hostWindowProc)
 	wndCallback   = syscall.NewCallback(windowProc)
 	callbackTable = [4]uintptr{
 		syscall.NewCallback(callbackQuery),
@@ -122,29 +123,78 @@ type comCallback struct {
 	pin      runtime.Pinner
 }
 
-// comObject 保存COM接口的虚函数表指针
+// comObject 表示COM接口指针
 type comObject struct {
 	table *uintptr
 }
 
-// eventToken 保存WebView2事件注销索引和登记令牌
+// eventToken 保存WebView2事件注销信息
 type eventToken struct {
 	removeIndex int
 	token       int64
 }
 
-// nativeWindow 保存STA线程拥有的原生对象
+// windowsEnvKey 标识可跨窗口复用的WebView2浏览器环境
+type windowsEnvKey struct {
+	libraryPath string
+	userDataDir string
+}
+
+// windowsEnv 保存按引用计数共享的WebView2环境及其等待队列
+type windowsEnv struct {
+	key      windowsEnvKey
+	env      *comObject
+	refs     int
+	creating bool
+	waiters  []func(*windowsEnv, error)
+}
+
+// nativeApp 保存Windows应用级STA事件循环宿主、托盘、对话框与多窗口状态
+type nativeApp struct {
+	options           AppOptions
+	iconData          []byte
+	ctx               context.Context
+	cancel            context.CancelFunc
+	done              chan struct{}
+	threadID          uint32
+	dpi               uint32
+	instanceHandle    uintptr
+	hostHWND          uintptr
+	windowClassAtom   uintptr
+	contentClassAtom  uintptr
+	titleClassAtom    uintptr
+	mu                sync.Mutex
+	queue             []queuedCall
+	topQueue          []func()
+	windows           map[uintptr]*nativeWindow
+	dragWindows       map[uintptr]*nativeWindow
+	trays             map[uint32]*windowsTray
+	nextTrayID        uint32
+	activeTrayMenu    *windowsTray
+	activeDialog      *comObject
+	activeDialogOwner uintptr
+	dialogActive      atomic.Bool
+	modalActive       int
+	quitAfterModal    bool
+	pumpingExit       bool
+	envs              map[windowsEnvKey]*windowsEnv
+	readyWG           sync.WaitGroup
+	closeWG           sync.WaitGroup
+	onCloseReady      atomic.Bool
+	quitting          bool
+	closed            bool
+	err               error
+}
+
+// nativeWindow 保存单个Windows窗口及WebView2运行状态
 type nativeWindow struct {
-	options          Options
-	title            string
+	app              *nativeApp
+	handle           *Window
+	options          WindowOptions
 	bridgeToken      string
-	threadID         uint32
-	mu               sync.Mutex
 	ctx              context.Context
 	cancel           context.CancelFunc
 	done             chan struct{}
-	queue            []queuedCall
-	topQueue         []func()
 	hwnd             uintptr
 	contentWindow    uintptr
 	dragWindow       uintptr
@@ -153,25 +203,16 @@ type nativeWindow struct {
 	titleBarDPI      uint32
 	titleBarEvents   chan TitleBarInfo
 	titleBarWG       sync.WaitGroup
-	readyWG          sync.WaitGroup
 	titleBarReady    bool
 	titleBarPending  bool
 	titleBarLayout   bool
 	dpi              uint32
 	iconData         []byte
 	icons            [2]uintptr
-	trays            map[uint32]*windowsTray
-	nextTrayID       uint32
-	activeTrayMenu   *windowsTray
-	environment      *comObject
+	envEntry         *windowsEnv
 	controller       *comObject
 	webview          *comObject
-	activeDialog     *comObject
-	dialogActive     atomic.Bool
 	titleMenuPending atomic.Bool
-	modalActive      int
-	quitAfterModal   bool
-	quitting         bool
 	printActive      bool
 	callbacks        []*comCallback
 	eventTokens      []eventToken
@@ -183,7 +224,6 @@ type nativeWindow struct {
 	resources        map[*comObject]resourceRequest
 	temporary        temporaryDirectory
 	initializing     bool
-	onCloseReady     atomic.Bool
 	initialLoaded    bool
 	contentCommitted bool
 	ready            bool
@@ -192,8 +232,10 @@ type nativeWindow struct {
 	closing          bool
 	closePending     bool
 	closeRequested   bool
-	closed           bool
-	err              error
+	closed           atomic.Bool
+	initState        atomic.Int32
+	initDone         chan error
+	initOnce         sync.Once
 }
 
 // queuedCall 保存主线程操作及关闭时的资源回收操作
@@ -456,24 +498,38 @@ func buildWindowsBridgeScript(token string, dropEnabled bool) string {
 	}, "\n")
 }
 
-// run 创建窗口和WebView2并处理原生消息
-// 入参: parent 运行上下文, o 宿主选项
+// runApp 启动Windows应用级STA事件循环宿主，不预先加载WebView2运行时
+// 入参: parent 运行上下文, o 应用选项
 // 返回: error 启动或运行错误
-func run(parent context.Context, o Options) error {
-	n := &nativeWindow{options: o, title: o.Title, bridgeToken: rand.Text(), done: make(chan struct{})}
-	if !active.CompareAndSwap(nil, n) {
+func runApp(parent context.Context, o AppOptions) error {
+	a := &nativeApp{
+		options:     o,
+		done:        make(chan struct{}),
+		windows:     make(map[uintptr]*nativeWindow),
+		dragWindows: make(map[uintptr]*nativeWindow),
+		envs:        make(map[windowsEnvKey]*windowsEnv),
+	}
+	if !activeApp.CompareAndSwap(nil, a) {
 		return ErrAlreadyRunning
 	}
 	defer func() {
-		if n.onCloseReady.Load() && o.OnClose != nil {
+		if a.onCloseReady.Load() && o.OnClose != nil {
 			o.OnClose()
 		}
 	}()
-	defer active.Store(nil)
+	defer activeApp.Store(nil)
+	if err := parent.Err(); err != nil {
+		return err
+	}
+	iconBytes, err := iconData(o.Icon, o.IconPath)
+	if err != nil {
+		return err
+	}
+	a.iconData = iconBytes
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	tid, _, _ := kernel32.NewProc("GetCurrentThreadId").Call()
-	n.threadID = uint32(tid)
+	a.threadID = uint32(tid)
 	defer func() {
 		var msg message
 		for {
@@ -490,25 +546,19 @@ func run(parent context.Context, o Options) error {
 		}
 		defer proc.Call(old)
 	}
-	n.dpi = 96
+	a.dpi = 96
 	if proc := user32.NewProc("GetDpiForSystem"); proc.Find() == nil {
 		dpi, _, _ := proc.Call()
 		if dpi != 0 {
-			n.dpi = uint32(dpi)
+			a.dpi = uint32(dpi)
 		}
 	}
-	n.ctx, n.cancel = context.WithCancel(parent)
-	defer n.temporary.close()
+	a.ctx, a.cancel = context.WithCancel(parent)
 	defer func() {
-		n.cancel()
-		n.readyWG.Wait()
-		n.titleBarWG.Wait()
+		a.cancel()
+		a.readyWG.Wait()
+		a.closeWG.Wait()
 	}()
-	if o.OnTitleBarChanged != nil {
-		n.titleBarEvents = make(chan TitleBarInfo, 1)
-		n.titleBarWG.Add(1)
-		go n.deliverTitleBarChanges()
-	}
 	hr, _, _ := ole32.NewProc("CoInitializeEx").Call(0, 2)
 	if err := hresult(hr); err != nil {
 		return err
@@ -520,128 +570,489 @@ func run(parent context.Context, o Options) error {
 	if err := parent.Err(); err != nil {
 		return err
 	}
-	dll, runtimeType, err := loadRuntime(o.LibraryPath)
-	if err != nil {
-		return err
+	a.instanceHandle, _, _ = kernel32.NewProc("GetModuleHandleW").Call(0)
+	hostClassName := wide("GUIGo.App.Host")
+	hostClass := windowClass{Proc: hostCallback, Instance: a.instanceHandle, Name: hostClassName}
+	hostClass.Size = uint32(unsafe.Sizeof(hostClass))
+	hostAtom, _, e := user32.NewProc("RegisterClassExW").Call(uintptr(unsafe.Pointer(&hostClass)))
+	if hostAtom == 0 && e != syscall.Errno(1410) {
+		return e
 	}
-	create, err := dll.FindProc("CreateWebViewEnvironmentWithOptionsInternal")
-	if err != nil {
-		return fmt.Errorf("%w: %w", ErrRuntimeUnavailable, err)
+	if hostAtom != 0 {
+		defer func() { user32.NewProc("UnregisterClassW").Call(hostAtom, a.instanceHandle) }()
 	}
-	if o.UserDataDir == "" {
-		o.UserDataDir, err = DefaultUserDataDir(o.AppID)
-		if err != nil {
-			return err
+	a.hostHWND, _, e = user32.NewProc("CreateWindowExW").Call(0, uintptr(unsafe.Pointer(hostClassName)), 0, 0, 0, 0, 0, 0, 0, 0, a.instanceHandle, 0)
+	runtime.KeepAlive(hostClassName)
+	if a.hostHWND == 0 {
+		return e
+	}
+	if o.Instance != nil {
+		if entry, ok := o.Instance.listener.(*windowInstance); ok {
+			entry.attachApp(a)
+			defer entry.detachApp(a)
 		}
-	}
-	o.UserDataDir, err = filepath.Abs(o.UserDataDir)
-	if err != nil {
-		return err
-	}
-	n.options.UserDataDir = o.UserDataDir
-	n.iconData, err = iconData(o)
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(o.UserDataDir, 0700); err != nil {
-		return err
-	}
-	defer func() { destroyIcons(n.icons) }()
-	instance, _, _ := kernel32.NewProc("GetModuleHandleW").Call(0)
-	cursor, _, _ := user32.NewProc("LoadCursorW").Call(0, 32512)
-	className := wide("GUIGo.Native.Window")
-	class := windowClass{Style: 8, Proc: wndCallback, Instance: instance, Cursor: cursor, Name: className}
-	if o.TitleBar == TitleBarContent {
-		class.Background, _, _ = gdi32.NewProc("GetStockObject").Call(4)
-	}
-	class.Size = uint32(unsafe.Sizeof(class))
-	atom, _, e := user32.NewProc("RegisterClassExW").Call(uintptr(unsafe.Pointer(&class)))
-	if atom == 0 && e != syscall.Errno(1410) {
-		return e
-	}
-	if atom != 0 {
-		defer func() {
-			user32.NewProc("UnregisterClassW").Call(atom, instance)
-		}()
-	}
-	style := n.style()
-	r := rect{Right: n.pixels(o.Width), Bottom: n.pixels(o.Height)}
-	if err := n.adjustRect(&r); err != nil {
-		return err
-	}
-	n.hwnd, _, e = user32.NewProc("CreateWindowExW").Call(0, uintptr(unsafe.Pointer(className)), uintptr(unsafe.Pointer(wide(o.Title))), style, 0x80000000, 0x80000000, uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), 0, 0, instance, 0)
-	runtime.KeepAlive(className)
-	if n.hwnd == 0 {
-		return e
 	}
 	defer func() {
-		n.cancel()
-		for _, tray := range n.trays {
-			tray.release()
+		a.cancel()
+		a.mu.Lock()
+		a.closed = true
+		close(a.done)
+		queue := a.queue
+		a.queue = nil
+		a.topQueue = nil
+		var live []*nativeWindow
+		for _, w := range a.windows {
+			live = append(live, w)
 		}
-		var browser uintptr
-		if n.webview != nil {
-			var pid uint32
-			if hresult(com(n.webview, 37, uintptr(unsafe.Pointer(&pid)))) == nil {
-				browser, _, _ = kernel32.NewProc("OpenProcess").Call(0x100000, 0, uintptr(pid))
-			}
-		}
-		n.mu.Lock()
-		n.closed = true
-		close(n.done)
-		queue := n.queue
-		n.queue = nil
-		n.topQueue = nil
-		n.mu.Unlock()
+		a.mu.Unlock()
 		for _, call := range queue {
 			if call.discard != nil {
 				call.discard()
 			}
 		}
-		for args := range n.resources {
-			n.finishResource(args)
+		for _, w := range live {
+			w.destroy()
 		}
-		if n.webview != nil {
-			for _, item := range n.eventTokens {
-				com(n.webview, item.removeIndex, uintptr(item.token))
+		for _, tray := range a.trays {
+			tray.release()
+		}
+		for _, envEntry := range a.envs {
+			if envEntry.env != nil {
+				release(envEntry.env)
+				envEntry.env = nil
 			}
 		}
-		n.eventTokens = nil
-		if n.controller != nil {
-			com(n.controller, 24)
+		a.envs = nil
+		user32.NewProc("DestroyWindow").Call(a.hostHWND)
+		if a.titleClassAtom != 0 {
+			user32.NewProc("UnregisterClassW").Call(a.titleClassAtom, a.instanceHandle)
 		}
-		release(n.webview)
-		release(n.controller)
-		release(n.environment)
-		n.webview = nil
-		n.controller = nil
-		n.environment = nil
-		if o.Instance != nil {
-			if entry, ok := o.Instance.listener.(*windowInstance); ok {
-				entry.detachWindow(n)
-			}
+		if a.contentClassAtom != 0 {
+			user32.NewProc("UnregisterClassW").Call(a.contentClassAtom, a.instanceHandle)
 		}
-		if o.AppID != "" {
-			_ = n.setAppID("")
+		if a.windowClassAtom != 0 {
+			user32.NewProc("UnregisterClassW").Call(a.windowClassAtom, a.instanceHandle)
 		}
-		user32.NewProc("DestroyWindow").Call(n.hwnd)
-		n.unregisterTitleBar()
-		if browser != 0 {
-			waitBrowserExit(browser)
-			kernel32.NewProc("CloseHandle").Call(browser)
-		}
-		for _, c := range n.callbacks {
-			releaseCallback(c)
-		}
-		n.callbacks = nil
 	}()
-	if o.AppID != "" {
-		if err := n.setAppID(o.AppID); err != nil {
+	stopCancel := context.AfterFunc(a.ctx, func() { _ = a.enqueue(a.postQuit) })
+	defer stopCancel()
+	a.onCloseReady.Store(true)
+	if o.OnReady != nil {
+		a.readyWG.Add(1)
+		go func() {
+			defer a.readyWG.Done()
+			var panicErr error
+			func() {
+				defer func() {
+					if v := recover(); v != nil {
+						panicErr = fmt.Errorf("OnReady panic: %v", v)
+					}
+				}()
+				o.OnReady(&App{native: a})
+			}()
+			if panicErr != nil {
+				_ = a.enqueue(func() { a.fail(panicErr) })
+			}
+		}()
+	}
+	var msg message
+	for {
+		a.drainTop()
+		r, _, err := user32.NewProc("GetMessageW").Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
+		if int32(r) == -1 {
+			return err
+		}
+		if r == 0 {
+			break
+		}
+		if msg.Message == 0x8002 {
+			continue
+		}
+		user32.NewProc("TranslateMessage").Call(uintptr(unsafe.Pointer(&msg)))
+		user32.NewProc("DispatchMessageW").Call(uintptr(unsafe.Pointer(&msg)))
+	}
+	if a.err != nil {
+		return a.err
+	}
+	return parent.Err()
+}
+
+// hostWindowProc 处理隐藏应用宿主窗口的队列调度、托盘交互与任务栏重建消息
+// 入参: hwnd 宿主窗口句柄, msg 消息类型, wparam 消息参数, lparam 消息参数
+// 返回: uintptr 消息处理结果
+func hostWindowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
+	a := activeApp.Load()
+	if a != nil && hwnd == a.hostHWND {
+		if a.trayProc(msg, wparam, lparam) {
+			return 0
+		}
+		if msg == 0x8001 {
+			if a.pumpingExit {
+				return 0
+			}
+			a.mu.Lock()
+			q := a.queue
+			a.queue = nil
+			a.mu.Unlock()
+			for _, fn := range q {
+				if !a.closed {
+					fn.run()
+				} else if fn.discard != nil {
+					fn.discard()
+				}
+			}
+			return 0
+		}
+	}
+	r, _, _ := user32.NewProc("DefWindowProcW").Call(hwnd, msg, wparam, lparam)
+	return r
+}
+
+// ensureWindowClass 按需注册普通窗口或内容标题栏窗口类
+// 入参: content 是否为内容标题栏模式
+// 返回: *uint16 类名指针, error 注册错误
+func (a *nativeApp) ensureWindowClass(content bool) (*uint16, error) {
+	if content {
+		name := wide("GUIGo.Native.Window.Content")
+		if a.contentClassAtom == 0 {
+			cursor, _, _ := user32.NewProc("LoadCursorW").Call(0, 32512)
+			background, _, _ := gdi32.NewProc("GetStockObject").Call(4)
+			class := windowClass{Style: 8, Proc: wndCallback, Instance: a.instanceHandle, Cursor: cursor, Background: background, Name: name}
+			class.Size = uint32(unsafe.Sizeof(class))
+			atom, _, err := user32.NewProc("RegisterClassExW").Call(uintptr(unsafe.Pointer(&class)))
+			if atom == 0 && err != syscall.Errno(1410) {
+				return nil, err
+			}
+			a.contentClassAtom = atom
+		}
+		return name, nil
+	}
+	name := wide("GUIGo.Native.Window")
+	if a.windowClassAtom == 0 {
+		cursor, _, _ := user32.NewProc("LoadCursorW").Call(0, 32512)
+		class := windowClass{Style: 8, Proc: wndCallback, Instance: a.instanceHandle, Cursor: cursor, Name: name}
+		class.Size = uint32(unsafe.Sizeof(class))
+		atom, _, err := user32.NewProc("RegisterClassExW").Call(uintptr(unsafe.Pointer(&class)))
+		if atom == 0 && err != syscall.Errno(1410) {
+			return nil, err
+		}
+		a.windowClassAtom = atom
+	}
+	return name, nil
+}
+
+// ensureTitleClass 按需注册内容标题栏子窗口类
+// 返回: *uint16 类名指针, error 注册错误
+func (a *nativeApp) ensureTitleClass() (*uint16, error) {
+	name := wide("GUIGo.Native.Content")
+	if a.titleClassAtom == 0 {
+		cursor, _, _ := user32.NewProc("LoadCursorW").Call(0, 32512)
+		background, _, _ := gdi32.NewProc("GetStockObject").Call(5)
+		class := windowClass{Style: 8, Proc: titleBarCallback, Instance: a.instanceHandle, Cursor: cursor, Background: background, Name: name}
+		class.Size = uint32(unsafe.Sizeof(class))
+		atom, _, err := user32.NewProc("RegisterClassExW").Call(uintptr(unsafe.Pointer(&class)))
+		if atom == 0 && err != syscall.Errno(1410) {
+			return nil, err
+		}
+		a.titleClassAtom = atom
+	}
+	return name, nil
+}
+
+// acquireEnv 按运行时路径与数据目录共享或异步创建WebView2环境，仅在STA线程调用
+// 入参: libraryPath 显式运行时路径, userDataDir 数据目录绝对路径, onReady 就绪回调
+func (a *nativeApp) acquireEnv(libraryPath, userDataDir string, onReady func(*windowsEnv, error)) {
+	normLib := ""
+	if libraryPath != "" {
+		if abs, err := filepath.Abs(libraryPath); err == nil {
+			normLib = strings.ToLower(abs)
+		} else {
+			normLib = strings.ToLower(libraryPath)
+		}
+	}
+	key := windowsEnvKey{libraryPath: normLib, userDataDir: strings.ToLower(userDataDir)}
+	if existing := a.envs[key]; existing != nil {
+		existing.refs++
+		if existing.env != nil {
+			onReady(existing, nil)
+			return
+		}
+		existing.waiters = append(existing.waiters, onReady)
+		return
+	}
+	if err := os.MkdirAll(userDataDir, 0700); err != nil {
+		onReady(nil, err)
+		return
+	}
+	dll, runtimeType, err := loadRuntime(libraryPath)
+	if err != nil {
+		onReady(nil, err)
+		return
+	}
+	create, err := dll.FindProc("CreateWebViewEnvironmentWithOptionsInternal")
+	if err != nil {
+		onReady(nil, fmt.Errorf("%w: %w", ErrRuntimeUnavailable, err))
+		return
+	}
+	entry := &windowsEnv{key: key, refs: 1, creating: true, waiters: []func(*windowsEnv, error){onReady}}
+	a.envs[key] = entry
+	envObj, envCB := newCallback("{4E8A3389-C9D8-4BD2-B6B5-124FEE6CC14D}", func(hr uintptr, env *comObject) uintptr {
+		entry.creating = false
+		waiters := entry.waiters
+		entry.waiters = nil
+		var createErr error
+		if a.closed || a.quitting {
+			createErr = ErrClosed
+		} else if err := hresult(hr); err != nil {
+			createErr = fmt.Errorf("%w: %w", ErrRuntimeUnavailable, err)
+		} else if env == nil {
+			createErr = ErrRuntimeUnavailable
+		} else {
+			version, err := comString(env, 5)
+			if err == nil {
+				err = checkRuntimeVersion(version)
+			}
+			createErr = err
+		}
+		if createErr != nil {
+			delete(a.envs, key)
+			if len(a.envs) == 0 {
+				releaseRuntimes()
+			}
+			for _, fn := range waiters {
+				fn(nil, createErr)
+			}
+			return 0
+		}
+		entry.env = env
+		com(env, 1)
+		for _, fn := range waiters {
+			fn(entry, nil)
+		}
+		return 0
+	})
+	hr, _, _ := create.Call(1, runtimeType, uintptr(unsafe.Pointer(wide(userDataDir))), 0, envCB)
+	releaseCallback(envObj)
+	if err := hresult(hr); err != nil {
+		entry.creating = false
+		waiters := entry.waiters
+		entry.waiters = nil
+		delete(a.envs, key)
+		if len(a.envs) == 0 {
+			releaseRuntimes()
+		}
+		callErr := fmt.Errorf("%w: create WebView2 (install Microsoft WebView2 Runtime): %w", ErrRuntimeUnavailable, err)
+		for _, fn := range waiters {
+			fn(nil, callErr)
+		}
+	}
+}
+
+// releaseEnv 递减共享环境引用，最后一个关联窗口关闭后释放环境并等待浏览器退出
+// 入参: entry 共享环境, browserPID 浏览器主进程标识
+func (a *nativeApp) releaseEnv(entry *windowsEnv, browserPID uint32) {
+	if entry == nil {
+		return
+	}
+	entry.refs--
+	if entry.refs > 0 || entry.creating {
+		return
+	}
+	delete(a.envs, entry.key)
+	var browser uintptr
+	if browserPID != 0 {
+		browser, _, _ = kernel32.NewProc("OpenProcess").Call(0x100000, 0, uintptr(browserPID))
+	}
+	if entry.env != nil {
+		release(entry.env)
+		entry.env = nil
+	}
+	if browser != 0 {
+		a.pumpingExit = true
+		waitBrowserExit(browser)
+		a.pumpingExit = false
+		kernel32.NewProc("CloseHandle").Call(browser)
+		a.mu.Lock()
+		pending := len(a.queue) > 0 && !a.closed
+		a.mu.Unlock()
+		if pending {
+			user32.NewProc("PostMessageW").Call(a.hostHWND, 0x8001, 0, 0)
+		}
+	}
+	if len(a.envs) == 0 {
+		releaseRuntimes()
+	}
+}
+
+// quit 投递应用退出请求
+// 返回: error 投递错误
+func (a *nativeApp) quit() error {
+	return a.enqueue(a.postQuit)
+}
+
+// listWindows 返回当前活动窗口列表副本
+// 返回: []*Window 活动窗口列表
+func (a *nativeApp) listWindows() []*Window {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed || len(a.windows) == 0 {
+		return nil
+	}
+	result := make([]*Window, 0, len(a.windows))
+	for _, w := range a.windows {
+		if w.initState.Load() == 1 && !w.closed.Load() {
+			result = append(result, w.handle)
+		}
+	}
+	return result
+}
+
+// newWindow 在STA线程创建新窗口与WebView2并等待桥接就绪后返回句柄
+// 入参: ctx 创建上下文, o 窗口选项
+// 返回: *Window 窗口句柄, error 创建错误
+func (a *nativeApp) newWindow(ctx context.Context, o WindowOptions) (*Window, error) {
+	dataDir, err := resolveUserDataDir(o.UserDataDir, a.options.UserDataDir, a.options.AppID)
+	if err != nil {
+		return nil, err
+	}
+	libraryPath := o.LibraryPath
+	if libraryPath == "" {
+		libraryPath = a.options.LibraryPath
+	}
+	var iconBytes []byte
+	if len(o.Icon) != 0 || o.IconPath != "" {
+		iconBytes, err = iconData(o.Icon, o.IconPath)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		iconBytes = a.iconData
+	}
+	o.UserDataDir = dataDir
+	o.LibraryPath = libraryPath
+	n := &nativeWindow{
+		app:         a,
+		options:     o,
+		bridgeToken: rand.Text(),
+		done:        make(chan struct{}),
+		dpi:         a.dpi,
+		iconData:    iconBytes,
+		hidden:      o.Hidden,
+		initDone:    make(chan error, 1),
+	}
+	n.handle = &Window{native: n}
+	n.ctx, n.cancel = context.WithCancel(a.ctx)
+	if err := a.enqueueCleanup(func() {
+		if n.initState.Load() != 0 {
+			return
+		}
+		if a.closed || a.quitting {
+			n.failInit(ErrClosed)
+			return
+		}
+		if err := ctx.Err(); err != nil {
+			n.failInit(err)
+			return
+		}
+		if err := n.start(ctx); err != nil {
+			n.failInit(err)
+			n.destroy()
+		}
+	}, func() {
+		n.failInit(ErrClosed)
+	}); err != nil {
+		n.cancel()
+		return nil, err
+	}
+	select {
+	case err := <-n.initDone:
+		if err != nil {
+			return nil, err
+		}
+		return n.handle, nil
+	case <-ctx.Done():
+		if n.initState.CompareAndSwap(0, 2) {
+			_ = a.enqueue(n.destroy)
+			return nil, ctx.Err()
+		}
+		select {
+		case err := <-n.initDone:
+			if err != nil {
+				return nil, err
+			}
+			return n.handle, nil
+		case <-a.done:
+			return nil, ErrClosed
+		}
+	case <-a.done:
+		if n.initState.CompareAndSwap(0, 2) {
+			return nil, ErrClosed
+		}
+		select {
+		case err := <-n.initDone:
+			if err != nil {
+				return nil, err
+			}
+			return n.handle, nil
+		default:
+			return nil, ErrClosed
+		}
+	}
+}
+
+// failInit 记录窗口初始化失败并交付错误结果，阻止触发OnClose
+// 入参: err 初始化错误
+func (n *nativeWindow) failInit(err error) {
+	n.initState.CompareAndSwap(0, 2)
+	n.initOnce.Do(func() { n.initDone <- err })
+}
+
+// deliverInit 原子确认窗口成功交付给调用方并开放标题栏通知
+// 返回: bool 是否交付成功，已被调用方取消时返回false
+func (n *nativeWindow) deliverInit() bool {
+	if !n.initState.CompareAndSwap(0, 1) {
+		return false
+	}
+	n.titleBarReady = true
+	n.publishTitleBarChange(true)
+	n.initOnce.Do(func() { n.initDone <- nil })
+	return true
+}
+
+// start 在STA线程创建原生窗口、初始化装饰并异步创建WebView2控制器
+// 入参: ctx 创建上下文
+// 返回: error 同步阶段初始化错误
+func (n *nativeWindow) start(ctx context.Context) error {
+	className, err := n.app.ensureWindowClass(n.options.TitleBar == TitleBarContent)
+	if err != nil {
+		return err
+	}
+	style := n.style()
+	r := rect{Right: n.pixels(n.options.Width), Bottom: n.pixels(n.options.Height)}
+	if err := n.adjustRect(&r); err != nil {
+		return err
+	}
+	var e error
+	n.hwnd, _, e = user32.NewProc("CreateWindowExW").Call(0, uintptr(unsafe.Pointer(className)), uintptr(unsafe.Pointer(wide(n.options.Title))), style, 0x80000000, 0x80000000, uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), 0, 0, n.app.instanceHandle, 0)
+	runtime.KeepAlive(className)
+	if n.hwnd == 0 {
+		return e
+	}
+	n.app.mu.Lock()
+	n.app.windows[n.hwnd] = n
+	n.app.mu.Unlock()
+	if n.options.OnTitleBarChanged != nil {
+		n.titleBarEvents = make(chan TitleBarInfo, 1)
+		n.titleBarWG.Add(1)
+		go n.deliverTitleBarChanges()
+	}
+	if n.app.options.AppID != "" {
+		if err := n.setAppID(n.app.options.AppID); err != nil {
 			return err
 		}
 	}
-	if o.Instance != nil {
-		if entry, ok := o.Instance.listener.(*windowInstance); ok {
+	if n.app.options.Instance != nil {
+		if entry, ok := n.app.options.Instance.listener.(*windowInstance); ok {
 			if err := entry.attachWindow(n); err != nil {
 				return err
 			}
@@ -656,64 +1067,60 @@ func run(parent context.Context, o Options) error {
 	if err := n.updateIcons(); err != nil {
 		return err
 	}
-	if o.OnDrop != nil {
+	if n.options.OnDrop != nil {
 		shell32.NewProc("DragAcceptFiles").Call(n.hwnd, 1)
 	}
-	envObj, envCB := newCallback("{4E8A3389-C9D8-4BD2-B6B5-124FEE6CC14D}", func(hr uintptr, env *comObject) uintptr {
-		if n.closed {
-			return 0
-		}
-		if n.ctx.Err() != nil {
-			n.initializing = false
-			n.fail(n.ctx.Err())
-			return 0
-		}
-		if err := hresult(hr); err != nil {
-			n.initializing = false
-			n.fail(fmt.Errorf("%w: %w", ErrRuntimeUnavailable, err))
-			return 0
-		}
-		if env == nil {
-			n.initializing = false
-			n.fail(ErrRuntimeUnavailable)
-			return 0
-		}
-		n.environment = env
-		com(env, 1)
-		version, err := comString(env, 5)
-		if err == nil {
-			err = checkRuntimeVersion(version)
+	n.initializing = true
+	n.app.acquireEnv(n.options.LibraryPath, n.options.UserDataDir, func(envEntry *windowsEnv, err error) {
+		if n.closed.Load() {
+			if envEntry != nil {
+				n.app.releaseEnv(envEntry, 0)
+			}
+			return
 		}
 		if err != nil {
 			n.initializing = false
-			n.fail(err)
-			return 0
+			n.failInit(err)
+			n.destroy()
+			return
+		}
+		n.envEntry = envEntry
+		if ctx.Err() != nil {
+			n.initializing = false
+			n.failInit(ctx.Err())
+			n.destroy()
+			return
 		}
 		ctrlObj, cb := newCallback("{6C4819F3-C9B7-4260-8127-C9F5BDE7F68C}", func(hr uintptr, controller *comObject) uintptr {
 			n.initializing = false
-			if n.closed {
+			if n.closed.Load() {
 				return 0
 			}
-			if n.ctx.Err() != nil {
-				n.fail(n.ctx.Err())
+			if ctx.Err() != nil {
+				n.failInit(ctx.Err())
+				n.destroy()
 				return 0
 			}
 			if err := hresult(hr); err != nil {
-				n.fail(err)
+				n.failInit(err)
+				n.destroy()
 				return 0
 			}
 			if controller == nil {
-				n.fail(ErrRuntimeUnavailable)
+				n.failInit(ErrRuntimeUnavailable)
+				n.destroy()
 				return 0
 			}
 			n.controller = controller
 			com(controller, 1)
 			if err := hresult(com(controller, 25, uintptr(unsafe.Pointer(&n.webview)))); err != nil {
-				n.fail(err)
+				n.failInit(err)
+				n.destroy()
 				return 0
 			}
-			if err := n.setup(); err != nil {
-				n.fail(err)
+			if err := n.setup(ctx); err != nil {
+				n.failInit(err)
+				n.destroy()
 			}
 			return 0
 		})
@@ -721,53 +1128,124 @@ func run(parent context.Context, o Options) error {
 		if n.contentWindow != 0 {
 			parent = n.contentWindow
 		}
-		err = hresult(com(env, 3, parent, cb))
+		callErr := hresult(com(envEntry.env, 3, parent, cb))
 		releaseCallback(ctrlObj)
-		if err != nil {
+		if callErr != nil {
 			n.initializing = false
-			n.fail(err)
+			n.failInit(callErr)
+			n.destroy()
 		}
-		return 0
 	})
-	n.initializing = true
-	hr, _, _ = create.Call(1, runtimeType, uintptr(unsafe.Pointer(wide(o.UserDataDir))), 0, envCB)
-	releaseCallback(envObj)
-	if err := hresult(hr); err != nil {
-		n.initializing = false
-		return fmt.Errorf("%w: create WebView2 (install Microsoft WebView2 Runtime): %w", ErrRuntimeUnavailable, err)
-	}
-	go func() {
-		select {
-		case <-n.ctx.Done():
-			_ = n.close()
-		case <-n.done:
-		}
-	}()
-	var msg message
-	for {
-		n.drainTop()
-		r, _, err := user32.NewProc("GetMessageW").Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
-		if int32(r) == -1 {
-			return err
-		}
-		if r == 0 {
-			break
-		}
-		if msg.Message == 0x8002 {
-			continue
-		}
-		user32.NewProc("TranslateMessage").Call(uintptr(unsafe.Pointer(&msg)))
-		user32.NewProc("DispatchMessageW").Call(uintptr(unsafe.Pointer(&msg)))
-	}
-	if n.err != nil {
-		return n.err
-	}
-	return parent.Err()
+	return nil
 }
 
-// waitBrowserExit 在清理阶段继续处理消息并限时等待浏览器进程退出
+// env 返回当前窗口关联的WebView2环境接口
+// 返回: *comObject WebView2环境对象
+func (n *nativeWindow) env() *comObject {
+	if n.envEntry == nil {
+		return nil
+	}
+	return n.envEntry.env
+}
+
+// destroy 在STA线程彻底释放单个窗口及其WebView2实例，不影响应用及其他窗口
+func (n *nativeWindow) destroy() {
+	if !n.closed.CompareAndSwap(false, true) {
+		return
+	}
+	if n.hwnd != 0 && n.app.activeDialog != nil && n.app.activeDialogOwner == n.hwnd {
+		closeFileDialog(n.app.activeDialog)
+	}
+	n.cancel()
+	if n.pageCancel != nil {
+		n.pageCancel()
+	}
+	close(n.done)
+	var browserPID uint32
+	if n.webview != nil {
+		_ = hresult(com(n.webview, 37, uintptr(unsafe.Pointer(&browserPID))))
+	}
+	for args := range n.resources {
+		n.finishResource(args)
+	}
+	if n.webview != nil {
+		for _, item := range n.eventTokens {
+			com(n.webview, item.removeIndex, uintptr(item.token))
+		}
+	}
+	n.eventTokens = nil
+	if n.controller != nil {
+		com(n.controller, 24)
+	}
+	release(n.webview)
+	release(n.controller)
+	n.webview = nil
+	n.controller = nil
+	if n.app.options.Instance != nil {
+		if entry, ok := n.app.options.Instance.listener.(*windowInstance); ok {
+			entry.detachWindow(n)
+		}
+	}
+	if n.hwnd != 0 {
+		n.app.mu.Lock()
+		delete(n.app.windows, n.hwnd)
+		n.app.mu.Unlock()
+	}
+	if n.dragWindow != 0 {
+		delete(n.app.dragWindows, n.dragWindow)
+	}
+	if n.hwnd != 0 {
+		if n.app.options.AppID != "" {
+			_ = n.setAppID("")
+		}
+		user32.NewProc("DestroyWindow").Call(n.hwnd)
+		n.hwnd = 0
+		n.contentWindow = 0
+		n.dragWindow = 0
+	}
+	destroyIcons(n.icons)
+	n.icons = [2]uintptr{}
+	n.temporary.close()
+	for _, c := range n.callbacks {
+		releaseCallback(c)
+	}
+	n.callbacks = nil
+	envEntry := n.envEntry
+	n.envEntry = nil
+	n.app.releaseEnv(envEntry, browserPID)
+	n.failInit(ErrClosed)
+	if n.initState.Load() == 1 && n.options.OnClose != nil {
+		onClose := n.options.OnClose
+		n.app.closeWG.Add(1)
+		go func() {
+			defer n.app.closeWG.Done()
+			n.titleBarWG.Wait()
+			defer func() {
+				if v := recover(); v != nil {
+					n.reportError(fmt.Errorf("OnClose panic: %v", v))
+				}
+			}()
+			onClose()
+		}()
+	}
+}
+
+// isClosed 查询窗口是否已关闭
+// 返回: bool 是否已关闭
+func (n *nativeWindow) isClosed() bool {
+	return n.closed.Load()
+}
+
+// waitBrowserExit 在清理阶段继续处理消息并限时等待浏览器进程退出，保留期间到达的WM_QUIT
 // 入参: process 浏览器进程句柄
 func waitBrowserExit(process uintptr) {
+	sawQuit := false
+	var quitCode uintptr
+	defer func() {
+		if sawQuit {
+			user32.NewProc("PostQuitMessage").Call(quitCode)
+		}
+	}()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		remaining := time.Until(deadline)
@@ -788,7 +1266,10 @@ func waitBrowserExit(process uintptr) {
 			if ok == 0 {
 				break
 			}
-			if msg.Message != 0x12 {
+			if msg.Message == 0x12 {
+				sawQuit = true
+				quitCode = msg.WParam
+			} else {
 				user32.NewProc("TranslateMessage").Call(uintptr(unsafe.Pointer(&msg)))
 				user32.NewProc("DispatchMessageW").Call(uintptr(unsafe.Pointer(&msg)))
 			}
@@ -806,15 +1287,16 @@ func centerPosition(bounds, work rect) point {
 	}
 }
 
-// windowProc 处理Win32消息
+// windowProc 按窗口句柄路由并处理Win32消息
 // 入参: hwnd 窗口句柄, msg 消息类型, wparam 消息参数, lparam 消息参数
 // 返回: uintptr 消息处理结果
 func windowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
-	n := active.Load()
+	a := activeApp.Load()
+	var n *nativeWindow
+	if a != nil {
+		n = a.windows[hwnd]
+	}
 	if n != nil {
-		if n.trayProc(msg, wparam, lparam) {
-			return 0
-		}
 		if result, handled := n.titleBarProc(hwnd, msg, wparam, lparam); handled {
 			return result
 		}
@@ -827,15 +1309,6 @@ func windowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 				user32.NewProc("FillRect").Call(wparam, uintptr(unsafe.Pointer(&bounds)), brush)
 				return 1
 			}
-		case 0x8001:
-			n.mu.Lock()
-			q := n.queue
-			n.queue = nil
-			n.mu.Unlock()
-			for _, fn := range q {
-				fn.run()
-			}
-			return 0
 		case 5:
 			n.resize()
 			return 0
@@ -844,8 +1317,8 @@ func windowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 				com(n.controller, 23)
 			}
 		case 6:
-			if wparam&0xffff != 0 && n.options.Instance != nil {
-				if entry, ok := n.options.Instance.listener.(*windowInstance); ok {
+			if wparam&0xffff != 0 && a.options.Instance != nil {
+				if entry, ok := a.options.Instance.listener.(*windowInstance); ok {
 					entry.recordActivation(hwnd)
 				}
 			}
@@ -867,7 +1340,6 @@ func windowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 			if err := n.updateIcons(); err != nil {
 				n.reportError(err)
 			}
-			n.updateTrayIcons()
 			n.resize()
 			return 0
 		case 0x24:
@@ -885,7 +1357,7 @@ func windowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 			}
 			r := rect{}
 			if err := n.adjustRect(&r); err != nil {
-				n.fail(err)
+				n.reportError(err)
 				return 0
 			}
 			dx, dy := r.Right-r.Left, r.Bottom-r.Top
@@ -1029,14 +1501,14 @@ func (n *nativeWindow) setAppID(appID string) error {
 	return hresult(hr)
 }
 
-// drainTop 仅在最外层消息循环运行模态操作，避免重入WebView2回调
-func (n *nativeWindow) drainTop() {
-	n.mu.Lock()
-	queue := n.topQueue
-	n.topQueue = nil
-	n.mu.Unlock()
+// drainTop 仅在最外层消息循环运行模态操作，避免重入WndProc或COM回调
+func (a *nativeApp) drainTop() {
+	a.mu.Lock()
+	queue := a.topQueue
+	a.topQueue = nil
+	a.mu.Unlock()
 	for _, fn := range queue {
-		if n.closed || n.quitting {
+		if a.closed || a.quitting {
 			return
 		}
 		fn()
@@ -1046,7 +1518,7 @@ func (n *nativeWindow) drainTop() {
 // invokeTop 等待最外层消息循环执行操作，不在WndProc或COM回调栈显示模态窗口，排队阶段响应上下文取消
 // 入参: ctx 调用上下文, fn 待执行操作
 // 返回: error 执行错误
-func (n *nativeWindow) invokeTop(ctx context.Context, fn func() error) error {
+func (a *nativeApp) invokeTop(ctx context.Context, fn func() error) error {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1054,29 +1526,29 @@ func (n *nativeWindow) invokeTop(ctx context.Context, fn func() error) error {
 	}
 	result := make(chan error, 1)
 	var state atomic.Int32
-	n.mu.Lock()
-	if n.closed {
-		n.mu.Unlock()
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
 		return ErrClosed
 	}
-	n.topQueue = append(n.topQueue, func() {
+	a.topQueue = append(a.topQueue, func() {
 		if !state.CompareAndSwap(0, 1) {
 			return
 		}
 		result <- fn()
 	})
-	ok, _, err := user32.NewProc("PostMessageW").Call(n.hwnd, 0x8002, 0, 0)
+	ok, _, err := user32.NewProc("PostMessageW").Call(a.hostHWND, 0x8002, 0, 0)
 	if ok == 0 {
-		n.topQueue = n.topQueue[:len(n.topQueue)-1]
-		n.mu.Unlock()
+		a.topQueue = a.topQueue[:len(a.topQueue)-1]
+		a.mu.Unlock()
 		return err
 	}
-	n.mu.Unlock()
+	a.mu.Unlock()
 	if ctx == nil {
 		select {
 		case err := <-result:
 			return err
-		case <-n.done:
+		case <-a.done:
 			return ErrClosed
 		}
 	}
@@ -1090,10 +1562,10 @@ func (n *nativeWindow) invokeTop(ctx context.Context, fn func() error) error {
 		select {
 		case err := <-result:
 			return err
-		case <-n.done:
+		case <-a.done:
 			return ErrClosed
 		}
-	case <-n.done:
+	case <-a.done:
 		return ErrClosed
 	}
 }
@@ -1108,26 +1580,36 @@ func (n *nativeWindow) style() uintptr {
 }
 
 // leaveModal 退出嵌套模态循环并在需要时补发主循环退出消息
-func (n *nativeWindow) leaveModal() {
-	n.modalActive--
-	if n.modalActive == 0 && n.quitAfterModal {
-		n.quitAfterModal = false
+func (a *nativeApp) leaveModal() {
+	a.modalActive--
+	if a.modalActive == 0 && a.quitAfterModal {
+		a.quitAfterModal = false
 		user32.NewProc("PostQuitMessage").Call(0)
 	}
 }
 
-// postQuit 关闭活动菜单与对话框并退出主消息循环，存在嵌套模态循环时延迟退出
-func (n *nativeWindow) postQuit() {
-	n.quitting = true
-	if n.activeTrayMenu != nil {
-		n.activeTrayMenu.endMenu()
+// postQuit 关闭全部窗口、菜单与对话框并退出主消息循环，存在嵌套模态循环时延迟退出
+func (a *nativeApp) postQuit() {
+	if a.quitting {
+		return
+	}
+	a.quitting = true
+	if a.activeTrayMenu != nil {
+		a.activeTrayMenu.endMenu()
 	}
 	user32.NewProc("EndMenu").Call()
-	if n.activeDialog != nil {
-		closeFileDialog(n.activeDialog)
+	if a.activeDialog != nil {
+		closeFileDialog(a.activeDialog)
 	}
-	if n.modalActive > 0 {
-		n.quitAfterModal = true
+	var live []*nativeWindow
+	for _, w := range a.windows {
+		live = append(live, w)
+	}
+	for _, w := range live {
+		w.destroy()
+	}
+	if a.modalActive > 0 {
+		a.quitAfterModal = true
 		return
 	}
 	user32.NewProc("PostQuitMessage").Call(0)
@@ -1135,50 +1617,102 @@ func (n *nativeWindow) postQuit() {
 
 // fail 在STA主线程保存首个致命错误并退出消息循环
 // 入参: err 运行错误
-func (n *nativeWindow) fail(err error) {
-	if n.err == nil {
-		n.err = err
+func (a *nativeApp) fail(err error) {
+	if a.err == nil {
+		a.err = err
 	}
-	n.postQuit()
+	a.postQuit()
 }
 
-// reportError 异步向宿主报告非致命运行错误
+// reportError 异步向应用报告非致命运行错误
 // 入参: err 运行错误
-func (n *nativeWindow) reportError(err error) {
-	if err != nil && n.options.OnError != nil {
+func (a *nativeApp) reportError(err error) {
+	if err != nil && a.options.OnError != nil {
 		go func() {
 			defer func() { _ = recover() }()
-			n.options.OnError(err)
+			a.options.OnError(err)
 		}()
 	}
 }
 
-// enqueue 将操作投递到STA线程
+// reportError 异步向窗口或应用报告非致命运行错误
+// 入参: err 运行错误
+func (n *nativeWindow) reportError(err error) {
+	if err == nil {
+		return
+	}
+	if n.options.OnError != nil {
+		go func() {
+			defer func() { _ = recover() }()
+			n.options.OnError(err)
+		}()
+		return
+	}
+	n.app.reportError(err)
+}
+
+// enqueue 将操作投递到应用STA线程
+// 入参: fn 待执行操作
+// 返回: error 投递错误
+func (a *nativeApp) enqueue(fn func()) error {
+	return a.enqueueCleanup(fn, nil)
+}
+
+// enqueueCleanup 将带有取消清理的操作投递到应用STA线程
+// 入参: fn 待执行操作, discard 取消清理操作
+// 返回: error 投递错误
+func (a *nativeApp) enqueueCleanup(fn, discard func()) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return ErrClosed
+	}
+	a.queue = append(a.queue, queuedCall{run: fn, discard: discard})
+	r, _, err := user32.NewProc("PostMessageW").Call(a.hostHWND, 0x8001, 0, 0)
+	if r == 0 {
+		a.queue = a.queue[:len(a.queue)-1]
+		return err
+	}
+	return nil
+}
+
+// invoke 等待应用STA线程执行操作完成或被关闭流程丢弃
+// 入参: fn 待执行操作
+// 返回: error 执行错误
+func (a *nativeApp) invoke(fn func() error) error {
+	result := make(chan error, 1)
+	if err := a.enqueueCleanup(func() { result <- fn() }, func() { result <- ErrClosed }); err != nil {
+		return err
+	}
+	return <-result
+}
+
+// enqueue 将窗口操作投递到应用STA线程，窗口已关闭时安全忽略
 // 入参: fn 待执行操作
 // 返回: error 投递错误
 func (n *nativeWindow) enqueue(fn func()) error {
 	return n.enqueueCleanup(fn, nil)
 }
 
-// enqueueCleanup 将带有取消清理的操作投递到主线程
+// enqueueCleanup 将带有取消清理的窗口操作投递到应用STA线程
 // 入参: fn 待执行操作, discard 取消清理操作
 // 返回: error 投递错误
 func (n *nativeWindow) enqueueCleanup(fn, discard func()) error {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.closed {
+	if n.isClosed() {
 		return ErrClosed
 	}
-	n.queue = append(n.queue, queuedCall{run: fn, discard: discard})
-	r, _, err := user32.NewProc("PostMessageW").Call(n.hwnd, 0x8001, 0, 0)
-	if r == 0 {
-		n.queue = n.queue[:len(n.queue)-1]
-		return err
-	}
-	return nil
+	return n.app.enqueueCleanup(func() {
+		if n.isClosed() {
+			if discard != nil {
+				discard()
+			}
+			return
+		}
+		fn()
+	}, discard)
 }
 
-// invoke 等待STA操作执行完成或被关闭流程丢弃
+// invoke 等待窗口操作在STA线程执行完成或因关闭返回ErrClosed
 // 入参: fn 待执行操作
 // 返回: error 执行错误
 func (n *nativeWindow) invoke(fn func() error) error {
@@ -1189,7 +1723,7 @@ func (n *nativeWindow) invoke(fn func() error) error {
 	return <-result
 }
 
-// close 异步请求关闭
+// close 异步请求关闭窗口
 // 返回: error 请求错误
 func (n *nativeWindow) close() error {
 	return n.enqueue(func() { user32.NewProc("PostMessageW").Call(n.hwnd, 0x10, 0, 0) })
@@ -1214,16 +1748,7 @@ func (n *nativeWindow) emit(raw string) error {
 	})
 }
 
-// currentTitle 读取当前窗口标题副本
-// 返回: string 当前窗口标题
-func (n *nativeWindow) currentTitle() string {
-	n.mu.Lock()
-	title := n.title
-	n.mu.Unlock()
-	return title
-}
-
-// setTitle 设置原生标题并更新标题缓存
+// setTitle 设置原生标题
 // 入参: title 窗口标题
 // 返回: error 设置错误
 func (n *nativeWindow) setTitle(title string) error {
@@ -1232,9 +1757,6 @@ func (n *nativeWindow) setTitle(title string) error {
 		if r == 0 {
 			return e
 		}
-		n.mu.Lock()
-		n.title = title
-		n.mu.Unlock()
 		return nil
 	})
 }
@@ -1349,9 +1871,10 @@ func (n *nativeWindow) resize() {
 	n.scheduleTitleBarChange()
 }
 
-// setup 注册资源与桥接并保存事件令牌，等待注入完成后导航
+// setup 注册资源与桥接并保存事件令牌，等待注入完成后交付句柄并开始导航
+// 入参: createCtx 窗口创建上下文
 // 返回: error 初始化错误
-func (n *nativeWindow) setup() error {
+func (n *nativeWindow) setup(createCtx context.Context) error {
 	if err := n.initializeTitleBarZoom(); err != nil {
 		return err
 	}
@@ -1371,7 +1894,7 @@ func (n *nativeWindow) setup() error {
 		return nil
 	}
 	nav := n.callback("{9ADBE429-F36D-432B-9DDC-F8881FBD76E3}", func(_ uintptr, args *comObject) uintptr {
-		if n.closed || n.webview == nil || args == nil {
+		if n.closed.Load() || n.webview == nil || args == nil {
 			return 0
 		}
 		uri, err := comString(args, 3)
@@ -1387,7 +1910,7 @@ func (n *nativeWindow) setup() error {
 		return err
 	}
 	contentLoading := n.callback("{364471E7-F2BE-4910-BDBA-D72077D51C4B}", func(_ uintptr, args *comObject) uintptr {
-		if n.closed || n.webview == nil || args == nil {
+		if n.closed.Load() || n.webview == nil || args == nil {
 			return 0
 		}
 		n.generation++
@@ -1404,7 +1927,7 @@ func (n *nativeWindow) setup() error {
 		return err
 	}
 	popup := n.callback("{D4C185FE-C81C-4989-97AF-2D3FA7AB5651}", func(_ uintptr, args *comObject) uintptr {
-		if n.closed || n.webview == nil || args == nil {
+		if n.closed.Load() || n.webview == nil || args == nil {
 			return 0
 		}
 		com(args, 6, 1)
@@ -1418,7 +1941,7 @@ func (n *nativeWindow) setup() error {
 		return err
 	}
 	msg := n.callback("{57213F19-00E6-49FA-8E07-898EA01ECBD2}", func(_ uintptr, args *comObject) uintptr {
-		if n.closed || n.webview == nil || args == nil {
+		if n.closed.Load() || n.webview == nil || args == nil {
 			return 0
 		}
 		source, err := comString(args, 3)
@@ -1474,7 +1997,7 @@ func (n *nativeWindow) setup() error {
 			reply := calls.run(call, n.options.Bindings, nil, 0)
 			b := marshalReply(reply)
 			err := n.enqueue(func() {
-				if !n.closed && n.webview != nil && generation == n.generation {
+				if !n.closed.Load() && n.webview != nil && generation == n.generation {
 					if hresult(com(n.webview, 32, uintptr(unsafe.Pointer(wide(string(b)))))) != nil {
 						calls.remove(message.ID)
 					}
@@ -1492,7 +2015,7 @@ func (n *nativeWindow) setup() error {
 		return err
 	}
 	resource := n.callback("{AB00B74C-15F1-4646-80E8-E76341D25D71}", func(_ uintptr, args *comObject) uintptr {
-		if n.closed || n.webview == nil || args == nil {
+		if n.closed.Load() || n.webview == nil || args == nil {
 			return 0
 		}
 		n.resource(args)
@@ -1506,11 +2029,11 @@ func (n *nativeWindow) setup() error {
 	}
 	navCompleted2IID := guid("{FDF8B738-EE1E-4DB2-A329-8D7D7B74D792}")
 	loaded := n.callback("{D33A35BF-1C49-4F98-93AB-006E0533FE1C}", func(_ uintptr, args *comObject) uintptr {
-		if n.closed || n.webview == nil || args == nil {
+		if n.closed.Load() || n.webview == nil || args == nil {
 			return 0
 		}
 		if n.ctx.Err() != nil {
-			n.fail(n.ctx.Err())
+			n.destroy()
 			return 0
 		}
 		var success int32
@@ -1518,13 +2041,14 @@ func (n *nativeWindow) setup() error {
 		if success == 0 {
 			var status int32
 			hasStatus := hresult(com(args, 4, uintptr(unsafe.Pointer(&status)))) == nil
-			if hasStatus && status == 9 && (n.closeRequested || n.quitting) {
+			if hasStatus && status == 9 && (n.closeRequested || n.app.quitting) {
 				return 0
 			}
 			if hasStatus && status == 14 {
 				if !n.contentCommitted {
-					if !n.initialLoaded && !n.closeRequested && !n.quitting {
-						n.fail(errors.New("navigation canceled"))
+					if !n.initialLoaded && !n.closeRequested && !n.app.quitting {
+						n.reportError(errors.New("navigation canceled"))
+						n.destroy()
 					}
 					return 0
 				}
@@ -1538,7 +2062,8 @@ func (n *nativeWindow) setup() error {
 				if httpStatus <= 0 {
 					n.contentCommitted = false
 					if !n.initialLoaded {
-						n.fail(errors.New("navigation failed"))
+						n.reportError(errors.New("navigation failed"))
+						n.destroy()
 					}
 					return 0
 				}
@@ -1562,57 +2087,41 @@ func (n *nativeWindow) setup() error {
 		return err
 	}
 	closed := n.callback("{5C19E9E0-092F-486B-AFFA-CA8231913039}", func(_ uintptr, _ *comObject) uintptr {
-		if n.closed {
-			return 0
+		if !n.closed.Load() {
+			n.destroy()
 		}
-		n.postQuit()
 		return 0
 	})
 	if err := register(59, 60, closed); err != nil {
 		return err
 	}
 	completedObj, completed := newScalarCallback("{B99369F3-9B11-47B5-BC6F-8E7895FCEA17}", func(hr, _ uintptr) uintptr {
-		if n.closed {
+		if n.closed.Load() {
 			return 0
 		}
 		if err := hresult(hr); err != nil {
-			n.fail(err)
+			n.failInit(err)
+			n.destroy()
 			return 0
 		}
-		if n.ctx.Err() != nil {
-			n.fail(n.ctx.Err())
+		if err := createCtx.Err(); err != nil {
+			n.failInit(err)
+			n.destroy()
 			return 0
 		}
-		n.readyWG.Add(1)
-		go func() {
-			defer n.readyWG.Done()
-			n.onCloseReady.Store(true)
-			if n.options.OnReady != nil {
-				var panicErr error
-				func() {
-					defer func() {
-						if v := recover(); v != nil {
-							panicErr = fmt.Errorf("OnReady panic: %v", v)
-						}
-					}()
-					n.options.OnReady(&Window{native: n})
-				}()
-				if panicErr != nil {
-					_ = n.enqueue(func() { n.fail(panicErr) })
-					return
-				}
-			}
-			_ = n.enqueue(func() {
-				if n.closed || n.quitting || n.closing || n.closeRequested || n.webview == nil {
-					return
-				}
-				n.titleBarReady = true
-				n.publishTitleBarChange(true)
-				if err := hresult(com(n.webview, 5, uintptr(unsafe.Pointer(wide(resourceURL(n.options.EntryPath)))))); err != nil {
-					n.fail(err)
-				}
-			})
-		}()
+		if n.app.quitting || n.ctx.Err() != nil {
+			n.failInit(ErrClosed)
+			n.destroy()
+			return 0
+		}
+		if err := hresult(com(n.webview, 5, uintptr(unsafe.Pointer(wide(resourceURL(n.options.EntryPath)))))); err != nil {
+			n.failInit(err)
+			n.destroy()
+			return 0
+		}
+		if !n.deliverInit() {
+			n.destroy()
+		}
 		return 0
 	})
 	defer releaseCallback(completedObj)
@@ -1637,19 +2146,15 @@ func (n *nativeWindow) pixels(value int) int32 {
 	return int32((int64(value)*int64(n.dpi) + 48) / 96)
 }
 
-// requestClose 异步检查宿主关闭条件，保留校验期间的新请求并触发浏览器beforeunload
+// requestClose 异步检查窗口关闭条件，保留校验期间的新请求并触发浏览器beforeunload
 func (n *nativeWindow) requestClose() {
-	if n.activeTrayMenu != nil {
-		n.activeTrayMenu.endMenu()
-	}
 	if n.initializing {
 		n.initializing = false
-		n.cancel()
-		n.postQuit()
+		n.destroy()
 		return
 	}
 	if n.ctx.Err() != nil || n.webview == nil {
-		n.postQuit()
+		n.destroy()
 		return
 	}
 	if n.closing {
@@ -1675,7 +2180,7 @@ func (n *nativeWindow) requestClose() {
 		}
 		_ = n.enqueue(func() {
 			n.closing = false
-			if n.closed {
+			if n.closed.Load() {
 				return
 			}
 			pending := n.closePending
@@ -1687,16 +2192,17 @@ func (n *nativeWindow) requestClose() {
 				return
 			}
 			if n.webview == nil {
-				n.postQuit()
+				n.destroy()
 				return
 			}
 			cb, callback := newScalarCallback("{5C4889F0-5EF6-4C5A-952C-D8F1B92D0574}", func(hr, _ uintptr) uintptr {
-				if n.closed {
+				if n.closed.Load() {
 					return 0
 				}
 				n.closeRequested = false
 				if err := hresult(hr); err != nil {
-					n.fail(err)
+					n.reportError(err)
+					n.destroy()
 				}
 				return 0
 			})
@@ -1704,7 +2210,8 @@ func (n *nativeWindow) requestClose() {
 			n.closeRequested = true
 			if err := hresult(com(n.webview, 36, uintptr(unsafe.Pointer(wide("Page.close"))), uintptr(unsafe.Pointer(wide("{}"))), callback)); err != nil {
 				n.closeRequested = false
-				n.fail(err)
+				n.reportError(err)
+				n.destroy()
 			}
 		})
 	}()

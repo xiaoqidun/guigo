@@ -83,9 +83,9 @@ var (
 	linuxTrayClosedSignal uintptr
 )
 
-// linuxTray 的配置与原生字段仅由GTK线程访问
+// linuxTray 的配置与原生字段仅由应用原生主线程访问，不依赖GTK或WebKitGTK
 type linuxTray struct {
-	owner                 *nativeWindow
+	owner                 *nativeApp
 	options               TrayOptions
 	handle                *Tray
 	id, connection        uintptr
@@ -155,7 +155,7 @@ func trayPixmap(data []byte) (string, error) {
 	return text.String(), nil
 }
 
-// trayBuildVariants 预解析图标和提示GVariant以复用缓存，避免GTK主线程重复解析大文本
+// trayBuildVariants 预解析图标和提示GVariant以复用缓存，避免主线程重复解析大文本
 // 入参: options 托盘配置, pixmap 已编码像素数组文本
 // 返回: uintptr 图标GVariant, uintptr 提示GVariant, error 解析错误
 func trayBuildVariants(options TrayOptions, pixmap string) (uintptr, uintptr, error) {
@@ -172,7 +172,14 @@ func trayBuildVariants(options TrayOptions, pixmap string) (uintptr, uintptr, er
 	return pixmapVar, tooltipVar, nil
 }
 
-// linuxTrayHostChanged 响应监视服务或宿主离线上线，离线时恢复窗口，重建时自动重新注册
+// notifyUnavailable 异步通知调用方托盘宿主已不可用
+func (t *linuxTray) notifyUnavailable() {
+	if fn := t.options.OnUnavailable; fn != nil {
+		t.runTrayCallback(fn)
+	}
+}
+
+// linuxTrayHostChanged 响应监视服务或宿主离线上线，离线时通知调用方，重建时自动重新注册
 // 入参: connection 总线连接, sender 发送者, path 对象路径, iface 接口, signal 信号名, params 信号参数, data 托盘标识
 func linuxTrayHostChanged(connection uintptr, sender, path, iface, signal *byte, params, data uintptr) {
 	value, ok := linuxTrays.Load(data)
@@ -192,7 +199,7 @@ func linuxTrayHostChanged(connection uintptr, sender, path, iface, signal *byte,
 		t.hostGeneration++
 		if newOwner == "" {
 			t.handle.available.Store(false)
-			_ = t.owner.activate()
+			t.notifyUnavailable()
 		} else {
 			t.reregister(t.hostGeneration)
 		}
@@ -205,7 +212,7 @@ func linuxTrayHostChanged(connection uintptr, sender, path, iface, signal *byte,
 	}
 }
 
-// linuxTrayConnectionClosed 可能由GIO工作线程触发，只排队操作GTK资源
+// linuxTrayConnectionClosed 可能由GIO工作线程触发，只排队操作原生主线程资源
 // 入参: connection 总线连接, vanished 远端断开标志, failure 原生错误, data 托盘标识
 func linuxTrayConnectionClosed(connection uintptr, vanished int32, failure, data uintptr) {
 	if value, ok := linuxTrays.Load(data); ok {
@@ -213,7 +220,7 @@ func linuxTrayConnectionClosed(connection uintptr, vanished int32, failure, data
 		_ = t.owner.enqueue(func() {
 			if !t.closed {
 				t.release()
-				_ = t.owner.activate()
+				t.notifyUnavailable()
 			}
 		})
 	}
@@ -316,11 +323,11 @@ func linuxTrayProperty(connection uintptr, sender, path, iface, property *byte, 
 	return gdbus.Parse(0, text, 0, 0, failure)
 }
 
-// newTray 导出对象后在后台注册宿主，通过队列移交全部原生资源所有权以消除取消竞态
+// newTray 导出对象后在后台注册宿主，不依赖GTK或WebKitGTK，通过队列移交全部原生资源所有权
 // 入参: ctx 调用上下文, options 托盘配置
 // 返回: *Tray 托盘句柄, error 初始化错误
-func (n *nativeWindow) newTray(ctx context.Context, options TrayOptions) (*Tray, error) {
-	options, err := prepareTray(options, n.currentTitle(), n.iconData)
+func (a *nativeApp) newTray(ctx context.Context, options TrayOptions) (*Tray, error) {
+	options, err := prepareTray(options, a.options.AppID, a.iconData)
 	if err != nil {
 		return nil, err
 	}
@@ -344,7 +351,7 @@ func (n *nativeWindow) newTray(ctx context.Context, options TrayOptions) (*Tray,
 		}
 		return nil, fmt.Errorf("%w: %w", ErrTrayUnavailable, err)
 	}
-	defer gtk.Unref(connection)
+	defer glib.Unref(connection)
 	owner, err := trayHost(ctx, connection)
 	if err != nil {
 		gdbus.CloseAsync(connection, 0, 0, 0)
@@ -355,24 +362,24 @@ func (n *nativeWindow) newTray(ctx context.Context, options TrayOptions) (*Tray,
 		}
 		return nil, fmt.Errorf("%w: %w", ErrTrayUnavailable, err)
 	}
-	t := &linuxTray{owner: n, id: uintptr(linuxTrayIDs.Add(1)), ids: make(map[string]int32)}
+	t := &linuxTray{owner: a, id: uintptr(linuxTrayIDs.Add(1)), ids: make(map[string]int32)}
 	t.updateMenu(options)
 	t.handle = &Tray{setOptions: t.setOptions, close: t.close}
-	connRef := gtk.Ref(connection)
+	connRef := glib.Ref(connection)
 	releasePending := func() {
 		gdbus.CloseAsync(connRef, 0, 0, 0)
-		gtk.Unref(connRef)
+		glib.Unref(connRef)
 		gdbus.Unref(pixmapVar)
 		gdbus.Unref(tooltipVar)
 	}
 	exportDone := make(chan error, 1)
-	if err = n.enqueueCleanup(func() {
+	if err = a.enqueueCleanup(func() {
 		if err := ctx.Err(); err != nil {
 			releasePending()
 			exportDone <- err
 			return
 		}
-		if n.closed || t.closed {
+		if a.closed || a.quitting || t.closed {
 			releasePending()
 			exportDone <- ErrClosed
 			return
@@ -380,7 +387,7 @@ func (n *nativeWindow) newTray(ctx context.Context, options TrayOptions) (*Tray,
 		t.pixmapVariant = pixmapVar
 		t.tooltipVariant = tooltipVar
 		exportErr := t.export(connRef)
-		gtk.Unref(connRef)
+		glib.Unref(connRef)
 		exportDone <- exportErr
 	}, func() {
 		releasePending()
@@ -417,12 +424,12 @@ func (n *nativeWindow) newTray(ctx context.Context, options TrayOptions) (*Tray,
 		return nil, fmt.Errorf("%w: %w", ErrTrayUnavailable, callErr)
 	}
 	confirmDone := make(chan error, 1)
-	if err = n.enqueueCleanup(func() {
+	if err = a.enqueueCleanup(func() {
 		if err := ctx.Err(); err != nil {
 			confirmDone <- err
 			return
 		}
-		if n.closed {
+		if a.closed || a.quitting {
 			confirmDone <- ErrClosed
 			return
 		}
@@ -448,15 +455,15 @@ func (n *nativeWindow) newTray(ctx context.Context, options TrayOptions) (*Tray,
 	return t.handle, nil
 }
 
-// checkHostOffline 异步复查监视服务是否已无在线托盘宿主，核对世代号后再恢复窗口
+// checkHostOffline 异步复查监视服务是否已无在线托盘宿主，核对世代号后通知调用方
 // 入参: gen 触发复查时的宿主变更世代号
 func (t *linuxTray) checkHostOffline(gen uint64) {
 	if t.closed || t.connection == 0 {
 		return
 	}
-	connection := gtk.Ref(t.connection)
+	connection := glib.Ref(t.connection)
 	go func() {
-		defer gtk.Unref(connection)
+		defer glib.Unref(connection)
 		if t.owner.ctx.Err() != nil || t.handle.closed.Load() {
 			return
 		}
@@ -469,7 +476,7 @@ func (t *linuxTray) checkHostOffline(gen uint64) {
 		_ = t.owner.enqueue(func() {
 			if !t.closed && t.connection == connection && gen == t.hostGeneration {
 				t.handle.available.Store(false)
-				_ = t.owner.activate()
+				t.notifyUnavailable()
 			}
 		})
 	}()
@@ -486,9 +493,9 @@ func (t *linuxTray) reregister(gen uint64) {
 	if !t.reregistering.CompareAndSwap(false, true) {
 		return
 	}
-	connection := gtk.Ref(t.connection)
+	connection := glib.Ref(t.connection)
 	go func() {
-		defer gtk.Unref(connection)
+		defer glib.Unref(connection)
 		for {
 			t.reregisterPending.Store(false)
 			currentGen := t.reregisterGen.Load()
@@ -535,11 +542,11 @@ func (t *linuxTray) runTrayCallback(fn func()) {
 	}()
 }
 
-// setOptions 通过队列移交新值所有权并在GTK线程替换配置，信号失败时回滚状态且不回退已发revision
+// setOptions 通过队列移交新值所有权并在原生主线程替换配置，信号失败时回滚状态且不回退已发revision
 // 入参: ctx 调用上下文, options 完整新配置
 // 返回: error 配置或通信错误
 func (t *linuxTray) setOptions(ctx context.Context, options TrayOptions) error {
-	options, err := prepareTray(options, t.owner.currentTitle(), t.owner.iconData)
+	options, err := prepareTray(options, t.owner.options.AppID, t.owner.iconData)
 	if err != nil {
 		return err
 	}
@@ -562,7 +569,7 @@ func (t *linuxTray) setOptions(ctx context.Context, options TrayOptions) error {
 			done <- err
 			return
 		}
-		if t.closed {
+		if t.owner.closed || t.owner.quitting || t.closed {
 			freeNew()
 			done <- ErrClosed
 			return
@@ -645,7 +652,7 @@ func (t *linuxTray) setOptions(ctx context.Context, options TrayOptions) error {
 	}
 }
 
-// close 同步在GTK线程释放托盘对象与连接
+// close 同步在原生主线程释放托盘对象与连接
 // 返回: error 投递或关闭错误
 func (t *linuxTray) close() error {
 	done := make(chan error, 1)
@@ -658,11 +665,11 @@ func (t *linuxTray) close() error {
 	return <-done
 }
 
-// export 在GTK线程注册对象和信号，确保GDBus回调使用GTK主上下文
+// export 在原生主线程注册对象和信号，确保GDBus回调使用GLib默认主上下文
 // 入参: connection 私有总线连接
 // 返回: error 注册错误
 func (t *linuxTray) export(connection uintptr) (err error) {
-	t.connection = gtk.Ref(connection)
+	t.connection = glib.Ref(connection)
 	defer func() {
 		if err != nil {
 			t.release()
@@ -690,11 +697,11 @@ func (t *linuxTray) export(connection uintptr) (err error) {
 	t.subscription = gdbus.Subscribe(connection, trayBusInterface, trayBusInterface, "NameOwnerChanged", trayBusPath, &watcher[0], 0, linuxTraySignal, t.id, 0)
 	t.hostUnregSubscription = gdbus.Subscribe(connection, trayWatcher, trayWatcher, "StatusNotifierHostUnregistered", "/StatusNotifierWatcher", nil, 0, linuxTraySignal, t.id, 0)
 	t.hostRegSubscription = gdbus.Subscribe(connection, trayWatcher, trayWatcher, "StatusNotifierHostRegistered", "/StatusNotifierWatcher", nil, 0, linuxTraySignal, t.id, 0)
-	t.closedSignal = gtk.Connect(connection, "closed", linuxTrayClosedSignal, t.id, 0, 0)
+	t.closedSignal = glib.Connect(connection, "closed", linuxTrayClosedSignal, t.id, 0, 0)
 	return nil
 }
 
-// release 在GTK线程注销对象并异步关闭私有连接，释放缓存的GVariant，可重复调用
+// release 在原生主线程注销对象并异步关闭私有连接，释放缓存的GVariant，可重复调用
 func (t *linuxTray) release() {
 	if t.closed {
 		return
@@ -714,7 +721,7 @@ func (t *linuxTray) release() {
 	}
 	if t.connection != 0 {
 		if t.closedSignal != 0 {
-			gtk.SignalDisconnect(t.connection, t.closedSignal)
+			glib.SignalDisconnect(t.connection, t.closedSignal)
 		}
 		if t.subscription != 0 {
 			gdbus.Unsubscribe(t.connection, t.subscription)
@@ -729,7 +736,7 @@ func (t *linuxTray) release() {
 			gdbus.Unregister(t.connection, id)
 		}
 		gdbus.CloseAsync(t.connection, 0, 0, 0)
-		gtk.Unref(t.connection)
+		glib.Unref(t.connection)
 		t.connection = 0
 	}
 }

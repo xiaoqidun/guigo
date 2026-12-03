@@ -18,7 +18,10 @@ package guigo
 
 import "context"
 
-// nativeWindow 提供未适配平台的宿主占位类型
+// nativeApp 提供未适配平台的应用宿主占位类型
+type nativeApp struct{}
+
+// nativeWindow 提供未适配平台的窗口宿主占位类型
 type nativeWindow struct{}
 
 // supportsWindowMaterial 查询当前平台是否提供指定窗口材质
@@ -41,10 +44,71 @@ func openURL(raw string) error {
 	return ErrUnsupportedPlatform
 }
 
-// run 返回平台不支持错误
-// 入参: parent 运行上下文, o 宿主选项
+// listPrinters 返回未适配平台的设备查询错误
+// 入参: ctx 查询上下文
+// 返回: []PrinterInfo 空队列, error 平台错误
+func listPrinters(ctx context.Context) ([]PrinterInfo, error) {
+	return nil, ErrUnsupportedPlatform
+}
+
+// queryPrinter 返回未适配平台的设备查询错误
+// 入参: ctx 查询上下文, o 设备打印选项
+// 返回: PrinterProfile 空设备信息, error 平台错误
+func queryPrinter(ctx context.Context, o PrintOptions) (PrinterProfile, error) {
+	return PrinterProfile{}, ErrUnsupportedPlatform
+}
+
+// runApp 返回平台不支持错误
+// 入参: parent 运行上下文, o 应用选项
 // 返回: error 平台错误
-func run(parent context.Context, o Options) error {
+func runApp(parent context.Context, o AppOptions) error {
+	return ErrUnsupportedPlatform
+}
+
+// quit 返回未适配平台错误
+// 返回: error 平台错误
+func (a *nativeApp) quit() error {
+	return ErrUnsupportedPlatform
+}
+
+// listWindows 返回未适配平台的空窗口列表
+// 返回: []*Window 空列表
+func (a *nativeApp) listWindows() []*Window {
+	return nil
+}
+
+// newTray 返回未适配平台错误
+// 入参: ctx 调用上下文, options 托盘配置
+// 返回: *Tray 空句柄, error 平台错误
+func (a *nativeApp) newTray(ctx context.Context, options TrayOptions) (*Tray, error) {
+	return nil, ErrUnsupportedPlatform
+}
+
+// newWindow 返回未适配平台错误
+// 入参: ctx 创建上下文, options 窗口选项
+// 返回: *Window 空句柄, error 平台错误
+func (a *nativeApp) newWindow(ctx context.Context, options WindowOptions) (*Window, error) {
+	return nil, ErrUnsupportedPlatform
+}
+
+// dialog 返回平台不支持错误
+// 入参: ctx 调用上下文, owner 所属窗口, o 对话框选项, mode 对话框类型
+// 返回: string 空路径, error 平台错误
+func (a *nativeApp) dialog(ctx context.Context, owner *nativeWindow, o DialogOptions, mode int) (string, error) {
+	return "", ErrUnsupportedPlatform
+}
+
+// dialogs 返回平台不支持错误
+// 入参: ctx 调用上下文, owner 所属窗口, o 对话框选项, mode 对话框类型
+// 返回: []string 空路径列表, error 平台错误
+func (a *nativeApp) dialogs(ctx context.Context, owner *nativeWindow, o DialogOptions, mode int) ([]string, error) {
+	return nil, ErrUnsupportedPlatform
+}
+
+// showPrinterProperties 返回未适配平台的设备属性错误
+// 入参: ctx 调用上下文, owner 所属窗口, name 系统队列名称
+// 返回: error 平台错误
+func (a *nativeApp) showPrinterProperties(ctx context.Context, owner *nativeWindow, name string) error {
 	return ErrUnsupportedPlatform
 }
 
@@ -58,20 +122,6 @@ func (n *nativeWindow) activate() error {
 // 返回: error 平台错误
 func (n *nativeWindow) hide() error {
 	return ErrUnsupportedPlatform
-}
-
-// listPrinters 返回未适配平台的设备查询错误
-// 入参: ctx 查询上下文
-// 返回: []PrinterInfo 空队列, error 平台错误
-func (n *nativeWindow) listPrinters(ctx context.Context) ([]PrinterInfo, error) {
-	return nil, ErrUnsupportedPlatform
-}
-
-// queryPrinter 返回未适配平台的设备查询错误
-// 入参: ctx 查询上下文, o 设备打印选项
-// 返回: PrinterProfile 空设备信息, error 平台错误
-func (n *nativeWindow) queryPrinter(ctx context.Context, o PrintOptions) (PrinterProfile, error) {
-	return PrinterProfile{}, ErrUnsupportedPlatform
 }
 
 // showPrinterProperties 返回未适配平台的设备属性错误
@@ -168,11 +218,4 @@ func (n *nativeWindow) setTitleBarColors(colors TitleBarColors) error {
 // 返回: error 平台错误
 func (n *nativeWindow) setWindowMaterial(material WindowMaterial) error {
 	return ErrUnsupportedPlatform
-}
-
-// newTray 返回未适配平台错误
-// 入参: ctx 调用上下文, options 托盘配置
-// 返回: *Tray 空句柄, error 平台错误
-func (n *nativeWindow) newTray(ctx context.Context, options TrayOptions) (*Tray, error) {
-	return nil, ErrUnsupportedPlatform
 }

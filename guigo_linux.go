@@ -43,12 +43,13 @@ const (
 	maxPendingEvents        = 1024
 )
 
-// Linux窗口宿主全局运行状态、固定GTK线程、窗口代际标识与原生回调表
+// Linux应用宿主全局运行状态、固定原生线程、代际标识与原生回调表
 var (
-	active         atomic.Pointer[nativeWindow]
+	activeApp      atomic.Pointer[nativeApp]
 	linuxRunning   atomic.Bool
 	linuxThread    sync.Once
 	linuxRuns      = make(chan linuxRun)
+	linuxAppIDs    atomic.Uint64
 	linuxWindowIDs atomic.Uint64
 	linuxCallbacks = struct {
 		tick, closing, closed, loaded, message, scheme, headers, policy, failed, dialog, drop, loadFailed, startup uintptr
@@ -56,56 +57,95 @@ var (
 	}{}
 )
 
-// nativeWindow 保存GTK线程拥有的窗口及页面状态
+// linuxWebSession 保存按数据目录引用计数共享的WebKit上下文与网络会话
+type linuxWebSession struct {
+	dir        string
+	webContext uintptr
+	session    uintptr
+	refs       int
+}
+
+// nativeApp 保存Linux应用级事件循环宿主、托盘、对话框与多窗口路由表
+type nativeApp struct {
+	options             AppOptions
+	iconData            []byte
+	appID               uintptr
+	mu                  sync.Mutex
+	queue               []linuxJob
+	source              uint32
+	closed              bool
+	quitting            bool
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	done                chan struct{}
+	loop                uintptr
+	gtkReady            bool
+	windows             map[uintptr]*nativeWindow
+	windowsByWidget     map[uintptr]*nativeWindow
+	windowsByView       map[uintptr]*nativeWindow
+	windowsByManager    map[uintptr]*nativeWindow
+	windowsByDrop       map[uintptr]*nativeWindow
+	windowsByOverlay    map[uintptr]*nativeWindow
+	windowsByControl    map[uintptr]*nativeWindow
+	sessions            map[string]*linuxWebSession
+	trays               map[uintptr]*linuxTray
+	dialogsPending      map[uintptr]*linuxDialog
+	dialogShutdownTimer uint32
+	printModalDepth     int
+	quitPending         bool
+	readyWG             sync.WaitGroup
+	closeWG             sync.WaitGroup
+	onCloseReady        atomic.Bool
+	err                 error
+}
+
+// nativeWindow 保存固定原生线程拥有的单个GTK窗口及WebKitGTK页面状态
 type nativeWindow struct {
-	options                                          Options
-	title                                            string
-	windowID                                         uintptr
-	mu                                               sync.Mutex
-	queue                                            []linuxJob
-	closed                                           bool
-	ctx                                              context.Context
-	cancel                                           context.CancelFunc
-	done                                             chan struct{}
-	window, view, manager, webContext, session, loop uintptr
-	filterStore, filterCancel                        uintptr
-	dropTarget                                       uintptr
-	captionOverlay, dragOverlay                      uintptr
-	captionControls                                  [2]uintptr
-	captionStyle, captionDisplay                     uintptr
-	dragHandles                                      []linuxDragHandle
-	titleBarColors                                   TitleBarColors
-	titleInfo                                        TitleBarInfo
-	titleScale                                       int32
-	readyWG, titleBarWG                              sync.WaitGroup
-	titleCallbacksReady                              bool
-	titleInfoSet, titleUpdatePending                 bool
-	titleCallbackRunning, titleCallbackPending       bool
-	pageCtx                                          context.Context
-	pageCancel                                       context.CancelFunc
-	calls                                            *callQueue
-	generation                                       uint64
-	ready, closing                                   bool
-	closePending                                     bool
-	pendingEvents                                    []string
-	resources                                        map[uintptr]bool
-	dialogsPending                                   map[uintptr]*linuxDialog
-	dialogShutdownTimer                              uint32
-	printModalDepth                                  int
-	quitPending                                      bool
-	iconDir                                          string
-	iconData                                         []byte
-	trays                                            map[uintptr]*linuxTray
-	bridgeToken                                      string
-	receiveToken                                     string
-	source, startupTimer                             uint32
-	onReadyDone                                      bool
-	filterDone                                       bool
-	entryLoaded                                      bool
-	onCloseReady                                     atomic.Bool
-	shown                                            bool
-	hidden                                           bool
-	err                                              error
+	app                                        *nativeApp
+	handle                                     *Window
+	options                                    WindowOptions
+	windowID                                   uintptr
+	mu                                         sync.Mutex
+	closed                                     bool
+	delivered                                  atomic.Bool
+	onCloseSent                                bool
+	ctx                                        context.Context
+	cancel                                     context.CancelFunc
+	done                                       chan struct{}
+	sessionEntry                               *linuxWebSession
+	window, view, manager                      uintptr
+	filterStore, filterCancel                  uintptr
+	dropTarget                                 uintptr
+	captionOverlay, dragOverlay                uintptr
+	captionControls                            [2]uintptr
+	captionStyle, captionDisplay               uintptr
+	dragHandles                                []linuxDragHandle
+	titleBarColors                             TitleBarColors
+	titleInfo                                  TitleBarInfo
+	titleScale                                 int32
+	titleBarWG                                 sync.WaitGroup
+	titleCallbacksReady                        bool
+	titleInfoSet, titleUpdatePending           bool
+	titleCallbackRunning, titleCallbackPending bool
+	pageCtx                                    context.Context
+	pageCancel                                 context.CancelFunc
+	calls                                      *callQueue
+	generation                                 uint64
+	ready, closing                             bool
+	closePending                               bool
+	pendingEvents                              []string
+	resources                                  map[uintptr]bool
+	printModalDepth                            int
+	destroyPending                             bool
+	iconDir                                    string
+	iconData                                   []byte
+	bridgeToken                                string
+	receiveToken                               string
+	startupTimer                               uint32
+	filterDone                                 bool
+	entryLoaded                                bool
+	shown                                      bool
+	hidden                                     bool
 }
 
 // linuxJob 保存线程操作及关闭时的资源释放操作
@@ -114,16 +154,16 @@ type linuxJob struct {
 	discard func()
 }
 
-// linuxRunResult 保存固定GTK线程的退出错误及关闭回调资格
+// linuxRunResult 保存固定原生线程的退出错误及关闭回调资格
 type linuxRunResult struct {
 	onCloseReady bool
 	err          error
 }
 
-// linuxRun 保存传给固定GTK线程的运行请求
+// linuxRun 保存传给固定原生线程的运行请求
 type linuxRun struct {
 	parent  context.Context
-	options Options
+	options AppOptions
 	result  chan linuxRunResult
 }
 
@@ -162,10 +202,10 @@ func supportsWindowMaterial(material WindowMaterial) bool {
 	return material == WindowSolid
 }
 
-// run 在固定GTK线程创建窗口并等待退出，释放运行锁后在调用方Goroutine执行OnClose
-// 入参: parent 运行上下文, o 宿主选项
+// runApp 在固定原生线程启动应用事件循环，退出后在调用方Goroutine执行OnClose
+// 入参: parent 运行上下文, o 应用选项
 // 返回: error 启动或上下文错误
-func run(parent context.Context, o Options) error {
+func runApp(parent context.Context, o AppOptions) error {
 	if !linuxRunning.CompareAndSwap(false, true) {
 		return ErrAlreadyRunning
 	}
@@ -173,7 +213,7 @@ func run(parent context.Context, o Options) error {
 		go func() {
 			runtime.LockOSThread()
 			for request := range linuxRuns {
-				onCloseReady, err := runLinux(request.parent, request.options)
+				onCloseReady, err := runLinuxApp(request.parent, request.options)
 				request.result <- linuxRunResult{onCloseReady: onCloseReady, err: err}
 			}
 		}()
@@ -188,95 +228,357 @@ func run(parent context.Context, o Options) error {
 	return outcome.err
 }
 
-// runLinux 创建GTK窗口并运行原生事件循环
-// 入参: parent 运行上下文, o 宿主选项
+// runLinuxApp 仅加载GLib基础层并运行主循环，不预先加载GTK4或WebKitGTK
+// 入参: parent 运行上下文, o 应用选项
 // 返回: onCloseReady 是否需要执行OnClose, err 启动或上下文错误
-func runLinux(parent context.Context, o Options) (onCloseReady bool, err error) {
-	n := &nativeWindow{options: o, title: o.Title, windowID: uintptr(linuxWindowIDs.Add(1)), titleBarColors: o.TitleBarColors, bridgeToken: rand.Text(), receiveToken: rand.Text(), done: make(chan struct{}), resources: make(map[uintptr]bool), dialogsPending: make(map[uintptr]*linuxDialog)}
-	active.Store(n)
-	defer active.Store(nil)
+func runLinuxApp(parent context.Context, o AppOptions) (onCloseReady bool, err error) {
+	a := &nativeApp{
+		options:          o,
+		appID:            uintptr(linuxAppIDs.Add(1)),
+		done:             make(chan struct{}),
+		windows:          make(map[uintptr]*nativeWindow),
+		windowsByWidget:  make(map[uintptr]*nativeWindow),
+		windowsByView:    make(map[uintptr]*nativeWindow),
+		windowsByManager: make(map[uintptr]*nativeWindow),
+		windowsByDrop:    make(map[uintptr]*nativeWindow),
+		windowsByOverlay: make(map[uintptr]*nativeWindow),
+		windowsByControl: make(map[uintptr]*nativeWindow),
+		sessions:         make(map[string]*linuxWebSession),
+		dialogsPending:   make(map[uintptr]*linuxDialog),
+	}
+	activeApp.Store(a)
+	defer activeApp.Store(nil)
 	if err := parent.Err(); err != nil {
 		return false, err
 	}
-	if err := loadLinux(o.LibraryPath); err != nil {
+	iconBytes, err := iconData(o.Icon, o.IconPath)
+	if err != nil {
+		return false, err
+	}
+	a.iconData = iconBytes
+	if err := loadGLib(); err != nil {
 		return false, err
 	}
 	if o.AppID != "" {
 		var restore []byte
 		hasPrevious := false
-		if previous := gtk.GetPrgname(); previous != nil {
+		if previous := glib.GetPrgname(); previous != nil {
 			hasPrevious = true
 			restore = append([]byte(nativeString(previous)), 0)
 		}
 		defer func() {
 			if hasPrevious {
-				gtk.Prgname(&restore[0])
+				glib.Prgname(&restore[0])
 				runtime.KeepAlive(restore)
 			} else {
-				gtk.Prgname(nil)
+				glib.Prgname(nil)
 			}
 		}()
 		name := append([]byte(o.AppID), 0)
-		gtk.Prgname(&name[0])
+		glib.Prgname(&name[0])
 		runtime.KeepAlive(name)
 	}
+	a.ctx, a.cancel = context.WithCancel(parent)
+	defer a.cancel()
+	a.loop = glib.LoopNew(0, 0)
+	defer glib.LoopUnref(a.loop)
+	defer func() {
+		a.shutdown()
+		if a.dialogShutdownTimer != 0 {
+			glib.SourceRemove(a.dialogShutdownTimer)
+			a.dialogShutdownTimer = 0
+		}
+		a.mu.Lock()
+		source := a.source
+		a.source = 0
+		a.mu.Unlock()
+		if source != 0 {
+			glib.SourceRemove(source)
+		}
+		for _, session := range a.sessions {
+			if session.session != 0 {
+				glib.Unref(session.session)
+			}
+			if session.webContext != 0 {
+				glib.Unref(session.webContext)
+			}
+		}
+		a.sessions = nil
+		a.readyWG.Wait()
+		a.closeWG.Wait()
+		onCloseReady = a.onCloseReady.Load()
+	}()
+	stopCancel := context.AfterFunc(a.ctx, func() { _ = a.enqueue(a.shutdown) })
+	defer stopCancel()
+	a.onCloseReady.Store(true)
+	if o.OnReady != nil {
+		a.readyWG.Add(1)
+		go func() {
+			defer a.readyWG.Done()
+			var panicErr error
+			func() {
+				defer func() {
+					if v := recover(); v != nil {
+						panicErr = fmt.Errorf("OnReady panic: %v", v)
+					}
+				}()
+				o.OnReady(&App{native: a})
+			}()
+			if panicErr != nil {
+				_ = a.enqueue(func() { a.fail(panicErr) })
+			}
+		}()
+	}
+	glib.LoopRun(a.loop)
+	if a.err != nil {
+		return a.onCloseReady.Load(), a.err
+	}
+	return a.onCloseReady.Load(), parent.Err()
+}
+
+// ensureGTK 在固定主线程按需加载并初始化GTK4
+// 返回: error 加载或显示连接错误
+func (a *nativeApp) ensureGTK() error {
+	if a.gtkReady {
+		return nil
+	}
+	if err := loadGTK(); err != nil {
+		return err
+	}
 	if gtk.Init() == 0 {
-		return false, fmt.Errorf("%w: GTK could not open display", ErrRuntimeUnavailable)
+		return fmt.Errorf("%w: GTK could not open display", ErrRuntimeUnavailable)
 	}
-	data, err := iconData(o)
+	a.gtkReady = true
+	return nil
+}
+
+// ensureWebKit 在固定主线程按需加载GTK4与WebKitGTK6
+// 入参: path 显式运行时路径
+// 返回: error 加载错误
+func (a *nativeApp) ensureWebKit(path string) error {
+	if err := a.ensureGTK(); err != nil {
+		return err
+	}
+	return loadWebKit(path)
+}
+
+// acquireSession 按数据目录共享或新建WebKit上下文与网络会话，仅在原生主线程调用
+// 入参: dir 数据目录绝对路径
+// 返回: *linuxWebSession 共享会话, error 创建错误
+func (a *nativeApp) acquireSession(dir string) (*linuxWebSession, error) {
+	if existing := a.sessions[dir]; existing != nil {
+		existing.refs++
+		return existing, nil
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	webContext := webkit.ContextNew()
+	session := webkit.SessionNew(filepath.Join(dir, "data"), filepath.Join(dir, "cache"))
+	if proxy := webkit.ProxyNew("http://127.0.0.1:0", 0); proxy != 0 {
+		webkit.SessionProxy(session, 2, proxy)
+		webkit.ProxyFree(proxy)
+	}
+	security := webkit.Security(webContext)
+	webkit.SecureScheme(security, "guigo")
+	webkit.CorsScheme(security, "guigo")
+	webkit.RegisterScheme(webContext, "guigo", linuxCallbacks.scheme, 0, 0)
+	entry := &linuxWebSession{dir: dir, webContext: webContext, session: session, refs: 1}
+	a.sessions[dir] = entry
+	return entry, nil
+}
+
+// releaseSession 递减共享WebKit会话引用，归零后释放原生对象
+// 入参: entry 共享会话
+func (a *nativeApp) releaseSession(entry *linuxWebSession) {
+	if entry == nil {
+		return
+	}
+	entry.refs--
+	if entry.refs > 0 {
+		return
+	}
+	delete(a.sessions, entry.dir)
+	if entry.session != 0 {
+		glib.Unref(entry.session)
+		entry.session = 0
+	}
+	if entry.webContext != 0 {
+		glib.Unref(entry.webContext)
+		entry.webContext = 0
+	}
+}
+
+// quit 请求退出应用主循环
+// 返回: error 投递错误
+func (a *nativeApp) quit() error {
+	return a.enqueue(a.shutdown)
+}
+
+// listWindows 返回当前活动窗口快照
+// 返回: []*Window 活动窗口列表
+func (a *nativeApp) listWindows() []*Window {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed || len(a.windows) == 0 {
+		return nil
+	}
+	result := make([]*Window, 0, len(a.windows))
+	for _, w := range a.windows {
+		if w.delivered.Load() && !w.isClosed() {
+			result = append(result, w.handle)
+		}
+	}
+	return result
+}
+
+// newWindow 在固定原生线程创建新的GTK与WebKitGTK窗口并返回句柄
+// 入参: ctx 创建上下文, o 窗口选项
+// 返回: *Window 窗口句柄, error 创建错误
+func (a *nativeApp) newWindow(ctx context.Context, o WindowOptions) (*Window, error) {
+	dir, err := resolveUserDataDir(o.UserDataDir, a.options.UserDataDir, a.options.AppID)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	dir := o.UserDataDir
-	if dir == "" {
-		dir, err = DefaultUserDataDir(o.AppID)
+	libraryPath := o.LibraryPath
+	if libraryPath == "" {
+		libraryPath = a.options.LibraryPath
+	}
+	var iconBytes []byte
+	if len(o.Icon) != 0 || o.IconPath != "" {
+		iconBytes, err = iconData(o.Icon, o.IconPath)
+		if err != nil {
+			return nil, err
+		}
 	} else {
-		dir, err = filepath.Abs(dir)
+		iconBytes = a.iconData
 	}
-	if err != nil {
-		return false, err
+	o.UserDataDir = dir
+	o.LibraryPath = libraryPath
+	type windowResult struct {
+		win *Window
+		err error
 	}
-	if err = os.MkdirAll(dir, 0700); err != nil {
-		return false, err
+	done := make(chan windowResult, 1)
+	var state atomic.Int32
+	if err = a.enqueueCleanup(func() {
+		if state.Load() != 0 {
+			return
+		}
+		fail := func(err error) {
+			state.CompareAndSwap(0, 2)
+			done <- windowResult{err: err}
+		}
+		if a.closed || a.quitting {
+			fail(ErrClosed)
+			return
+		}
+		if err := ctx.Err(); err != nil {
+			fail(err)
+			return
+		}
+		if err := a.ensureWebKit(o.LibraryPath); err != nil {
+			fail(err)
+			return
+		}
+		sessionEntry, err := a.acquireSession(dir)
+		if err != nil {
+			fail(err)
+			return
+		}
+		n := &nativeWindow{
+			app:            a,
+			options:        o,
+			windowID:       uintptr(linuxWindowIDs.Add(1)),
+			titleBarColors: o.TitleBarColors,
+			bridgeToken:    rand.Text(),
+			receiveToken:   rand.Text(),
+			done:           make(chan struct{}),
+			resources:      make(map[uintptr]bool),
+			sessionEntry:   sessionEntry,
+			iconData:       iconBytes,
+			hidden:         o.Hidden,
+		}
+		n.handle = &Window{native: n}
+		n.ctx, n.cancel = context.WithCancel(a.ctx)
+		if err := n.setup(dir); err != nil {
+			n.destroy()
+			fail(err)
+			return
+		}
+		if a.closed || a.quitting {
+			n.destroy()
+			fail(ErrClosed)
+			return
+		}
+		if err := ctx.Err(); err != nil {
+			n.destroy()
+			fail(err)
+			return
+		}
+		if !state.CompareAndSwap(0, 1) {
+			n.destroy()
+			return
+		}
+		n.delivered.Store(true)
+		n.startTitleCallbacks()
+		n.maybeLoadEntry()
+		done <- windowResult{win: n.handle}
+	}, func() {
+		if state.CompareAndSwap(0, 2) {
+			done <- windowResult{err: ErrClosed}
+		}
+	}); err != nil {
+		return nil, err
 	}
-	n.ctx, n.cancel = context.WithCancel(parent)
-	defer n.cancel()
-	n.webContext = gtk.ContextNew()
-	n.session = gtk.SessionNew(filepath.Join(dir, "data"), filepath.Join(dir, "cache"))
-	if proxy := gtk.ProxyNew("http://127.0.0.1:0", 0); proxy != 0 {
-		gtk.SessionProxy(n.session, 2, proxy)
-		gtk.ProxyFree(proxy)
+	select {
+	case res := <-done:
+		return res.win, res.err
+	case <-ctx.Done():
+		if state.CompareAndSwap(0, 2) {
+			return nil, ctx.Err()
+		}
+		select {
+		case res := <-done:
+			return res.win, res.err
+		case <-a.done:
+			return nil, ErrClosed
+		}
+	case <-a.done:
+		if state.CompareAndSwap(0, 2) {
+			return nil, ErrClosed
+		}
+		select {
+		case res := <-done:
+			return res.win, res.err
+		default:
+			return nil, ErrClosed
+		}
 	}
-	n.manager = gtk.ManagerNew()
-	n.loop = gtk.LoopNew(0, 0)
-	defer gtk.Unref(n.webContext)
-	defer gtk.Unref(n.session)
-	defer gtk.Unref(n.manager)
-	defer gtk.LoopUnref(n.loop)
-	security := gtk.Security(n.webContext)
-	gtk.SecureScheme(security, "guigo")
-	gtk.CorsScheme(security, "guigo")
-	gtk.RegisterScheme(n.webContext, "guigo", linuxCallbacks.scheme, 0, 0)
-	gtk.Connect(n.manager, "script-message-received::guigo", linuxCallbacks.message, 0, 0, 0)
-	if gtk.RegisterMessage(n.manager, "guigo", 0) == 0 {
-		return false, errors.New("register script message handler")
+}
+
+// setup 在固定原生线程构建GTK窗口、WebKit视图、外网拦截及事件路由
+// 入参: dir 数据目录绝对路径
+// 返回: error 创建错误
+func (n *nativeWindow) setup(dir string) error {
+	a := n.app
+	n.manager = webkit.ManagerNew()
+	glib.Connect(n.manager, "script-message-received::guigo", linuxCallbacks.message, 0, 0, 0)
+	if webkit.RegisterMessage(n.manager, "guigo", 0) == 0 {
+		return errors.New("register script message handler")
 	}
-	script := gtk.ScriptNew(linuxBridgeScript(n.bridgeToken, n.receiveToken), 1, 0, 0, 0)
-	gtk.AddScript(n.manager, script)
-	gtk.ScriptUnref(script)
-	n.filterStore = gtk.FilterStoreNew(filepath.Join(dir, "filters"))
+	script := webkit.ScriptNew(linuxBridgeScript(n.bridgeToken, n.receiveToken), 1, 0, 0, 0)
+	webkit.AddScript(n.manager, script)
+	webkit.ScriptUnref(script)
+	n.filterStore = webkit.FilterStoreNew(filepath.Join(dir, "filters"))
 	if n.filterStore != 0 {
-		defer gtk.Unref(n.filterStore)
 		rules := []byte(linuxBlockExternalRules)
-		bytesObj := gtk.BytesNew(unsafe.Pointer(&rules[0]), uintptr(len(rules)))
+		bytesObj := glib.BytesNew(unsafe.Pointer(&rules[0]), uintptr(len(rules)))
 		runtime.KeepAlive(rules)
 		if bytesObj != 0 {
-			n.filterCancel = gtk.CancelNew()
-			if n.filterCancel != 0 {
-				defer gtk.Unref(n.filterCancel)
-			}
-			gtk.FilterSave(n.filterStore, "guigo-block-external", bytesObj, n.filterCancel, linuxCallbacks.filterSaved, n.windowID)
-			gtk.BytesUnref(bytesObj)
+			n.filterCancel = glib.CancelNew()
+			webkit.FilterSave(n.filterStore, "guigo-block-external", bytesObj, n.filterCancel, linuxCallbacks.filterSaved, n.windowID)
+			glib.BytesUnref(bytesObj)
 		} else {
 			n.filterDone = true
 		}
@@ -285,130 +587,192 @@ func runLinux(parent context.Context, o Options) (onCloseReady bool, err error) 
 	}
 	n.view = n.newView()
 	if n.view == 0 {
-		return false, errors.New("create WebKitGTK view")
+		return errors.New("create WebKitGTK view")
 	}
-	gtk.Sink(n.view)
-	defer gtk.Unref(n.view)
+	glib.Sink(n.view)
 	n.window = gtk.WindowNew()
-	gtk.Ref(n.window)
-	defer gtk.Unref(n.window)
-	defer func() {
-		gtk.Destroy(n.window)
-		for range 64 {
-			if gtk.ContextIteration(0, 0) == 0 {
-				break
-			}
-		}
-		if n.iconDir != "" {
-			_ = os.RemoveAll(n.iconDir)
-		}
-	}()
-	gtk.Title(n.window, o.Title)
-	gtk.Size(n.window, int32(o.Width), int32(o.Height))
-	gtk.Minimum(n.view, int32(o.MinWidth), int32(o.MinHeight))
-	gtk.Resizable(n.window, linuxBool(!o.FixedSize))
+	glib.Ref(n.window)
+	gtk.Title(n.window, n.options.Title)
+	gtk.Size(n.window, int32(n.options.Width), int32(n.options.Height))
+	gtk.Minimum(n.view, int32(n.options.MinWidth), int32(n.options.MinHeight))
+	gtk.Resizable(n.window, linuxBool(!n.options.FixedSize))
+	a.mu.Lock()
+	a.windows[n.windowID] = n
+	a.mu.Unlock()
+	a.windowsByWidget[n.window] = n
+	a.windowsByView[n.view] = n
+	a.windowsByManager[n.manager] = n
 	n.initTitleBar()
-	defer n.freeTitleBarColors()
-	if len(data) != 0 {
-		n.iconData = data
+	if len(n.iconData) != 0 {
+		var err error
 		n.iconDir, err = linuxIconDirectory()
 		if err != nil {
-			return false, err
+			return err
 		}
 		iconName := filepath.Base(n.iconDir)
-		if err = os.WriteFile(filepath.Join(n.iconDir, iconName+".png"), data, 0600); err != nil {
-			return false, err
+		if err = os.WriteFile(filepath.Join(n.iconDir, iconName+".png"), n.iconData, 0600); err != nil {
+			return err
 		}
 		gtk.IconPath(gtk.IconTheme(gtk.Display(n.window)), n.iconDir)
 		gtk.IconName(n.window, iconName)
 	}
-	gtk.Connect(n.window, "close-request", linuxCallbacks.closing, 0, 0, 0)
-	gtk.Connect(n.view, "close", linuxCallbacks.closed, 0, 0, 0)
-	gtk.Connect(n.view, "load-changed", linuxCallbacks.loaded, 0, 0, 0)
-	gtk.Connect(n.view, "load-failed", linuxCallbacks.loadFailed, 0, 0, 0)
-	gtk.Connect(n.view, "decide-policy", linuxCallbacks.policy, 0, 0, 0)
-	gtk.Connect(n.view, "web-process-terminated", linuxCallbacks.failed, 0, 0, 0)
-	if o.OnDrop != nil {
+	glib.Connect(n.window, "close-request", linuxCallbacks.closing, 0, 0, 0)
+	glib.Connect(n.view, "close", linuxCallbacks.closed, 0, 0, 0)
+	glib.Connect(n.view, "load-changed", linuxCallbacks.loaded, 0, 0, 0)
+	glib.Connect(n.view, "load-failed", linuxCallbacks.loadFailed, 0, 0, 0)
+	glib.Connect(n.view, "decide-policy", linuxCallbacks.policy, 0, 0, 0)
+	glib.Connect(n.view, "web-process-terminated", linuxCallbacks.failed, 0, 0, 0)
+	if n.options.OnDrop != nil {
 		target := gtk.DropNew(gtk.DropType(), 1)
 		n.dropTarget = target
+		a.windowsByDrop[target] = n
 		gtk.ControllerPhase(target, 1)
-		gtk.Connect(target, "drop", linuxCallbacks.drop, 0, 0, 0)
+		glib.Connect(target, "drop", linuxCallbacks.drop, 0, 0, 0)
 		gtk.AddController(n.view, target)
 	}
 	n.newPage()
-	defer func() {
+	return nil
+}
+
+// destroy 在固定原生线程释放单个窗口及其GTK与WebKit资源，不影响应用和其他窗口
+func (n *nativeWindow) destroy() {
+	n.mu.Lock()
+	first := !n.closed
+	n.closed = true
+	n.mu.Unlock()
+	a := n.app
+	if first {
+		linuxPrintOperations.Range(func(key, value any) bool {
+			if value.(*linuxPrintOperation).owner == n {
+				linuxEndPrint(key.(uintptr), ErrClosed)
+			}
+			return true
+		})
 		if n.startupTimer != 0 {
-			gtk.SourceRemove(n.startupTimer)
+			glib.SourceRemove(n.startupTimer)
 			n.startupTimer = 0
 		}
-		if n.dialogShutdownTimer != 0 {
-			gtk.SourceRemove(n.dialogShutdownTimer)
-			n.dialogShutdownTimer = 0
+		if n.filterCancel != 0 {
+			glib.Cancel(n.filterCancel)
 		}
-		n.mu.Lock()
-		source := n.source
-		n.source = 0
-		n.mu.Unlock()
-		if source != 0 {
-			gtk.SourceRemove(source)
+		n.cancel()
+		if n.pageCancel != nil {
+			n.pageCancel()
 		}
-		n.readyWG.Wait()
-		n.titleBarWG.Wait()
-		onCloseReady = n.onCloseReady.Load()
-	}()
-	defer n.shutdown()
-	stopCancel := context.AfterFunc(n.ctx, func() { _ = n.enqueue(n.shutdown) })
-	defer stopCancel()
-	n.readyWG.Add(1)
-	go func() {
-		defer n.readyWG.Done()
-		n.onCloseReady.Store(true)
-		if o.OnReady != nil {
-			var panicErr error
-			func() {
-				defer func() {
-					if v := recover(); v != nil {
-						panicErr = fmt.Errorf("OnReady panic: %v", v)
-					}
-				}()
-				o.OnReady(&Window{native: n})
-			}()
-			if panicErr != nil {
-				_ = n.enqueue(func() { n.fail(panicErr) })
-				return
+		close(n.done)
+		for _, d := range a.dialogsPending {
+			if d.owner == n {
+				glib.Cancel(d.cancel)
 			}
 		}
-		n.startTitleCallbacks()
-		_ = n.enqueue(func() {
-			n.onReadyDone = true
-			n.maybeLoadEntry()
-		})
-	}()
-	gtk.LoopRun(n.loop)
-	if n.err != nil {
-		return n.onCloseReady.Load(), n.err
+		for request := range n.resources {
+			n.finishResponse(request, 499, nil)
+		}
 	}
-	return n.onCloseReady.Load(), parent.Err()
+	if n.printModalDepth > 0 {
+		n.destroyPending = true
+		return
+	}
+	if n.window != 0 || n.view != 0 || n.manager != 0 || n.sessionEntry != nil {
+		a.mu.Lock()
+		delete(a.windows, n.windowID)
+		a.mu.Unlock()
+		if n.window != 0 {
+			delete(a.windowsByWidget, n.window)
+		}
+		if n.view != 0 {
+			delete(a.windowsByView, n.view)
+		}
+		if n.manager != 0 {
+			delete(a.windowsByManager, n.manager)
+		}
+		if n.dropTarget != 0 {
+			delete(a.windowsByDrop, n.dropTarget)
+			n.dropTarget = 0
+		}
+		if n.captionOverlay != 0 {
+			delete(a.windowsByOverlay, n.captionOverlay)
+			n.captionOverlay = 0
+		}
+		if n.dragOverlay != 0 {
+			delete(a.windowsByOverlay, n.dragOverlay)
+			n.dragOverlay = 0
+		}
+		for i, controls := range n.captionControls {
+			if controls != 0 {
+				delete(a.windowsByControl, controls)
+				n.captionControls[i] = 0
+			}
+		}
+		n.freeTitleBarColors()
+		if n.window != 0 {
+			gtk.Destroy(n.window)
+			glib.Unref(n.window)
+			n.window = 0
+		}
+		if n.view != 0 {
+			glib.Unref(n.view)
+			n.view = 0
+		}
+		if n.filterCancel != 0 {
+			glib.Unref(n.filterCancel)
+			n.filterCancel = 0
+		}
+		if n.filterStore != 0 {
+			glib.Unref(n.filterStore)
+			n.filterStore = 0
+		}
+		if n.manager != 0 {
+			glib.Unref(n.manager)
+			n.manager = 0
+		}
+		if n.iconDir != "" {
+			_ = os.RemoveAll(n.iconDir)
+			n.iconDir = ""
+		}
+		sessionEntry := n.sessionEntry
+		n.sessionEntry = nil
+		a.releaseSession(sessionEntry)
+		if n.delivered.Load() && !n.onCloseSent && n.options.OnClose != nil {
+			n.onCloseSent = true
+			onClose := n.options.OnClose
+			a.closeWG.Add(1)
+			go func() {
+				defer a.closeWG.Done()
+				n.titleBarWG.Wait()
+				defer func() {
+					if v := recover(); v != nil {
+						n.reportError(fmt.Errorf("OnClose panic: %v", v))
+					}
+				}()
+				onClose()
+			}()
+		}
+	}
 }
 
 // linuxFilterSaved 安装编译完成的外网拦截过滤器并推进首次页面加载
 // 入参: store 过滤器存储对象, result 异步结果, data 窗口代际标识
 func linuxFilterSaved(store, result, data uintptr) {
-	n := active.Load()
-	if n == nil || n.windowID != data || n.filterStore != store {
+	a := activeApp.Load()
+	if a == nil {
+		return
+	}
+	n := a.windows[data]
+	if n == nil || n.filterStore != store {
 		return
 	}
 	var nativeErr *linuxError
-	filter := gtk.FilterSaveFinish(store, result, &nativeErr)
+	filter := webkit.FilterSaveFinish(store, result, &nativeErr)
 	if filter != 0 {
-		if !n.closed {
-			gtk.AddFilter(n.manager, filter)
+		if !n.isClosed() {
+			webkit.AddFilter(n.manager, filter)
 		}
-		gtk.FilterUnref(filter)
+		webkit.FilterUnref(filter)
 	} else if nativeErr != nil {
-		canceled := nativeErr.Domain == gtk.IOErrorQuark() && nativeErr.Code == 19
+		canceled := nativeErr.Domain == glib.IOErrorQuark() && nativeErr.Code == 19
 		err := nativeError(nativeErr)
-		if !canceled && !n.closed {
+		if !canceled && !n.isClosed() {
 			n.reportError(err)
 		}
 	}
@@ -417,31 +781,31 @@ func linuxFilterSaved(store, result, data uintptr) {
 }
 
 // linuxDialogShutdownTimeout 在XDG门户不响应取消时强制结束残余对话框并退出主循环
-// 入参: data 窗口代际标识
+// 入参: data 应用代际标识
 // 返回: uintptr 是否继续计时
 func linuxDialogShutdownTimeout(data uintptr) uintptr {
-	n := active.Load()
-	if n == nil || n.windowID != data {
+	a := activeApp.Load()
+	if a == nil || a.appID != data {
 		return 0
 	}
-	n.dialogShutdownTimer = 0
-	for id := range n.dialogsPending {
-		n.finishDialog(id, nil, ErrClosed)
+	a.dialogShutdownTimer = 0
+	for id := range a.dialogsPending {
+		a.finishDialog(id, nil, ErrClosed)
 	}
-	if n.printModalDepth == 0 {
-		gtk.LoopQuit(n.loop)
+	if a.printModalDepth == 0 {
+		glib.LoopQuit(a.loop)
 	}
 	return 0
 }
 
-// maybeLoadEntry 在外网拦截规则与OnReady均就绪后启动首次页面加载
+// maybeLoadEntry 在外网拦截规则就绪后启动首次页面加载
 func (n *nativeWindow) maybeLoadEntry() {
-	if n.closed || n.entryLoaded || !n.onReadyDone || !n.filterDone {
+	if n.isClosed() || n.entryLoaded || !n.filterDone {
 		return
 	}
 	n.entryLoaded = true
-	n.startupTimer = gtk.Timeout(0, 30000, linuxCallbacks.startup, n.windowID, 0)
-	gtk.Load(n.view, resourceURL(n.options.EntryPath))
+	n.startupTimer = glib.Timeout(0, 30000, linuxCallbacks.startup, n.windowID, 0)
+	webkit.Load(n.view, resourceURL(n.options.EntryPath))
 }
 
 // linuxIconDirectory 创建仅用于图标的私有临时目录
@@ -462,12 +826,16 @@ func linuxIconDirectory() (string, error) {
 	return "", errors.New("could not allocate icon directory")
 }
 
-// linuxLoadFailed 报告导航错误并终止首次加载失败
+// linuxLoadFailed 报告导航错误并关闭首屏加载失败的窗口
 // 入参: view 浏览器对象, event 加载阶段, uri 失败地址, nativeErr 原生错误, data 用户数据
 // 返回: uintptr 是否已经处理
 func linuxLoadFailed(view uintptr, event int32, uri *byte, nativeErr *linuxError, data uintptr) uintptr {
-	n := active.Load()
-	if n == nil || n.view != view {
+	a := activeApp.Load()
+	if a == nil {
+		return 0
+	}
+	n := a.windowsByView[view]
+	if n == nil {
 		return 0
 	}
 	if n.ctx.Err() != nil {
@@ -475,7 +843,7 @@ func linuxLoadFailed(view uintptr, event int32, uri *byte, nativeErr *linuxError
 	}
 	message := "navigation failed"
 	if nativeErr != nil {
-		if nativeErr.Domain == gtk.NetworkErrorQuark() && nativeErr.Code == 302 || nativeErr.Domain == gtk.PolicyErrorQuark() && nativeErr.Code == 102 {
+		if nativeErr.Domain == webkit.NetworkErrorQuark() && nativeErr.Code == 302 || nativeErr.Domain == webkit.PolicyErrorQuark() && nativeErr.Code == 102 {
 			return 1
 		}
 		message = nativeString(nativeErr.Message)
@@ -483,20 +851,24 @@ func linuxLoadFailed(view uintptr, event int32, uri *byte, nativeErr *linuxError
 	err := fmt.Errorf("load %s: %s", nativeString(uri), message)
 	n.reportError(err)
 	if !n.shown {
-		n.fail(err)
+		n.destroy()
 	}
 	return 1
 }
 
-// linuxStartupTimeout 终止超时的首次页面加载
+// linuxStartupTimeout 终止超时的首次页面加载并关闭窗口
 // 入参: data 窗口代际标识
 // 返回: uintptr 是否继续计时
 func linuxStartupTimeout(data uintptr) uintptr {
-	if n := active.Load(); n != nil && n.windowID == data && !n.shown {
+	a := activeApp.Load()
+	if a == nil {
+		return 0
+	}
+	if n := a.windows[data]; n != nil && !n.shown {
 		n.startupTimer = 0
 		err := errors.New("initial page load timed out")
 		n.reportError(err)
-		n.fail(err)
+		n.destroy()
 	}
 	return 0
 }
@@ -546,28 +918,28 @@ func linuxBridgeScript(bridgeToken, receiveToken string) string {
 	}, "\n")
 }
 
-// linuxTick 处理跨线程操作及上下文取消
-// 入参: data 窗口代际标识
+// linuxTick 处理应用主线程跨线程队列及上下文取消
+// 入参: data 应用代际标识
 // 返回: uintptr 是否继续计时
 func linuxTick(data uintptr) uintptr {
-	n := active.Load()
-	if n == nil || n.windowID != data {
+	a := activeApp.Load()
+	if a == nil || a.appID != data {
 		return 0
 	}
-	n.mu.Lock()
-	work := n.queue
-	n.queue = nil
-	n.source = 0
-	n.mu.Unlock()
+	a.mu.Lock()
+	work := a.queue
+	a.queue = nil
+	a.source = 0
+	a.mu.Unlock()
 	for _, job := range work {
-		if !n.isClosed() {
+		if !a.isClosed() {
 			job.run()
 		} else if job.discard != nil {
 			job.discard()
 		}
 	}
-	if n.ctx.Err() != nil {
-		n.shutdown()
+	if a.ctx.Err() != nil {
+		a.shutdown()
 	}
 	return 0
 }
@@ -575,18 +947,22 @@ func linuxTick(data uintptr) uintptr {
 // linuxLoadedPage 跟踪导航提交与完成并发送等待中的事件
 // 入参: view 浏览器对象, event 加载状态, data 用户数据
 func linuxLoadedPage(view uintptr, event int32, data uintptr) {
-	n := active.Load()
-	if n == nil || n.view != view || n.closed {
+	a := activeApp.Load()
+	if a == nil {
+		return
+	}
+	n := a.windowsByView[view]
+	if n == nil || n.isClosed() {
 		return
 	}
 	if event == 2 {
 		n.newPage()
 	}
 	if event == 3 {
-		if !n.shown && n.err == nil && n.ctx.Err() == nil {
+		if !n.shown && n.ctx.Err() == nil {
 			n.shown = true
 			if n.startupTimer != 0 {
-				gtk.SourceRemove(n.startupTimer)
+				glib.SourceRemove(n.startupTimer)
 				n.startupTimer = 0
 			}
 			if n.options.Maximized && !n.options.FixedSize {
@@ -608,13 +984,17 @@ func linuxLoadedPage(view uintptr, event int32, data uintptr) {
 // linuxMessage 解析页面消息并启动异步调用
 // 入参: manager 内容管理器, value JavaScript值, data 用户数据
 func linuxMessage(manager, value, data uintptr) {
-	n := active.Load()
-	if n == nil || n.manager != manager || !localURL(gtk.URI(n.view)) {
+	a := activeApp.Load()
+	if a == nil {
 		return
 	}
-	p := gtk.JSText(value)
+	n := a.windowsByManager[manager]
+	if n == nil || n.isClosed() || !localURL(webkit.URI(n.view)) {
+		return
+	}
+	p := webkit.JSText(value)
 	raw := nativeString(p)
-	gtk.Free(unsafe.Pointer(p))
+	glib.Free(unsafe.Pointer(p))
 	var received struct {
 		envelope
 		Token string `json:"token"`
@@ -651,7 +1031,7 @@ func linuxMessage(manager, value, data uintptr) {
 			reply := calls.run(call, n.options.Bindings, nil, 0)
 			encoded := string(marshalReply(reply))
 			if err := n.enqueue(func() {
-				if !n.closed && generation == n.generation && n.pageCtx.Err() == nil {
+				if !n.isClosed() && generation == n.generation && n.pageCtx.Err() == nil {
 					n.evaluate(encoded)
 				} else {
 					calls.remove(message.ID)
@@ -667,25 +1047,36 @@ func linuxMessage(manager, value, data uintptr) {
 // 入参: window 窗口对象, data 用户数据
 // 返回: uintptr 是否阻止默认销毁
 func linuxClosing(window, data uintptr) uintptr {
-	if n := active.Load(); n != nil && n.window == window {
-		n.requestClose()
+	if a := activeApp.Load(); a != nil {
+		if n := a.windowsByWidget[window]; n != nil {
+			n.requestClose()
+		}
 	}
 	return 1
 }
 
-// linuxClosed 完成WebKit允许的关闭请求
+// linuxClosed 完成WebKit允许的单窗关闭请求
 // 入参: view 浏览器对象, data 用户数据
 func linuxClosed(view, data uintptr) {
-	if n := active.Load(); n != nil && n.view == view {
-		n.shutdown()
+	if a := activeApp.Load(); a != nil {
+		if n := a.windowsByView[view]; n != nil {
+			n.destroy()
+		}
 	}
 }
 
-// linuxTitleChanged 跟踪当前窗口及原生按钮布局变化
+// linuxTitleChanged 跟踪对应窗口及原生按钮布局变化
 // 入参: object 原生对象, property 属性定义, data 用户数据
 func linuxTitleChanged(object, property, data uintptr) {
-	n := active.Load()
-	if n != nil && (object == n.window || object == n.captionControls[0] || object == n.captionControls[1]) {
+	a := activeApp.Load()
+	if a == nil {
+		return
+	}
+	n := a.windowsByWidget[object]
+	if n == nil {
+		n = a.windowsByControl[object]
+	}
+	if n != nil && !n.isClosed() {
 		n.queueTitleInfo()
 	}
 }
@@ -694,8 +1085,12 @@ func linuxTitleChanged(object, property, data uintptr) {
 // 入参: overlay 叠放容器, child 原生控件, allocation 输出分配区域, data 用户数据
 // 返回: uintptr 是否提供分配区域
 func linuxTitlePosition(overlay, child uintptr, allocation *linuxRectangle, data uintptr) uintptr {
-	n := active.Load()
-	if n == nil || overlay != n.captionOverlay || allocation == nil {
+	a := activeApp.Load()
+	if a == nil || allocation == nil {
+		return 0
+	}
+	n := a.windowsByOverlay[overlay]
+	if n == nil || overlay != n.captionOverlay {
 		return 0
 	}
 	height, widths := n.measureTitleControls()
@@ -716,8 +1111,12 @@ func linuxTitlePosition(overlay, child uintptr, allocation *linuxRectangle, data
 // 入参: overlay 叠放容器, child 拖动控件, allocation 输出分配区域, data 用户数据
 // 返回: uintptr 是否提供分配区域
 func linuxDragPosition(overlay, child uintptr, allocation *linuxRectangle, data uintptr) uintptr {
-	n := active.Load()
-	if n == nil || overlay != n.dragOverlay || allocation == nil {
+	a := activeApp.Load()
+	if a == nil || allocation == nil {
+		return 0
+	}
+	n := a.windowsByOverlay[overlay]
+	if n == nil || overlay != n.dragOverlay {
 		return 0
 	}
 	for _, handle := range n.dragHandles {
@@ -754,20 +1153,24 @@ func linuxPolicy(view, decision uintptr, kind int32, data uintptr) uintptr {
 	if kind != 0 && kind != 1 {
 		return 0
 	}
-	n := active.Load()
-	if n == nil || n.view != view {
+	a := activeApp.Load()
+	if a == nil {
 		return 0
 	}
-	action := gtk.NavigationAction(decision)
-	uri := gtk.NavigationURI(gtk.ActionRequest(action))
+	n := a.windowsByView[view]
+	if n == nil {
+		return 0
+	}
+	action := webkit.NavigationAction(decision)
+	uri := webkit.NavigationURI(webkit.ActionRequest(action))
 	if kind == 0 && localURL(uri) {
 		return 0
 	}
-	gtk.PolicyIgnore(decision)
+	webkit.PolicyIgnore(decision)
 	if !externalURL(uri) || localURL(uri) {
 		return 1
 	}
-	frameName := nativeString(gtk.ActionFrameName(action))
+	frameName := nativeString(webkit.ActionFrameName(action))
 	if kind == 1 || frameName == "" || frameName == "_self" || frameName == "_top" {
 		go func() {
 			if err := openURL(uri); err != nil {
@@ -778,13 +1181,15 @@ func linuxPolicy(view, decision uintptr, kind int32, data uintptr) uintptr {
 	return 1
 }
 
-// linuxProcessFailed 报告浏览器进程异常并关闭窗口
+// linuxProcessFailed 报告浏览器进程异常并关闭对应窗口
 // 入参: view 浏览器对象, reason 退出原因, data 用户数据
 func linuxProcessFailed(view uintptr, reason int32, data uintptr) {
-	if n := active.Load(); n != nil && n.view == view {
-		err := fmt.Errorf("WebKit web process terminated: %d", reason)
-		n.reportError(err)
-		n.fail(err)
+	if a := activeApp.Load(); a != nil {
+		if n := a.windowsByView[view]; n != nil {
+			err := fmt.Errorf("WebKit web process terminated: %d", reason)
+			n.reportError(err)
+			n.destroy()
+		}
 	}
 }
 
@@ -792,21 +1197,22 @@ func linuxProcessFailed(view uintptr, reason int32, data uintptr) {
 // 入参: target 拖放目标, value 文件列表, x 横坐标, y 纵坐标, data 用户数据
 // 返回: uintptr 是否接收文件
 func linuxDrop(target, value uintptr, x, y float64, data uintptr) uintptr {
-	n := active.Load()
-	if n == nil || target == 0 || n.dropTarget != target || n.options.OnDrop == nil {
+	a := activeApp.Load()
+	if a == nil || target == 0 {
 		return 0
 	}
-	if n.isClosed() || n.ctx.Err() != nil {
+	n := a.windowsByDrop[target]
+	if n == nil || n.options.OnDrop == nil || n.isClosed() || n.ctx.Err() != nil {
 		return 0
 	}
-	list := gtk.DropFiles(gtk.ValueBoxed(value))
-	defer gtk.ListFree(list)
+	list := gtk.DropFiles(glib.ValueBoxed(value))
+	defer glib.ListFree(list)
 	var paths []string
 	for list != nil {
-		p := gtk.FilePath(list.Data)
+		p := glib.FilePath(list.Data)
 		if p != nil {
 			paths = append(paths, nativeString(p))
-			gtk.Free(unsafe.Pointer(p))
+			glib.Free(unsafe.Pointer(p))
 		}
 		list = list.Next
 	}
@@ -819,7 +1225,7 @@ func linuxDrop(target, value uintptr, x, y float64, data uintptr) uintptr {
 				n.reportError(fmt.Errorf("OnDrop panic: %v", v))
 			}
 		}()
-		if n.isClosed() || n.ctx.Err() != nil || active.Load() != n {
+		if n.isClosed() || n.ctx.Err() != nil {
 			return
 		}
 		n.options.OnDrop(paths)
@@ -832,17 +1238,140 @@ func linuxDrop(target, value uintptr, x, y float64, data uintptr) uintptr {
 func (n *nativeWindow) newView() uintptr {
 	names := [][]byte{[]byte("web-context\x00"), []byte("network-session\x00"), []byte("user-content-manager\x00")}
 	pointers := [3]*byte{&names[0][0], &names[1][0], &names[2][0]}
-	objects := [3]uintptr{n.webContext, n.session, n.manager}
+	objects := [3]uintptr{n.sessionEntry.webContext, n.sessionEntry.session, n.manager}
 	var values [3]nativeValue
 	for i := range values {
-		gtk.ValueInit(&values[i], 80)
-		gtk.ValueObject(&values[i], objects[i])
-		defer gtk.ValueUnset(&values[i])
+		glib.ValueInit(&values[i], 80)
+		glib.ValueObject(&values[i], objects[i])
+		defer glib.ValueUnset(&values[i])
 	}
-	return gtk.ObjectNew(gtk.ViewType(), 3, &pointers[0], &values[0])
+	return glib.ObjectNew(webkit.ViewType(), 3, &pointers[0], &values[0])
 }
 
-// isClosed 查询窗口是否已进入关闭状态
+// isClosed 查询应用是否已关闭
+// 返回: bool 是否已关闭
+func (a *nativeApp) isClosed() bool {
+	a.mu.Lock()
+	closed := a.closed
+	a.mu.Unlock()
+	return closed
+}
+
+// enqueue 将操作交给固定原生线程
+// 入参: fn 原生操作
+// 返回: error 关闭错误
+func (a *nativeApp) enqueue(fn func()) error {
+	return a.enqueueCleanup(fn, nil)
+}
+
+// enqueueCleanup 将操作及资源释放函数交给固定原生线程
+// 入参: fn 原生操作, discard 关闭时的清理操作
+// 返回: error 关闭错误
+func (a *nativeApp) enqueueCleanup(fn, discard func()) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return ErrClosed
+	}
+	a.queue = append(a.queue, linuxJob{run: fn, discard: discard})
+	if a.source == 0 {
+		a.source = glib.Idle(0, linuxCallbacks.tick, a.appID, 0)
+	}
+	return nil
+}
+
+// invoke 同步等待固定原生线程执行操作并返回结果
+// 入参: fn 原生操作
+// 返回: error 执行或关闭错误
+func (a *nativeApp) invoke(fn func() error) error {
+	result := make(chan error, 1)
+	if err := a.enqueueCleanup(func() { result <- fn() }, func() { result <- ErrClosed }); err != nil {
+		return err
+	}
+	return <-result
+}
+
+// fail 在原生主线程记录首个致命错误并退出应用循环
+// 入参: err 致命错误
+func (a *nativeApp) fail(err error) {
+	if a.err == nil {
+		a.err = err
+	}
+	a.shutdown()
+}
+
+// shutdown 释放全部托管托盘、窗口与对话框，在模态结束后退出应用主循环
+func (a *nativeApp) shutdown() {
+	a.mu.Lock()
+	first := !a.closed
+	a.closed = true
+	a.quitting = true
+	work := a.queue
+	a.queue = nil
+	source := a.source
+	a.source = 0
+	var live []*nativeWindow
+	for _, w := range a.windows {
+		live = append(live, w)
+	}
+	a.mu.Unlock()
+	if source != 0 {
+		glib.SourceRemove(source)
+	}
+	for _, job := range work {
+		if job.discard != nil {
+			job.discard()
+		}
+	}
+	if first {
+		for _, tray := range a.trays {
+			tray.release()
+		}
+		for _, w := range live {
+			w.destroy()
+		}
+		a.cancel()
+		close(a.done)
+		for _, d := range a.dialogsPending {
+			glib.Cancel(d.cancel)
+		}
+	}
+	if a.printModalDepth > 0 {
+		a.quitPending = true
+		return
+	}
+	if len(a.dialogsPending) == 0 {
+		if a.dialogShutdownTimer != 0 {
+			glib.SourceRemove(a.dialogShutdownTimer)
+			a.dialogShutdownTimer = 0
+		}
+		if a.gtkReady {
+			for range 64 {
+				if glib.ContextIteration(0, 0) == 0 {
+					break
+				}
+			}
+		}
+		glib.LoopQuit(a.loop)
+		return
+	}
+	if a.dialogShutdownTimer == 0 {
+		a.dialogShutdownTimer = glib.Timeout(0, 1500, linuxCallbacks.dialogShutdown, a.appID, 0)
+	}
+}
+
+// reportError 异步向应用报告非致命运行错误
+// 入参: err 异步错误
+func (a *nativeApp) reportError(err error) {
+	if err != nil && a.options.OnError != nil {
+		go func() {
+			defer func() { _ = recover() }()
+			a.options.OnError(err)
+		}()
+	}
+}
+
+// isClosed 查询窗口是否已关闭
 // 返回: bool 是否已关闭
 func (n *nativeWindow) isClosed() bool {
 	n.mu.Lock()
@@ -851,30 +1380,32 @@ func (n *nativeWindow) isClosed() bool {
 	return closed
 }
 
-// enqueue 将操作交给GTK所属线程
+// enqueue 将窗口操作交给固定原生线程
 // 入参: fn 原生操作
 // 返回: error 关闭错误
 func (n *nativeWindow) enqueue(fn func()) error {
 	return n.enqueueCleanup(fn, nil)
 }
 
-// enqueueCleanup 将操作及资源释放函数交给GTK线程
+// enqueueCleanup 将带有取消清理的窗口操作交给固定原生线程
 // 入参: fn 原生操作, discard 关闭时的清理操作
 // 返回: error 关闭错误
 func (n *nativeWindow) enqueueCleanup(fn, discard func()) error {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.closed {
+	if n.isClosed() {
 		return ErrClosed
 	}
-	n.queue = append(n.queue, linuxJob{run: fn, discard: discard})
-	if n.source == 0 {
-		n.source = gtk.Idle(0, linuxCallbacks.tick, n.windowID, 0)
-	}
-	return nil
+	return n.app.enqueueCleanup(func() {
+		if n.isClosed() {
+			if discard != nil {
+				discard()
+			}
+			return
+		}
+		fn()
+	}, discard)
 }
 
-// invoke 同步等待GTK线程执行操作并返回执行结果
+// invoke 同步等待窗口操作在原生主线程执行完成
 // 入参: fn 原生操作
 // 返回: error 执行或关闭错误
 func (n *nativeWindow) invoke(fn func() error) error {
@@ -899,10 +1430,10 @@ func (n *nativeWindow) newPage() {
 // evaluate 携带接收凭据将消息投递到当前页面
 // 入参: raw JSON消息
 func (n *nativeWindow) evaluate(raw string) {
-	gtk.Evaluate(n.view, "window.__guigoReceive?.("+bridgeScriptQuoted(n.receiveToken)+","+raw+")", -1, 0, 0, 0, 0, 0)
+	webkit.Evaluate(n.view, "window.__guigoReceive?.("+bridgeScriptQuoted(n.receiveToken)+","+raw+")", -1, 0, 0, 0, 0, 0)
 }
 
-// emit 在GTK线程发送事件并同步等待完成
+// emit 在原生线程发送事件并同步等待完成
 // 入参: raw JSON消息
 // 返回: error 队列上限或关闭错误
 func (n *nativeWindow) emit(raw string) error {
@@ -949,7 +1480,7 @@ func (n *nativeWindow) close() error {
 
 // requestClose 异步检查业务关闭回调，未设置回调时直接触发beforeunload
 func (n *nativeWindow) requestClose() {
-	if n.closed {
+	if n.isClosed() {
 		return
 	}
 	if n.closing {
@@ -957,7 +1488,7 @@ func (n *nativeWindow) requestClose() {
 		return
 	}
 	if n.options.OnClosing == nil {
-		gtk.TryClose(n.view)
+		webkit.TryClose(n.view)
 		return
 	}
 	n.closing = true
@@ -974,7 +1505,7 @@ func (n *nativeWindow) requestClose() {
 		}()
 		_ = n.enqueue(func() {
 			n.closing = false
-			if n.closed {
+			if n.isClosed() {
 				return
 			}
 			pending := n.closePending
@@ -985,98 +1516,17 @@ func (n *nativeWindow) requestClose() {
 				}
 				return
 			}
-			gtk.TryClose(n.view)
+			webkit.TryClose(n.view)
 		})
 	}()
 }
 
-// fail 在GTK主线程记录首个致命错误并退出主循环
-// 入参: err 致命错误
-func (n *nativeWindow) fail(err error) {
-	if n.err == nil {
-		n.err = err
-	}
-	n.shutdown()
-}
-
-// shutdown 取消所有页面与过滤器操作，在打印模态与文件对话框均结束后退出主循环
-func (n *nativeWindow) shutdown() {
-	n.mu.Lock()
-	first := !n.closed
-	n.closed = true
-	work := n.queue
-	n.queue = nil
-	source := n.source
-	n.source = 0
-	n.mu.Unlock()
-	if source != 0 {
-		gtk.SourceRemove(source)
-	}
-	for _, job := range work {
-		if job.discard != nil {
-			job.discard()
-		}
-	}
-	if first {
-		for _, tray := range n.trays {
-			tray.release()
-		}
-		linuxPrintOperations.Range(func(key, value any) bool {
-			if value.(*linuxPrintOperation).owner == n {
-				linuxEndPrint(key.(uintptr), ErrClosed)
-			}
-			return true
-		})
-		if n.filterCancel != 0 {
-			gtk.Cancel(n.filterCancel)
-		}
-		n.cancel()
-		if n.pageCancel != nil {
-			n.pageCancel()
-		}
-		close(n.done)
-		for _, d := range n.dialogsPending {
-			gtk.Cancel(d.cancel)
-		}
-		for request := range n.resources {
-			n.finishResponse(request, 499, nil)
-		}
-	}
-	if n.printModalDepth > 0 {
-		n.quitPending = true
-		return
-	}
-	if len(n.dialogsPending) == 0 {
-		if n.dialogShutdownTimer != 0 {
-			gtk.SourceRemove(n.dialogShutdownTimer)
-			n.dialogShutdownTimer = 0
-		}
-		gtk.LoopQuit(n.loop)
-		return
-	}
-	if n.dialogShutdownTimer == 0 {
-		n.dialogShutdownTimer = gtk.Timeout(0, 1500, linuxCallbacks.dialogShutdown, n.windowID, 0)
-	}
-}
-
-// currentTitle 读取当前窗口标题副本
-// 返回: string 当前窗口标题
-func (n *nativeWindow) currentTitle() string {
-	n.mu.Lock()
-	title := n.title
-	n.mu.Unlock()
-	return title
-}
-
-// setTitle 修改原生窗口标题并更新标题缓存
+// setTitle 修改原生窗口标题
 // 入参: title 标题
 // 返回: error 关闭错误
 func (n *nativeWindow) setTitle(title string) error {
 	return n.invoke(func() error {
 		gtk.Title(n.window, title)
-		n.mu.Lock()
-		n.title = title
-		n.mu.Unlock()
 		return nil
 	})
 }
@@ -1094,30 +1544,34 @@ func (n *nativeWindow) setSize(width, height int) error {
 
 // initTitleBar 在单个WebView上方叠放原生控件并保留GTK客户区装饰
 func (n *nativeWindow) initTitleBar() {
+	a := n.app
 	if n.options.TitleBar == TitleBarContent {
 		titlebar := gtk.BoxNew(0, 0)
 		gtk.Titlebar(n.window, titlebar)
 		gtk.Visible(titlebar, 0)
 		n.dragOverlay = gtk.OverlayNew()
+		a.windowsByOverlay[n.dragOverlay] = n
 		gtk.OverlayChild(n.dragOverlay, n.view)
 		n.captionOverlay = gtk.OverlayNew()
+		a.windowsByOverlay[n.captionOverlay] = n
 		gtk.OverlayChild(n.captionOverlay, n.dragOverlay)
 		for side := range n.captionControls {
 			controls := gtk.WindowControls(int32(side))
 			n.captionControls[side] = controls
+			a.windowsByControl[controls] = n
 			gtk.OverlayAdd(n.captionOverlay, controls)
-			gtk.Connect(controls, "notify::empty", linuxCallbacks.titleChanged, 0, 0, 0)
+			glib.Connect(controls, "notify::empty", linuxCallbacks.titleChanged, 0, 0, 0)
 		}
 		n.initTitleBarColors()
-		gtk.Connect(n.captionOverlay, "get-child-position", linuxCallbacks.titlePosition, 0, 0, 0)
-		gtk.Connect(n.dragOverlay, "get-child-position", linuxCallbacks.dragPosition, 0, 0, 0)
+		glib.Connect(n.captionOverlay, "get-child-position", linuxCallbacks.titlePosition, 0, 0, 0)
+		glib.Connect(n.dragOverlay, "get-child-position", linuxCallbacks.dragPosition, 0, 0, 0)
 		gtk.Child(n.window, n.captionOverlay)
 	} else {
 		gtk.Child(n.window, n.view)
 	}
-	gtk.Connect(n.window, "notify::is-active", linuxCallbacks.titleChanged, 0, 0, 0)
-	gtk.Connect(n.window, "notify::maximized", linuxCallbacks.titleChanged, 0, 0, 0)
-	gtk.Connect(n.window, "notify::scale-factor", linuxCallbacks.titleChanged, 0, 0, 0)
+	glib.Connect(n.window, "notify::is-active", linuxCallbacks.titleChanged, 0, 0, 0)
+	glib.Connect(n.window, "notify::maximized", linuxCallbacks.titleChanged, 0, 0, 0)
+	glib.Connect(n.window, "notify::scale-factor", linuxCallbacks.titleChanged, 0, 0, 0)
 	n.updateTitleInfo()
 }
 
@@ -1141,7 +1595,7 @@ func (n *nativeWindow) initTitleBarColors() {
 func (n *nativeWindow) freeTitleBarColors() {
 	if n.captionStyle != 0 {
 		gtk.CSSRemove(n.captionDisplay, n.captionStyle)
-		gtk.Unref(n.captionStyle)
+		glib.Unref(n.captionStyle)
 		n.captionStyle, n.captionDisplay = 0, 0
 	}
 }
@@ -1157,7 +1611,7 @@ func (n *nativeWindow) titleBarInfo() (TitleBarInfo, error) {
 	return n.titleInfo, nil
 }
 
-// setTitleBarColors 在GTK线程更新当前窗口配色并发布标题栏状态
+// setTitleBarColors 在原生线程更新当前窗口配色并发布标题栏状态
 // 入参: colors 已校验的标题栏配色
 // 返回: error 模式或调度错误
 func (n *nativeWindow) setTitleBarColors(colors TitleBarColors) error {
@@ -1225,7 +1679,7 @@ func (n *nativeWindow) measureTitleControls() (int32, [2]int32) {
 	return height, widths
 }
 
-// updateTitleInfo 更新缓存并在后台发送变化通知，避免业务回调阻塞GTK线程
+// updateTitleInfo 更新缓存并在后台发送变化通知，避免业务回调阻塞原生线程
 func (n *nativeWindow) updateTitleInfo() {
 	n.titleUpdatePending = false
 	scale := gtk.ScaleFactor(n.window)
@@ -1259,7 +1713,7 @@ func (n *nativeWindow) updateTitleInfo() {
 	}
 }
 
-// startTitleCallbacks 在OnReady返回后开放初始通知及后续状态的串行投递
+// startTitleCallbacks 开放初始标题栏通知及后续状态的串行投递
 func (n *nativeWindow) startTitleCallbacks() {
 	n.mu.Lock()
 	n.titleCallbacksReady = true
@@ -1279,7 +1733,7 @@ func (n *nativeWindow) deliverTitleInfo() {
 	defer n.titleBarWG.Done()
 	for {
 		n.mu.Lock()
-		if n.closed || !n.titleCallbackPending || n.ctx.Err() != nil || active.Load() != n {
+		if n.closed || !n.titleCallbackPending || n.ctx.Err() != nil {
 			n.titleCallbackRunning = false
 			n.titleCallbackPending = false
 			n.mu.Unlock()
@@ -1310,10 +1764,15 @@ func (n *nativeWindow) queueTitleInfo() {
 // reportError 异步报告非致命运行错误并隔离用户回调异常
 // 入参: err 异步错误
 func (n *nativeWindow) reportError(err error) {
-	if err != nil && n.options.OnError != nil {
+	if err == nil {
+		return
+	}
+	if n.options.OnError != nil {
 		go func() {
 			defer func() { _ = recover() }()
 			n.options.OnError(err)
 		}()
+		return
 	}
+	n.app.reportError(err)
 }

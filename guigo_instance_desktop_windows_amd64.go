@@ -64,7 +64,7 @@ var (
 	})
 )
 
-// windowInstance 将管道入口与实时窗口绑定，不保存启动时的虚拟桌面编号
+// windowInstance 将管道入口与实时应用及多窗口绑定，不保存启动时的虚拟桌面编号
 type windowInstance struct {
 	instanceListener
 	property string
@@ -72,7 +72,8 @@ type windowInstance struct {
 	bound    chan struct{}
 	once     sync.Once
 	mu       sync.Mutex
-	window   *nativeWindow
+	app      *nativeApp
+	windows  map[*nativeWindow]bool
 	closed   bool
 }
 
@@ -243,25 +244,36 @@ func newWindowInstance(ctx context.Context, address string, options InstanceOpti
 	if listener == nil {
 		return nil, errors.New("instance window entry already exists")
 	}
-	entry := &windowInstance{instanceListener: listener, property: strings.TrimPrefix(address, `\\.\pipe\`), id: id, bound: make(chan struct{})}
+	entry := &windowInstance{instanceListener: listener, property: strings.TrimPrefix(address, `\\.\pipe\`), id: id, bound: make(chan struct{}), windows: make(map[*nativeWindow]bool)}
 	return startInstance(ctx, entry, options.Timeout, options.MaxPayloadBytes, func(ctx context.Context, data []byte) error {
 		entry.mu.Lock()
-		window, closed := entry.window, entry.closed
+		app, closed := entry.app, entry.closed
+		windows := make([]*nativeWindow, 0, len(entry.windows))
+		for w := range entry.windows {
+			windows = append(windows, w)
+		}
 		entry.mu.Unlock()
-		if closed || window == nil {
+		if closed || app == nil {
 			return ErrClosed
 		}
-		var current bool
-		if err := window.invoke(func() error {
-			manager := instanceDesktopManager()
-			defer release(manager)
-			current = instanceOnCurrentDesktop(manager, window.hwnd)
-			return nil
-		}); err != nil {
-			return err
-		}
-		if !current {
-			return errInstanceWindow
+		if len(windows) > 0 {
+			var current bool
+			if err := app.invoke(func() error {
+				manager := instanceDesktopManager()
+				defer release(manager)
+				for _, w := range windows {
+					if !w.isClosed() && w.hwnd != 0 && instanceOnCurrentDesktop(manager, w.hwnd) {
+						current = true
+						return nil
+					}
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			if !current {
+				return errInstanceWindow
+			}
 		}
 		return receive(ctx, data)
 	}), nil
@@ -333,20 +345,49 @@ func removeWindowProps(hwnd uintptr, property string, id uintptr) {
 	runtime.KeepAlive(prop)
 }
 
+// attachApp 绑定应用宿主，供后续窗口与接收回调查询桌面状态
+// 入参: app 原生应用宿主
+func (l *windowInstance) attachApp(app *nativeApp) {
+	l.mu.Lock()
+	if !l.closed {
+		l.app = app
+	}
+	l.mu.Unlock()
+}
+
+// detachApp 在应用退出前解绑应用宿主
+// 入参: app 原生应用宿主
+func (l *windowInstance) detachApp(app *nativeApp) {
+	l.mu.Lock()
+	if l.app == app {
+		l.app = nil
+	}
+	l.mu.Unlock()
+	l.once.Do(func() { close(l.bound) })
+}
+
 // recordActivation 在窗口STA线程更新最近激活时间，关闭后忽略
 // 入参: hwnd 窗口句柄
 func (l *windowInstance) recordActivation(hwnd uintptr) {
 	l.mu.Lock()
-	active := !l.closed && l.window != nil && l.window.hwnd == hwnd
+	matched := false
+	if !l.closed {
+		for w := range l.windows {
+			if w.hwnd == hwnd {
+				matched = true
+				break
+			}
+		}
+	}
 	l.mu.Unlock()
-	if !active {
+	if !matched {
 		return
 	}
 	now, _, _ := kernel32.NewProc("GetTickCount64").Call()
 	user32.NewProc("SetPropW").Call(hwnd, uintptr(unsafe.Pointer(wide(instanceActiveProperty))), max(now, 1))
 }
 
-// attachWindow 登记同组窗口并结束启动等待，在窗口线程执行
+// attachWindow 登记同组窗口并结束启动等待，在STA线程执行
 // 入参: window 原生窗口
 // 返回: error 登记错误
 func (l *windowInstance) attachWindow(window *nativeWindow) error {
@@ -355,14 +396,11 @@ func (l *windowInstance) attachWindow(window *nativeWindow) error {
 	if l.closed {
 		return ErrClosed
 	}
-	if l.window != nil {
-		return errors.New("instance window already attached")
-	}
 	ok, _, err := user32.NewProc("SetPropW").Call(window.hwnd, uintptr(unsafe.Pointer(wide(l.property))), l.id)
 	if ok == 0 {
 		return err
 	}
-	l.window = window
+	l.windows[window] = true
 	now, _, _ := kernel32.NewProc("GetTickCount64").Call()
 	user32.NewProc("SetPropW").Call(window.hwnd, uintptr(unsafe.Pointer(wide(instanceActiveProperty))), max(now, 1))
 	l.once.Do(func() { close(l.bound) })
@@ -373,9 +411,9 @@ func (l *windowInstance) attachWindow(window *nativeWindow) error {
 // 入参: window 原生窗口
 func (l *windowInstance) detachWindow(window *nativeWindow) {
 	l.mu.Lock()
-	matched := l.window == window
+	matched := l.windows[window]
 	if matched {
-		l.window = nil
+		delete(l.windows, window)
 	}
 	l.mu.Unlock()
 	if matched {
@@ -383,24 +421,36 @@ func (l *windowInstance) detachWindow(window *nativeWindow) {
 	}
 }
 
-// stop 移除窗口登记属性、结束启动等待并停止接收新连接
+// stop 移除全部窗口登记属性、结束启动等待并停止接收新连接
 // 返回: error 停止错误
 func (l *windowInstance) stop() error {
 	l.mu.Lock()
-	var window *nativeWindow
+	var app *nativeApp
+	var windows []*nativeWindow
 	if !l.closed {
 		l.closed = true
-		window = l.window
-		l.window = nil
+		app = l.app
+		l.app = nil
+		for w := range l.windows {
+			windows = append(windows, w)
+		}
+		l.windows = make(map[*nativeWindow]bool)
 	}
 	l.mu.Unlock()
-	if window != nil {
+	if app != nil && len(windows) > 0 {
+		clearProps := func() {
+			for _, w := range windows {
+				if w.hwnd != 0 {
+					removeWindowProps(w.hwnd, l.property, l.id)
+				}
+			}
+		}
 		tid, _, _ := kernel32.NewProc("GetCurrentThreadId").Call()
-		if uint32(tid) == window.threadID {
-			removeWindowProps(window.hwnd, l.property, l.id)
+		if uint32(tid) == app.threadID {
+			clearProps()
 		} else {
-			_ = window.invoke(func() error {
-				removeWindowProps(window.hwnd, l.property, l.id)
+			_ = app.invoke(func() error {
+				clearProps()
 				return nil
 			})
 		}

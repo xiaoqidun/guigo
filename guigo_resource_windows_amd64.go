@@ -512,12 +512,13 @@ func (n *nativeWindow) finishResource(args *comObject) {
 // setResponse 为单次WebView2资源请求写入原生响应
 // 入参: args 请求参数, stream 响应流, status 状态码, headers 响应头文本
 func (n *nativeWindow) setResponse(args, stream *comObject, status int, headers string) {
-	if n.environment == nil {
+	env := n.env()
+	if env == nil {
 		return
 	}
 	status = normalizeHTTPStatus(status)
 	var response *comObject
-	if err := hresult(com(n.environment, 4, uintptr(unsafe.Pointer(stream)), uintptr(status), uintptr(unsafe.Pointer(wide(http.StatusText(status)))), uintptr(unsafe.Pointer(wide(headers))), uintptr(unsafe.Pointer(&response)))); err != nil {
+	if err := hresult(com(env, 4, uintptr(unsafe.Pointer(stream)), uintptr(status), uintptr(unsafe.Pointer(wide(http.StatusText(status)))), uintptr(unsafe.Pointer(wide(headers))), uintptr(unsafe.Pointer(&response)))); err != nil {
 		if n.ctx.Err() == nil {
 			n.reportError(err)
 		}

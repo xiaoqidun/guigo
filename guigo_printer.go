@@ -91,50 +91,69 @@ func validatePrinterProfile(p *PrinterProfile) error {
 	return nil
 }
 
-// ListPrinters 查询当前系统队列，返回空列表时没有可用设备，调用方可提供文件输出
+// ListPrinters 查询当前系统打印队列，不依赖应用事件循环或WebView窗口，返回空列表时没有可用设备
 // 入参: ctx 查询上下文
 // 返回: []PrinterInfo 系统打印队列, error 查询或取消错误
-func (w *Window) ListPrinters(ctx context.Context) ([]PrinterInfo, error) {
+func ListPrinters(ctx context.Context) ([]PrinterInfo, error) {
 	if ctx == nil {
 		return nil, errors.New("nil context")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if w == nil || w.native == nil {
-		return nil, ErrClosed
-	}
-	return w.native.listPrinters(ctx)
+	return listPrinters(ctx)
 }
 
-// QueryPrinter 根据纸张、方向、颜色及双面请求读取设备可打印区域，不提交作业
+// QueryPrinter 根据纸张、方向、颜色及双面请求读取设备可打印区域，不依赖应用事件循环或WebView窗口
 // 空Printer选择系统默认设备；不支持的请求返回错误，不静默替换纸张或双面方式
 // 入参: ctx 查询上下文, options 待核对设备设置
 // 返回: PrinterProfile 设备能力及当前纸面, error 配置、查询或取消错误
-func (w *Window) QueryPrinter(ctx context.Context, options PrintOptions) (PrinterProfile, error) {
+func QueryPrinter(ctx context.Context, options PrintOptions) (PrinterProfile, error) {
 	if ctx == nil {
 		return PrinterProfile{}, errors.New("nil context")
 	}
 	if err := ctx.Err(); err != nil {
 		return PrinterProfile{}, err
 	}
-	if w == nil || w.native == nil {
-		return PrinterProfile{}, ErrClosed
-	}
 	if err := validatePrint(options); err != nil {
 		return PrinterProfile{}, err
 	}
-	profile, err := w.native.queryPrinter(ctx, clonePrintOptions(options))
+	profile, err := queryPrinter(ctx, clonePrintOptions(options))
 	if err != nil {
 		return PrinterProfile{}, err
 	}
 	if err := validatePrinterProfile(&profile); err != nil {
 		return PrinterProfile{}, err
 	}
-	return profile, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return PrinterProfile{}, err
+	}
+	return profile, nil
 }
 
-// ShowPrinterProperties 打开系统设备属性，不修改调用方内容或自行提交作业
+// ShowPrinterProperties 打开不依附窗口的系统设备属性，不修改调用方内容或自行提交作业
+// 入参: ctx 调用上下文, printer 系统队列名称
+// 返回: error 不支持、取消或调用错误
+func (a *App) ShowPrinterProperties(ctx context.Context, printer string) error {
+	if ctx == nil {
+		return errors.New("nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if a == nil || a.native == nil {
+		return ErrClosed
+	}
+	if printer == "" {
+		return fmt.Errorf("%w: missing printer", ErrPrinterNotFound)
+	}
+	if err := validatePrint(PrintOptions{Printer: printer}); err != nil {
+		return err
+	}
+	return a.native.showPrinterProperties(ctx, nil, printer)
+}
+
+// ShowPrinterProperties 打开依附当前窗口的系统设备属性，不修改调用方内容或自行提交作业
 // 用户可能在系统窗口修改设备默认值，返回后调用方应重新查询设备并更新预览
 // 入参: ctx 调用上下文, printer 系统队列名称
 // 返回: error 不支持、取消或窗口调用错误

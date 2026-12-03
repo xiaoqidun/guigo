@@ -23,12 +23,12 @@ import (
 )
 
 // iconData 读取并校验PNG图标
-// 入参: options 窗口选项
+// 入参: icon 内存PNG数据, iconPath PNG文件路径
 // 返回: []byte 图标数据, error 错误信息
-func iconData(options Options) ([]byte, error) {
-	data := options.Icon
-	if options.IconPath != "" {
-		file, err := os.Open(options.IconPath)
+func iconData(icon []byte, iconPath string) ([]byte, error) {
+	data := icon
+	if iconPath != "" {
+		file, err := os.Open(iconPath)
 		if err != nil {
 			return nil, err
 		}
@@ -39,7 +39,7 @@ func iconData(options Options) ([]byte, error) {
 		}
 	}
 	if len(data) == 0 {
-		if options.IconPath != "" {
+		if iconPath != "" {
 			return nil, errors.New("empty icon file")
 		}
 		return nil, nil

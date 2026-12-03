@@ -51,11 +51,11 @@ var (
 	ErrUnsupportedPlatform = errors.New("unsupported platform")
 	// ErrCanceled 表示用户取消操作
 	ErrCanceled = errors.New("canceled")
-	// ErrClosed 表示窗口、托盘或实例已经关闭
+	// ErrClosed 表示应用、窗口、托盘或实例已经关闭
 	ErrClosed = errors.New("closed")
-	// ErrAlreadyRunning 表示当前进程已有活动窗口循环
+	// ErrAlreadyRunning 表示当前进程已有活动应用循环
 	ErrAlreadyRunning = errors.New("another Run is active")
-	// ErrDialogBusy 表示当前窗口已有活动文件对话框
+	// ErrDialogBusy 表示当前宿主已有活动文件对话框
 	ErrDialogBusy = errors.New("another dialog is active")
 	// ErrRuntimeUnavailable 表示系统原生浏览器或窗口运行时不可用
 	ErrRuntimeUnavailable = errors.New("native runtime unavailable")
@@ -108,16 +108,29 @@ type TitleBarInfo struct {
 	Material  WindowMaterial `json:"material"`
 }
 
-// Options 定义窗口、资源和生命周期配置，客户区尺寸单位为逻辑像素，路径前缀/__guigo/由宿主保留
-// Instance传入OpenInstance返回的窗口入口并由调用方关闭；AppID与UserDataDir至少设置其一
+// AppOptions 定义应用级原生事件循环宿主、默认资源、单实例入口及生命周期回调
+// Run启动时不加载WebView运行时也不创建数据目录，仅在首次创建窗口时按需解析UserDataDir或AppID
+// Icon与IconPath互斥，均要求边长不超过2048像素且不超过16MiB的正方形PNG，作为托盘与窗口默认图标
+// Instance传入OpenInstance返回的入口并由调用方关闭；OnReady在事件循环就绪后于后台执行，OnClose在宿主退出后执行
+type AppOptions struct {
+	AppID       string
+	UserDataDir string
+	LibraryPath string
+	Icon        []byte
+	IconPath    string
+	Instance    *Instance
+	OnReady     func(*App)
+	OnError     func(error)
+	OnClose     func()
+}
+
+// WindowOptions 定义单个WebView窗口的几何、外观、内容资源及生命周期回调，路径前缀/__guigo/由宿主保留
+// UserDataDir与LibraryPath为空时沿用AppOptions配置，若均为空则按AppID使用默认数据目录
 // TitleBarColors非零时需启用TitleBarContent并提供全部四种颜色；WindowMaterial非纯色需系统支持，否则返回ErrUnsupportedPlatform
-// Icon与IconPath互斥，均要求边长不超过2048像素且不超过16MiB的正方形PNG
+// Icon与IconPath互斥且为空时沿用应用默认图标；Hidden为真时首屏加载完成后保持隐藏，可用Activate恢复
 // Width/Height零值默认1024x768，Min/Max零值不限，FixedSize生效时忽略Maximized
 // Handler非空时忽略FS，ResourceHandler返回nil, nil时回退到Handler或FS
-// OnReady在首次导航前于后台调用，OnTitleBarChanged在其后串行通知，OnClose在宿主完全退出后执行
-type Options struct {
-	Instance          *Instance
-	AppID             string
+type WindowOptions struct {
 	Title             string
 	TitleBar          TitleBarMode
 	TitleBarColors    TitleBarColors
@@ -133,6 +146,7 @@ type Options struct {
 	FixedSize         bool
 	Center            bool
 	Maximized         bool
+	Hidden            bool
 	UserDataDir       string
 	LibraryPath       string
 	EntryPath         string
@@ -140,7 +154,6 @@ type Options struct {
 	Handler           http.Handler
 	ResourceHandler   func(*http.Request) (*Resource, error)
 	Bindings          map[string]HandlerFunc
-	OnReady           func(*Window)
 	OnTitleBarChanged func(TitleBarInfo)
 	OnClosing         func(context.Context) bool
 	OnClose           func()
@@ -177,7 +190,12 @@ type BridgeError struct {
 	Message string
 }
 
-// Window 持有窗口宿主，由OnReady提供，所有公开方法可由后台Goroutine调用
+// App 持有进程级原生事件循环宿主，用于托管托盘、原生对话框及多窗口，所有公开方法可由后台Goroutine调用
+type App struct {
+	native *nativeApp
+}
+
+// Window 持有单个WebView窗口宿主，所有公开方法可由后台Goroutine调用
 type Window struct {
 	native *nativeWindow
 }
@@ -240,23 +258,133 @@ func OpenURL(rawURL string) error {
 	return openURL(rawURL)
 }
 
-// Run 运行窗口事件循环，关闭后返回，同一进程不支持同时运行多个实例
+// Run 运行应用原生事件循环，退出后返回，同一进程不支持同时运行多个实例
 // 当前实现支持windows/amd64及linux/amd64、linux/arm64，其他平台返回ErrUnsupportedPlatform
-// Windows使用调用线程，Linux使用进程内固定的GTK线程
-// 浏览器数据在关闭、启动失败和版本升级时保留，删除由调用方负责
-// 入参: ctx 运行上下文, options 宿主选项
+// Windows使用调用线程，Linux使用进程内固定的原生主线程
+// 退出由调用App.Quit或取消上下文触发，不会因所有窗口关闭而自动退出
+// 入参: ctx 运行上下文, options 应用选项
 // 返回: error 启动、运行或上下文错误
-func Run(ctx context.Context, options Options) error {
+func Run(ctx context.Context, options AppOptions) error {
 	if ctx == nil {
 		return errors.New("nil context")
 	}
-	if err := validate(&options); err != nil {
+	if err := validateApp(&options); err != nil {
 		return err
 	}
-	if options.AppID == "" && options.UserDataDir == "" {
-		return errors.New("AppID or UserDataDir is required")
+	return runApp(ctx, options)
+}
+
+// Quit 请求关闭全部托管组件并退出应用事件循环
+// 返回: error 请求投递错误
+func (a *App) Quit() error {
+	if a == nil || a.native == nil {
+		return ErrClosed
 	}
-	return run(ctx, options)
+	return a.native.quit()
+}
+
+// Windows 返回当前尚未关闭的窗口快照
+// 返回: []*Window 活动窗口列表
+func (a *App) Windows() []*Window {
+	if a == nil || a.native == nil {
+		return nil
+	}
+	return a.native.listWindows()
+}
+
+// NewWindow 创建并初始化新的WebView窗口，窗口桥接就绪后返回句柄，支持多窗口并存
+// 入参: ctx 创建上下文, options 窗口选项
+// 返回: *Window 窗口句柄, error 创建或配置错误
+func (a *App) NewWindow(ctx context.Context, options WindowOptions) (*Window, error) {
+	if ctx == nil {
+		return nil, errors.New("nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if a == nil || a.native == nil {
+		return nil, ErrClosed
+	}
+	if err := validateWindow(&options); err != nil {
+		return nil, err
+	}
+	return a.native.newWindow(ctx, options)
+}
+
+// OpenFile 打开不依附窗口的单文件选择对话框
+// 入参: ctx 调用上下文, options 对话框选项
+// 返回: string 文件路径, error 错误信息，用户取消返回ErrCanceled，并发调用返回ErrDialogBusy
+func (a *App) OpenFile(ctx context.Context, options DialogOptions) (string, error) {
+	if ctx == nil {
+		return "", errors.New("nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if a == nil || a.native == nil {
+		return "", ErrClosed
+	}
+	if err := validateDialog(options); err != nil {
+		return "", err
+	}
+	return a.native.dialog(ctx, nil, options, 0)
+}
+
+// OpenFiles 打开不依附窗口的多文件选择对话框
+// 入参: ctx 调用上下文, options 对话框选项
+// 返回: []string 文件路径, error 错误信息，用户取消返回ErrCanceled，并发调用返回ErrDialogBusy
+func (a *App) OpenFiles(ctx context.Context, options DialogOptions) ([]string, error) {
+	if ctx == nil {
+		return nil, errors.New("nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if a == nil || a.native == nil {
+		return nil, ErrClosed
+	}
+	if err := validateDialog(options); err != nil {
+		return nil, err
+	}
+	return a.native.dialogs(ctx, nil, options, 3)
+}
+
+// SaveFile 打开不依附窗口的保存文件对话框并提示覆盖已有文件
+// 入参: ctx 调用上下文, options 对话框选项
+// 返回: string 保存路径, error 错误信息，用户取消返回ErrCanceled，并发调用返回ErrDialogBusy
+func (a *App) SaveFile(ctx context.Context, options DialogOptions) (string, error) {
+	if ctx == nil {
+		return "", errors.New("nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if a == nil || a.native == nil {
+		return "", ErrClosed
+	}
+	if err := validateDialog(options); err != nil {
+		return "", err
+	}
+	return a.native.dialog(ctx, nil, options, 1)
+}
+
+// OpenDirectory 打开不依附窗口的目录选择对话框
+// 入参: ctx 调用上下文, options 对话框选项
+// 返回: string 目录路径, error 错误信息，用户取消返回ErrCanceled，并发调用返回ErrDialogBusy
+func (a *App) OpenDirectory(ctx context.Context, options DialogOptions) (string, error) {
+	if ctx == nil {
+		return "", errors.New("nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if a == nil || a.native == nil {
+		return "", ErrClosed
+	}
+	if err := validateDialog(options); err != nil {
+		return "", err
+	}
+	return a.native.dialog(ctx, nil, options, 2)
 }
 
 // validateTitleBarColors 校验内容标题栏的完整配色或系统默认值
@@ -376,9 +504,9 @@ func validateAppID(appID string) error {
 }
 
 // clampWindowSize 按最小最大约束限制客户区逻辑尺寸
-// 入参: o 宿主选项, width 目标宽度, height 目标高度
+// 入参: o 窗口选项, width 目标宽度, height 目标高度
 // 返回: int 限制后宽度, int 限制后高度
-func clampWindowSize(o Options, width, height int) (int, int) {
+func clampWindowSize(o WindowOptions, width, height int) (int, int) {
 	width = max(width, o.MinWidth)
 	height = max(height, o.MinHeight)
 	if o.MaxWidth > 0 {
@@ -390,13 +518,37 @@ func clampWindowSize(o Options, width, height int) (int, int) {
 	return width, height
 }
 
-// validate 补全默认尺寸并检查约束
-// 入参: o 宿主选项
+// validateApp 校验并复制应用级配置
+// 入参: o 应用选项
 // 返回: error 校验错误
-func validate(o *Options) error {
+func validateApp(o *AppOptions) error {
 	if o.Instance != nil && (o.Instance.listener == nil || o.Instance.closed.Load()) {
 		return ErrClosed
 	}
+	if o.AppID != "" {
+		if err := validateAppID(o.AppID); err != nil {
+			return err
+		}
+	}
+	for _, value := range []string{o.UserDataDir, o.LibraryPath, o.IconPath} {
+		if strings.ContainsRune(value, 0) {
+			return errors.New("option contains NUL")
+		}
+	}
+	if len(o.Icon) > 0 && o.IconPath != "" {
+		return errors.New("icon data and path are mutually exclusive")
+	}
+	if len(o.Icon) > 16<<20 {
+		return errors.New("icon exceeds 16 MiB")
+	}
+	o.Icon = append([]byte(nil), o.Icon...)
+	return nil
+}
+
+// validateWindow 补全默认尺寸并检查窗口配置约束
+// 入参: o 窗口选项
+// 返回: error 校验错误
+func validateWindow(o *WindowOptions) error {
 	if o.TitleBar == "" {
 		o.TitleBar = TitleBarSystem
 	}
@@ -409,21 +561,14 @@ func validate(o *Options) error {
 	if o.WindowMaterial != WindowSolid && o.WindowMaterial != WindowMicaAlt && o.WindowMaterial != WindowAcrylic {
 		return errors.New("invalid window material")
 	}
-	if o.WindowMaterial != WindowSolid {
-		if !SupportsWindowMaterial(o.WindowMaterial) {
-			return ErrUnsupportedPlatform
-		}
+	if o.WindowMaterial != WindowSolid && !SupportsWindowMaterial(o.WindowMaterial) {
+		return ErrUnsupportedPlatform
 	}
 	if o.TitleBarColors != (TitleBarColors{}) {
 		if o.TitleBar != TitleBarContent {
 			return errors.New("title bar colors require content title bar")
 		}
 		if err := validateTitleBarColors(o.TitleBarColors); err != nil {
-			return err
-		}
-	}
-	if o.AppID != "" {
-		if err := validateAppID(o.AppID); err != nil {
 			return err
 		}
 	}
@@ -478,6 +623,23 @@ func validate(o *Options) error {
 	return nil
 }
 
+// resolveUserDataDir 按窗口配置、应用配置及AppID顺序解析浏览器数据目录绝对路径
+// 入参: windowDir 窗口指定目录, appDir 应用默认目录, appID 应用标识
+// 返回: string 绝对目录路径, error 配置或路径错误
+func resolveUserDataDir(windowDir, appDir, appID string) (string, error) {
+	dir := windowDir
+	if dir == "" {
+		dir = appDir
+	}
+	if dir == "" {
+		if appID == "" {
+			return "", errors.New("AppID or UserDataDir is required")
+		}
+		return DefaultUserDataDir(appID)
+	}
+	return filepath.Abs(dir)
+}
+
 // Error 返回错误说明，nil接收者安全返回空字符串
 // 返回: string 错误信息
 func (e *BridgeError) Error() string {
@@ -515,7 +677,6 @@ func (w *Window) Close() error {
 }
 
 // Hide 隐藏窗口但保留宿主，首次页面加载完成后仍保持隐藏，可用Activate恢复
-// 调用方应保留托盘或其他恢复入口
 // 返回: error 请求投递错误
 func (w *Window) Hide() error {
 	if w == nil || w.native == nil {

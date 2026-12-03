@@ -111,7 +111,10 @@ func dragRegionPixels(r Rect, bounds rect, dpi uint32) rect {
 // 入参: hwnd 子窗口, msg 消息类型, wparam 消息参数, lparam 消息参数
 // 返回: uintptr 消息处理结果
 func titleBarChildProc(hwnd, msg, wparam, lparam uintptr) uintptr {
-	n := active.Load()
+	var n *nativeWindow
+	if a := activeApp.Load(); a != nil {
+		n = a.dragWindows[hwnd]
+	}
 	if n != nil && hwnd == n.dragWindow {
 		switch {
 		case msg == 0x84:
@@ -304,26 +307,21 @@ func (n *nativeWindow) initializeTitleBar() error {
 	if err := n.applyTitleBarColors(n.currentTitleBarInfo().Active); err != nil {
 		return err
 	}
-	instance, _, _ := kernel32.NewProc("GetModuleHandleW").Call(0)
-	cursor, _, _ := user32.NewProc("LoadCursorW").Call(0, 32512)
-	background, _, _ := gdi32.NewProc("GetStockObject").Call(5)
-	className := wide("GUIGo.Native.Content")
-	class := windowClass{Style: 8, Proc: titleBarCallback, Instance: instance, Cursor: cursor, Background: background, Name: className}
-	class.Size = uint32(unsafe.Sizeof(class))
-	atom, _, err := user32.NewProc("RegisterClassExW").Call(uintptr(unsafe.Pointer(&class)))
-	if atom == 0 && err != syscall.Errno(1410) {
+	className, err := n.app.ensureTitleClass()
+	if err != nil {
 		return err
 	}
-	n.contentWindow, _, err = user32.NewProc("CreateWindowExW").Call(0, uintptr(unsafe.Pointer(className)), 0, 0x52000000, 0, 0, 1, 1, n.hwnd, 0, instance, 0)
+	n.contentWindow, _, err = user32.NewProc("CreateWindowExW").Call(0, uintptr(unsafe.Pointer(className)), 0, 0x52000000, 0, 0, 1, 1, n.hwnd, 0, n.app.instanceHandle, 0)
 	if n.contentWindow == 0 {
 		runtime.KeepAlive(className)
 		return err
 	}
-	n.dragWindow, _, err = user32.NewProc("CreateWindowExW").Call(0x08080000, uintptr(unsafe.Pointer(className)), 0, 0x54000000, 0, 0, 1, 1, n.hwnd, 0, instance, 0)
+	n.dragWindow, _, err = user32.NewProc("CreateWindowExW").Call(0x08080000, uintptr(unsafe.Pointer(className)), 0, 0x54000000, 0, 0, 1, 1, n.hwnd, 0, n.app.instanceHandle, 0)
 	runtime.KeepAlive(className)
 	if n.dragWindow == 0 {
 		return err
 	}
+	n.app.dragWindows[n.dragWindow] = n
 	ok, _, err := user32.NewProc("SetLayeredWindowAttributes").Call(n.dragWindow, 0, 1, 2)
 	if ok == 0 {
 		return err
@@ -374,14 +372,6 @@ func (n *nativeWindow) applyTitleBarColors(focused bool) error {
 	}
 	user32.NewProc("RedrawWindow").Call(n.hwnd, 0, 0, 0x405)
 	return nil
-}
-
-// unregisterTitleBar 在所有自有子窗口销毁后释放窗口类
-func (n *nativeWindow) unregisterTitleBar() {
-	if n.options.TitleBar == TitleBarContent {
-		instance, _, _ := kernel32.NewProc("GetModuleHandleW").Call(0)
-		user32.NewProc("UnregisterClassW").Call(uintptr(unsafe.Pointer(wide("GUIGo.Native.Content"))), instance)
-	}
 }
 
 // layoutTitleBar 更新自有窗口的裁剪、层次和DWM原生按钮区域
@@ -525,10 +515,10 @@ func (n *nativeWindow) titleBarProc(hwnd, msg, wparam, lparam uintptr) (uintptr,
 		}
 	}
 	if msg == 0xa5 && wparam == 2 {
-		if n.activeTrayMenu == nil && n.titleMenuPending.CompareAndSwap(false, true) {
+		if n.app.activeTrayMenu == nil && n.titleMenuPending.CompareAndSwap(false, true) {
 			go func() {
 				defer n.titleMenuPending.Store(false)
-				_ = n.invokeTop(nil, func() error {
+				_ = n.app.invokeTop(nil, func() error {
 					n.showTitleBarMenu(lparam)
 					return nil
 				})
@@ -585,7 +575,7 @@ func (n *nativeWindow) titleBarProc(hwnd, msg, wparam, lparam uintptr) (uintptr,
 // showTitleBarMenu 在最外层消息循环显示拖动区域的原生窗口菜单并交回系统命令处理
 // 入参: position 屏幕坐标组成的消息参数
 func (n *nativeWindow) showTitleBarMenu(position uintptr) {
-	if n.closed || n.quitting || n.ctx.Err() != nil || n.activeTrayMenu != nil {
+	if n.closed.Load() || n.app.quitting || n.ctx.Err() != nil || n.app.activeTrayMenu != nil {
 		return
 	}
 	menu, _, _ := user32.NewProc("GetSystemMenu").Call(n.hwnd, 0)
@@ -610,13 +600,13 @@ func (n *nativeWindow) showTitleBarMenu(position uintptr) {
 		}
 		user32.NewProc("EnableMenuItem").Call(menu, item.command, flags)
 	}
-	n.modalActive++
-	defer n.leaveModal()
+	n.app.modalActive++
+	defer n.app.leaveModal()
 	x, y := int32(int16(position)), int32(int16(position>>16))
 	user32.NewProc("SetForegroundWindow").Call(n.hwnd)
 	command, _, _ := user32.NewProc("TrackPopupMenuEx").Call(menu, 0x102, uintptr(x), uintptr(y), n.hwnd, 0)
 	user32.NewProc("PostMessageW").Call(n.hwnd, 0, 0, 0)
-	if command != 0 && !n.closed && !n.quitting {
+	if command != 0 && !n.closed.Load() && !n.app.quitting {
 		user32.NewProc("SendMessageW").Call(n.hwnd, 0x112, command, position)
 	}
 }
@@ -632,7 +622,7 @@ func (n *nativeWindow) scheduleTitleBarChange() {
 	}
 }
 
-// publishTitleBarChange 仅在OnReady完成后发布变化后的最新布局，避免后台回调阻塞宿主线程
+// publishTitleBarChange 在窗口初始化完成后发布变化后的最新布局，避免后台回调阻塞宿主线程
 // 入参: initial 是否强制发送初始状态
 func (n *nativeWindow) publishTitleBarChange(initial bool) {
 	if !initial && !n.titleBarReady {

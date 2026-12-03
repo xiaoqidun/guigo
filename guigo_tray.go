@@ -42,8 +42,8 @@ type TrayItem struct {
 }
 
 // TrayOptions 定义托盘图标、菜单和交互回调
-// Title为空沿用窗口标题；Icon与IconPath互斥且约束同Options.Icon，均为空沿用窗口或系统默认图标
-// MenuOnActivate使主激活优先打开菜单；OnSelect、OnActivate、OnSecondaryActivate均在后台并发回调
+// Title为空沿用应用标识；Icon与IconPath互斥且约束同AppOptions.Icon，均为空沿用应用或系统默认图标
+// MenuOnActivate使主激活优先打开菜单；OnSelect、OnActivate、OnSecondaryActivate、OnUnavailable均在后台并发回调
 type TrayOptions struct {
 	Title               string
 	Icon                []byte
@@ -53,10 +53,11 @@ type TrayOptions struct {
 	OnSelect            func(string)
 	OnActivate          func()
 	OnSecondaryActivate func()
+	OnUnavailable       func()
 }
 
-// Tray 持有窗口所属的系统托盘，可由后台Goroutine操作，随窗口销毁而释放
-// 托盘宿主丢失且无法恢复时窗口会重新显示，调用方可用Available查询当前状态
+// Tray 持有应用所属的系统托盘，可由后台Goroutine操作，随应用退出而释放
+// 托盘宿主丢失时触发OnUnavailable回调，调用方可用Available查询当前状态
 type Tray struct {
 	available  atomic.Bool
 	closed     atomic.Bool
@@ -66,7 +67,7 @@ type Tray struct {
 	err        error
 }
 
-// prepareTray 校验并复制配置，统一使用窗口标题及图标作为默认值
+// prepareTray 校验并复制配置，统一使用应用标识及图标作为默认值
 // 入参: options 托盘配置, title 默认标题, icon 默认PNG数据
 // 返回: TrayOptions 独立配置快照, error 配置错误
 func prepareTray(options TrayOptions, title string, icon []byte) (TrayOptions, error) {
@@ -82,7 +83,7 @@ func prepareTray(options TrayOptions, title string, icon []byte) (TrayOptions, e
 	if len(options.Icon) == 0 && options.IconPath == "" {
 		options.Icon = icon
 	}
-	data, err := iconData(Options{Icon: options.Icon, IconPath: options.IconPath})
+	data, err := iconData(options.Icon, options.IconPath)
 	if err != nil {
 		return TrayOptions{}, err
 	}
@@ -128,22 +129,22 @@ func prepareTrayItems(items []TrayItem, seen map[string]bool) ([]TrayItem, error
 	return result, nil
 }
 
-// NewTray 为当前窗口创建独立托盘，可创建多个，随窗口销毁而释放
+// NewTray 为当前应用创建独立托盘，可创建多个，随应用退出而释放，不依赖WebView窗口
 // Windows使用系统通知区域，Linux需要支持StatusNotifierItem和DBusMenu的桌面宿主
 // 无可用宿主时返回ErrTrayUnavailable，未适配的平台返回ErrUnsupportedPlatform
 // 入参: ctx 调用上下文, options 托盘配置，图标及菜单数据在返回前复制
 // 返回: *Tray 托盘句柄, error 创建错误
-func (w *Window) NewTray(ctx context.Context, options TrayOptions) (*Tray, error) {
+func (a *App) NewTray(ctx context.Context, options TrayOptions) (*Tray, error) {
 	if ctx == nil {
 		return nil, errors.New("nil context")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if w == nil || w.native == nil {
+	if a == nil || a.native == nil {
 		return nil, ErrClosed
 	}
-	return w.native.newTray(ctx, options)
+	return a.native.newTray(ctx, options)
 }
 
 // Available 查询托盘是否已注册且尚未关闭，不表示当前图标一定展开显示
@@ -169,7 +170,7 @@ func (t *Tray) SetOptions(ctx context.Context, options TrayOptions) error {
 	return t.setOptions(ctx, options)
 }
 
-// Close 移除托盘，不关闭窗口，重复调用或窗口已销毁时返回成功
+// Close 移除托盘，不关闭应用或窗口，重复调用或应用已退出时返回成功
 // 已开始执行的回调不受影响
 // 返回: error 移除错误
 func (t *Tray) Close() error {

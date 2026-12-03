@@ -70,7 +70,7 @@ type linuxPrintOperation struct {
 func linuxPrintFailed(operation uintptr, failure *linuxError, _ uintptr) {
 	if value, ok := linuxPrintOperations.Load(operation); ok {
 		job := value.(*linuxPrintOperation)
-		if failure != nil && failure.Domain == gtk.PrintErrorQuark() && failure.Code == 500 {
+		if failure != nil && failure.Domain == webkit.PrintErrorQuark() && failure.Code == 500 {
 			if failure.Message != nil {
 				job.err = fmt.Errorf("%w: %s", ErrPrinterNotFound, nativeString(failure.Message))
 			} else {
@@ -90,7 +90,7 @@ func linuxPrintFinished(operation uintptr, _ uintptr) {
 	linuxEndPrint(operation, nil)
 }
 
-// linuxEndPrint 断开信号并交付一次结果，仅从GTK线程调用
+// linuxEndPrint 断开信号并交付一次结果，仅从原生主线程调用
 // 入参: operation 原生打印对象, failure 提交或取消错误
 func linuxEndPrint(operation uintptr, failure error) {
 	value, ok := linuxPrintOperations.LoadAndDelete(operation)
@@ -98,9 +98,9 @@ func linuxEndPrint(operation uintptr, failure error) {
 		return
 	}
 	job := value.(*linuxPrintOperation)
-	gtk.SignalDisconnect(operation, job.failed)
-	gtk.SignalDisconnect(operation, job.finished)
-	gtk.Unref(operation)
+	glib.SignalDisconnect(operation, job.failed)
+	glib.SignalDisconnect(operation, job.finished)
+	glib.Unref(operation)
 	if failure == nil {
 		failure = job.err
 	}
@@ -183,13 +183,13 @@ func (n *nativeWindow) runPrint(ctx context.Context, o PrintOptions, dialog bool
 			result <- err
 			return
 		}
-		operation := gtk.PrintNew(n.view)
+		operation := webkit.PrintNew(n.view)
 		if operation == 0 {
 			result <- fmt.Errorf("create print operation")
 			return
 		}
 		settings := gtk.PrintSettingsNew()
-		defer gtk.Unref(settings)
+		defer glib.Unref(settings)
 		set := func(key, value string) {
 			if value != "" {
 				gtk.PrintSet(settings, key, value)
@@ -221,7 +221,7 @@ func (n *nativeWindow) runPrint(ctx context.Context, o PrintOptions, dialog bool
 		if o.PageRanges != "" {
 			ranges, err := printPageRanges(o.PageRanges)
 			if err != nil {
-				gtk.Unref(operation)
+				glib.Unref(operation)
 				result <- err
 				return
 			}
@@ -229,10 +229,10 @@ func (n *nativeWindow) runPrint(ctx context.Context, o PrintOptions, dialog bool
 			gtk.PrintRanges(settings, unsafe.Pointer(&ranges[0]), int32(len(ranges)))
 			runtime.KeepAlive(ranges)
 		}
-		gtk.PrintSettings(operation, settings)
+		webkit.PrintSettings(operation, settings)
 		if o.Width > 0 || o.Orientation != "" || o.Margins != nil {
 			setup := gtk.PageSetupNew()
-			defer gtk.Unref(setup)
+			defer glib.Unref(setup)
 			if o.Width > 0 {
 				paper := linuxPaperSize(o.Width, o.Height)
 				gtk.PagePaper(setup, paper)
@@ -251,28 +251,34 @@ func (n *nativeWindow) runPrint(ctx context.Context, o PrintOptions, dialog bool
 				gtk.PageLeft(setup, o.Margins.Left, 3)
 				gtk.PageRight(setup, o.Margins.Right, 3)
 			}
-			gtk.PrintPageSetup(operation, setup)
+			webkit.PrintPageSetup(operation, setup)
 		}
 		job := &linuxPrintOperation{owner: n, result: result}
-		job.failed = gtk.Connect(operation, "failed", linuxPrintFailedCallback, 0, 0, 0)
-		job.finished = gtk.Connect(operation, "finished", linuxPrintFinishedCallback, 0, 0, 0)
+		job.failed = glib.Connect(operation, "failed", linuxPrintFailedCallback, 0, 0, 0)
+		job.finished = glib.Connect(operation, "finished", linuxPrintFinishedCallback, 0, 0, 0)
 		linuxPrintOperations.Store(operation, job)
-		gtk.Ref(operation)
-		defer gtk.Unref(operation)
+		glib.Ref(operation)
+		defer glib.Unref(operation)
 		if dialog {
 			n.printModalDepth++
+			n.app.printModalDepth++
 			defer func() {
 				n.printModalDepth--
-				if n.printModalDepth == 0 && n.quitPending {
-					n.quitPending = false
-					n.shutdown()
+				n.app.printModalDepth--
+				if n.printModalDepth == 0 && n.destroyPending {
+					n.destroyPending = false
+					n.destroy()
+				}
+				if n.app.printModalDepth == 0 && n.app.quitPending {
+					n.app.quitPending = false
+					n.app.shutdown()
 				}
 			}()
-			if gtk.PrintDialog(operation, n.window) != 0 {
+			if webkit.PrintDialog(operation, n.window) != 0 {
 				linuxEndPrint(operation, ErrCanceled)
 			}
 		} else {
-			gtk.PrintRun(operation)
+			webkit.PrintRun(operation)
 		}
 	}, func() { result <- ErrClosed })
 	if err != nil {

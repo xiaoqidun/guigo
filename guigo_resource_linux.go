@@ -72,32 +72,36 @@ func linuxHeaders(key, value *byte, data uintptr) {
 	}
 }
 
-// linuxResource 获取原生请求并交给后台Goroutine
+// linuxResource 获取原生请求并按所属视图路由交给后台Goroutine
 // 入参: request 请求对象, data 用户数据
 func linuxResource(request, data uintptr) {
-	n := active.Load()
-	if n == nil || gtk.RequestView(request) != n.view {
+	a := activeApp.Load()
+	if a == nil {
 		return
 	}
-	if n.closed {
+	n := a.windowsByView[webkit.RequestView(request)]
+	if n == nil {
+		return
+	}
+	if n.isClosed() {
 		n.finishEmpty(request, 499, nil)
 		return
 	}
-	uri := gtk.RequestURI(request)
-	req, err := http.NewRequestWithContext(n.ctx, gtk.RequestMethod(request), uri, nil)
+	uri := webkit.RequestURI(request)
+	req, err := http.NewRequestWithContext(n.ctx, webkit.RequestMethod(request), uri, nil)
 	if err != nil {
 		n.reportError(err)
 		n.finishEmpty(request, 400, nil)
 		return
 	}
 	req.RequestURI = req.URL.RequestURI()
-	headers := gtk.RequestHeaders(request)
+	headers := webkit.RequestHeaders(request)
 	linuxHeaderTarget = req.Header
-	gtk.HeadersEach(headers, linuxCallbacks.headers, 0)
+	webkit.HeadersEach(headers, linuxCallbacks.headers, 0)
 	linuxHeaderTarget = nil
-	body := gtk.RequestBody(request)
+	body := webkit.RequestBody(request)
 	if body != 0 {
-		input := &linuxInput{stream: body, cancel: gtk.CancelNew()}
+		input := &linuxInput{stream: body, cancel: glib.CancelNew()}
 		input.stop = context.AfterFunc(req.Context(), input.cancelRead)
 		req.Body = input
 		req.ContentLength = -1
@@ -105,7 +109,7 @@ func linuxResource(request, data uintptr) {
 			req.ContentLength, _ = strconv.ParseInt(value, 10, 64)
 		}
 	}
-	gtk.Ref(request)
+	glib.Ref(request)
 	n.resources[request] = true
 	calls := n.calls
 	go func() {
@@ -248,12 +252,12 @@ func (r *linuxInput) Read(data []byte) (int, error) {
 		r.mu.Unlock()
 		return 0, io.ErrClosedPipe
 	}
-	stream, cancel := gtk.Ref(r.stream), gtk.Ref(r.cancel)
+	stream, cancel := glib.Ref(r.stream), glib.Ref(r.cancel)
 	r.mu.Unlock()
-	defer gtk.Unref(stream)
-	defer gtk.Unref(cancel)
+	defer glib.Unref(stream)
+	defer glib.Unref(cancel)
 	var nativeErr *linuxError
-	count := gtk.InputRead(stream, unsafe.Pointer(&data[0]), uintptr(len(data)), cancel, &nativeErr)
+	count := glib.InputRead(stream, unsafe.Pointer(&data[0]), uintptr(len(data)), cancel, &nativeErr)
 	runtime.KeepAlive(data)
 	if count < 0 {
 		return 0, nativeError(nativeErr)
@@ -276,9 +280,9 @@ func (r *linuxInput) Close() error {
 		return nil
 	}
 	r.closed = true
-	gtk.Cancel(r.cancel)
-	gtk.Unref(r.stream)
-	gtk.Unref(r.cancel)
+	glib.Cancel(r.cancel)
+	glib.Unref(r.stream)
+	glib.Unref(r.cancel)
 	return nil
 }
 
@@ -287,7 +291,7 @@ func (r *linuxInput) cancelRead() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !r.closed {
-		gtk.Cancel(r.cancel)
+		glib.Cancel(r.cancel)
 	}
 }
 
@@ -320,7 +324,7 @@ func (w *linuxWriter) WriteHeader(status int) {
 		_ = w.window.enqueue(func() { w.window.finishResponse(w.request, 500, nil) })
 		return
 	}
-	stream := gtk.UnixInput(int32(fd), 1)
+	stream := glib.UnixInput(int32(fd), 1)
 	w.pipe = writer
 	stop := context.AfterFunc(w.ctx, func() { _ = writer.Close() })
 	w.stop = stop
@@ -331,9 +335,9 @@ func (w *linuxWriter) WriteHeader(status int) {
 			size = parsed
 		}
 	}
-	discard := func() { gtk.Unref(stream); _ = writer.Close(); stop() }
+	discard := func() { glib.Unref(stream); _ = writer.Close(); stop() }
 	if err = w.window.enqueueCleanup(func() {
-		defer gtk.Unref(stream)
+		defer glib.Unref(stream)
 		if !w.window.resources[w.request] {
 			_ = writer.Close()
 			stop()
@@ -372,31 +376,31 @@ func (w *linuxWriter) Write(data []byte) (int, error) {
 // sendResponse 向WebKit提交原生流响应
 // 入参: request 请求对象, stream 原生流, size 响应长度, status 状态码, headers 响应头
 func (n *nativeWindow) sendResponse(request, stream uintptr, size int64, status int, headers http.Header) {
-	response := gtk.ResponseNew(stream, size)
-	defer gtk.Unref(response)
-	gtk.ResponseStatus(response, uint32(status), http.StatusText(status))
+	response := webkit.ResponseNew(stream, size)
+	defer glib.Unref(response)
+	webkit.ResponseStatus(response, uint32(status), http.StatusText(status))
 	contentType := headers.Get("Content-Type")
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
-	gtk.ResponseType(response, contentType)
-	nativeHeaders := gtk.HeadersNew(1)
+	webkit.ResponseType(response, contentType)
+	nativeHeaders := webkit.HeadersNew(1)
 	for key, values := range headers {
 		for _, value := range values {
 			if key != "" && !strings.ContainsAny(key, " \t\r\n:\x00") && !strings.ContainsAny(value, "\r\n\x00") {
-				gtk.HeadersAppend(nativeHeaders, key, value)
+				webkit.HeadersAppend(nativeHeaders, key, value)
 			}
 		}
 	}
-	gtk.ResponseHeaders(response, nativeHeaders)
-	gtk.FinishResponse(request, response)
+	webkit.ResponseHeaders(response, nativeHeaders)
+	webkit.FinishResponse(request, response)
 }
 
 // finishEmpty 使用空内存流直接结束尚未登记的原生请求
 // 入参: request 请求对象, status 状态码, headers 响应头
 func (n *nativeWindow) finishEmpty(request uintptr, status int, headers http.Header) {
-	stream := gtk.MemoryInput()
-	defer gtk.Unref(stream)
+	stream := glib.MemoryInput()
+	defer glib.Unref(stream)
 	n.sendResponse(request, stream, 0, status, headers)
 }
 
@@ -407,7 +411,7 @@ func (n *nativeWindow) respondStream(request, stream uintptr, size int64, status
 		return
 	}
 	delete(n.resources, request)
-	defer gtk.Unref(request)
+	defer glib.Unref(request)
 	n.sendResponse(request, stream, size, status, headers)
 }
 
@@ -417,7 +421,7 @@ func (n *nativeWindow) finishResponse(request uintptr, status int, headers http.
 	if !n.resources[request] {
 		return
 	}
-	stream := gtk.MemoryInput()
-	defer gtk.Unref(stream)
+	stream := glib.MemoryInput()
+	defer glib.Unref(stream)
 	n.respondStream(request, stream, 0, status, headers)
 }

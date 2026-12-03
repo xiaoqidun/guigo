@@ -92,28 +92,41 @@ func closeFileDialog(dialog *comObject) {
 	}
 }
 
-// dialog 运行单结果原生对话框
-// 入参: ctx 调用上下文, o 对话框选项, mode 对话框类型
+// dialog 在应用STA线程运行单结果原生对话框，owner为空时作为独立顶层窗口显示
+// 入参: ctx 调用上下文, owner 所属窗口, o 对话框选项, mode 对话框类型
 // 返回: string 文件路径, error 对话框错误
-func (n *nativeWindow) dialog(ctx context.Context, o DialogOptions, mode int) (string, error) {
-	paths, err := n.dialogs(ctx, o, mode)
+func (a *nativeApp) dialog(ctx context.Context, owner *nativeWindow, o DialogOptions, mode int) (string, error) {
+	paths, err := a.dialogs(ctx, owner, o, mode)
 	if err != nil {
 		return "", err
 	}
 	return paths[0], nil
 }
 
-// dialogs 在宿主线程显示IFileDialog并响应上下文取消
-// 入参: ctx 调用上下文, o 对话框选项, mode 对话框类型
+// dialogs 在应用STA线程显示IFileDialog并响应上下文及所属窗口关闭
+// 入参: ctx 调用上下文, owner 所属窗口, o 对话框选项, mode 对话框类型
 // 返回: []string 文件路径, error 对话框错误
-func (n *nativeWindow) dialogs(ctx context.Context, o DialogOptions, mode int) (paths []string, err error) {
-	if !n.dialogActive.CompareAndSwap(false, true) {
+func (a *nativeApp) dialogs(ctx context.Context, owner *nativeWindow, o DialogOptions, mode int) (paths []string, err error) {
+	if owner != nil && owner.isClosed() {
+		return nil, ErrClosed
+	}
+	if !a.dialogActive.CompareAndSwap(false, true) {
 		return nil, ErrDialogBusy
 	}
-	defer n.dialogActive.Store(false)
-	err = n.invokeTop(ctx, func() error {
+	defer a.dialogActive.Store(false)
+	err = a.invokeTop(ctx, func() error {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if a.ctx.Err() != nil || a.quitting || a.closed {
+			return ErrClosed
+		}
+		var ownerHWND uintptr
+		if owner != nil {
+			if owner.isClosed() || owner.ctx.Err() != nil {
+				return ErrClosed
+			}
+			ownerHWND = owner.hwnd
 		}
 		clsid := guid("{DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}")
 		iid := guid("{D57C7288-D4AD-4768-BE02-9D969532D960}")
@@ -190,33 +203,35 @@ func (n *nativeWindow) dialogs(ctx context.Context, o DialogOptions, mode int) (
 				release(item)
 			}
 		}
-		if n.ctx.Err() != nil || n.quitting || n.closed {
+		if a.ctx.Err() != nil || a.quitting || a.closed || owner != nil && owner.isClosed() {
 			return ErrClosed
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		n.activeDialog = dialog
-		n.modalActive++
+		a.activeDialog = dialog
+		a.activeDialogOwner = ownerHWND
+		a.modalActive++
 		stop := context.AfterFunc(ctx, func() {
-			_ = n.enqueue(func() {
-				if n.activeDialog == dialog {
+			_ = a.enqueue(func() {
+				if a.activeDialog == dialog {
 					closeFileDialog(dialog)
 				}
 			})
 		})
 		defer func() {
 			stop()
-			n.activeDialog = nil
-			n.leaveModal()
+			a.activeDialog = nil
+			a.activeDialogOwner = 0
+			a.leaveModal()
 		}()
-		hr = com(dialog, 3, n.hwnd)
+		hr = com(dialog, 3, ownerHWND)
 		runtime.KeepAlive(filters)
 		if uint32(hr) == 0x800704c7 {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if n.ctx.Err() != nil || n.quitting || n.closed {
+			if a.ctx.Err() != nil || a.quitting || a.closed || owner != nil && owner.isClosed() {
 				return ErrClosed
 			}
 			return ErrCanceled
@@ -267,4 +282,18 @@ func (n *nativeWindow) dialogs(ctx context.Context, o DialogOptions, mode int) (
 		return nil
 	})
 	return
+}
+
+// dialog 运行依附当前窗口的单结果原生对话框
+// 入参: ctx 调用上下文, o 对话框选项, mode 对话框类型
+// 返回: string 文件路径, error 对话框错误
+func (n *nativeWindow) dialog(ctx context.Context, o DialogOptions, mode int) (string, error) {
+	return n.app.dialog(ctx, n, o, mode)
+}
+
+// dialogs 运行依附当前窗口的多结果原生对话框
+// 入参: ctx 调用上下文, o 对话框选项, mode 对话框类型
+// 返回: []string 文件路径, error 对话框错误
+func (n *nativeWindow) dialogs(ctx context.Context, o DialogOptions, mode int) ([]string, error) {
+	return n.app.dialogs(ctx, n, o, mode)
 }

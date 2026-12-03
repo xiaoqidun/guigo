@@ -79,8 +79,11 @@ func (n *nativeWindow) printCapabilities(ctx context.Context) (PrintCapabilities
 // 入参: ctx 调用上下文, kind 打印窗口类型
 // 返回: error 不支持、取消或窗口调用错误
 func (n *nativeWindow) showPrintDialog(ctx context.Context, kind PrintDialogKind) error {
-	return n.invokeTop(ctx, func() error {
-		if n.quitting || n.closed {
+	if n.isClosed() {
+		return ErrClosed
+	}
+	return n.app.invokeTop(ctx, func() error {
+		if n.isClosed() || n.app.quitting {
 			return ErrClosed
 		}
 		if n.printActive {
@@ -106,7 +109,7 @@ func (n *nativeWindow) showPrintDialog(ctx context.Context, kind PrintDialogKind
 // 入参: o 设备打印选项
 // 返回: *comObject 原生打印设置, error 接口或设置错误
 func (n *nativeWindow) printSettings(o PrintOptions) (*comObject, error) {
-	environment, err := printInterface(n.environment, "{e59ee362-acbd-4857-9a8e-d3644d9459a9}")
+	environment, err := printInterface(n.env(), "{e59ee362-acbd-4857-9a8e-d3644d9459a9}")
 	if err != nil {
 		return nil, err
 	}

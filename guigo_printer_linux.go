@@ -280,13 +280,10 @@ func listCUPSPrinters() ([]PrinterInfo, error) {
 	return result, nil
 }
 
-// listPrinters 在后台执行CUPS队列读取并及时响应上下文取消和窗口关闭
+// listPrinters 在后台执行CUPS队列读取并及时响应上下文取消
 // 入参: ctx 查询上下文
 // 返回: []PrinterInfo 系统打印队列, error 查询或取消错误
-func (n *nativeWindow) listPrinters(ctx context.Context) ([]PrinterInfo, error) {
-	if n.isClosed() {
-		return nil, ErrClosed
-	}
+func listPrinters(ctx context.Context) ([]PrinterInfo, error) {
 	type response struct {
 		printers []PrinterInfo
 		err      error
@@ -301,21 +298,19 @@ func (n *nativeWindow) listPrinters(ctx context.Context) ([]PrinterInfo, error) 
 		if r.err != nil {
 			return nil, r.err
 		}
-		return r.printers, ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return r.printers, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case <-n.done:
-		return nil, ErrClosed
 	}
 }
 
-// queryPrinter 在后台查询IPP纸张及边距，及时响应上下文取消和窗口关闭
+// queryPrinter 在后台查询IPP纸张及边距，及时响应上下文取消
 // 入参: ctx 查询上下文, o 待核对设备设置
 // 返回: PrinterProfile 设备能力及当前纸面, error 配置、查询或取消错误
-func (n *nativeWindow) queryPrinter(ctx context.Context, o PrintOptions) (PrinterProfile, error) {
-	if n.isClosed() {
-		return PrinterProfile{}, ErrClosed
-	}
+func queryPrinter(ctx context.Context, o PrintOptions) (PrinterProfile, error) {
 	if err := loadCUPS(); err != nil {
 		return PrinterProfile{}, err
 	}
@@ -333,20 +328,28 @@ func (n *nativeWindow) queryPrinter(ctx context.Context, o PrintOptions) (Printe
 		if r.err != nil {
 			return PrinterProfile{}, r.err
 		}
-		return r.profile, ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return PrinterProfile{}, err
+		}
+		return r.profile, nil
 	case <-ctx.Done():
 		return PrinterProfile{}, ctx.Err()
-	case <-n.done:
-		return PrinterProfile{}, ErrClosed
 	}
+}
+
+// showPrinterProperties 保留不支持平台属性窗口的明确能力边界
+// 入参: ctx 调用上下文, owner 所属窗口, name 系统队列名称
+// 返回: error 关闭或平台不支持错误
+func (a *nativeApp) showPrinterProperties(ctx context.Context, owner *nativeWindow, name string) error {
+	if a.isClosed() || owner != nil && owner.isClosed() {
+		return ErrClosed
+	}
+	return ErrPrintUnsupported
 }
 
 // showPrinterProperties 保留不支持平台属性窗口的明确能力边界
 // 入参: ctx 调用上下文, name 系统队列名称
 // 返回: error 关闭或平台不支持错误
 func (n *nativeWindow) showPrinterProperties(ctx context.Context, name string) error {
-	if n.isClosed() {
-		return ErrClosed
-	}
-	return ErrPrintUnsupported
+	return n.app.showPrinterProperties(ctx, n, name)
 }

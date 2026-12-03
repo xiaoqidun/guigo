@@ -93,8 +93,8 @@ func createTrayMenu(items []TrayItem, commands map[uint32]TrayItem, disabled boo
 // 入参: position 通知消息携带的屏幕坐标
 // 返回: error 菜单创建错误
 func (t *windowsTray) showMenu(position uintptr) error {
-	n := t.owner
-	if n.trays[t.data.ID] != t || n.ctx.Err() != nil || n.closed || n.quitting || n.activeTrayMenu != nil {
+	a := t.owner
+	if a.trays[t.data.ID] != t || a.ctx.Err() != nil || a.closed || a.quitting || a.activeTrayMenu != nil {
 		return nil
 	}
 	options, revision := t.options, t.revision
@@ -115,7 +115,7 @@ func (t *windowsTray) showMenu(position uintptr) error {
 			Window uintptr
 			ID     uint32
 			GUID   syscall.GUID
-		}{Window: n.hwnd, ID: t.data.ID}
+		}{Window: a.hostHWND, ID: t.data.ID}
 		identifier.Size = uint32(unsafe.Sizeof(identifier))
 		var bounds rect
 		hr, _, _ := shell32.NewProc("Shell_NotifyIconGetRect").Call(uintptr(unsafe.Pointer(&identifier)), uintptr(unsafe.Pointer(&bounds)))
@@ -125,20 +125,20 @@ func (t *windowsTray) showMenu(position uintptr) error {
 			user32.NewProc("GetCursorPos").Call(uintptr(unsafe.Pointer(&cursor)))
 		}
 	}
-	n.activeTrayMenu = t
-	n.modalActive++
+	a.activeTrayMenu = t
+	a.modalActive++
 	defer func() {
-		n.activeTrayMenu = nil
-		n.leaveModal()
+		a.activeTrayMenu = nil
+		a.leaveModal()
 	}()
 	flags := uintptr(0x182)
 	if alignment, _, _ := user32.NewProc("GetSystemMetrics").Call(40); alignment != 0 {
 		flags |= 8
 	}
-	user32.NewProc("SetForegroundWindow").Call(n.hwnd)
-	selected, _, _ := user32.NewProc("TrackPopupMenu").Call(menu, flags, uintptr(cursor.X), uintptr(cursor.Y), 0, n.hwnd, 0)
-	user32.NewProc("PostMessageW").Call(n.hwnd, 0, 0, 0)
-	if n.trays[t.data.ID] == t && revision == t.revision && n.ctx.Err() == nil && !n.closed && !n.quitting {
+	user32.NewProc("SetForegroundWindow").Call(a.hostHWND)
+	selected, _, _ := user32.NewProc("TrackPopupMenu").Call(menu, flags, uintptr(cursor.X), uintptr(cursor.Y), 0, a.hostHWND, 0)
+	user32.NewProc("PostMessageW").Call(a.hostHWND, 0, 0, 0)
+	if a.trays[t.data.ID] == t && revision == t.revision && a.ctx.Err() == nil && !a.closed && !a.quitting {
 		if item, ok := commands[uint32(selected)]; ok && !item.Disabled && options.OnSelect != nil {
 			onSelect := options.OnSelect
 			id := item.ID
