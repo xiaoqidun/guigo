@@ -30,10 +30,11 @@ import (
 	"unsafe"
 )
 
-// 临时响应文件的独占访问权限与关闭自动删除标志
+// 临时响应文件的独占访问权限、关闭自动删除标志与内存缓冲阈值
 const (
-	temporaryFileAccess = syscall.GENERIC_READ | syscall.GENERIC_WRITE | 0x10000
-	temporaryFileFlags  = 0x100 | 0x04000000
+	temporaryFileAccess      = syscall.GENERIC_READ | syscall.GENERIC_WRITE | 0x10000
+	temporaryFileFlags       = 0x100 | 0x04000000
+	responseSpoolMemoryLimit = 1 << 20
 )
 
 // 原生IStream根表、虚函数表、标准COM接口标识与常驻MTA调度状态
@@ -68,15 +69,17 @@ type temporaryFile struct {
 	directory *temporaryDirectory
 }
 
-// responseSpool 为生产者和原生流提供基于可寻址流或临时文件的共享存储
+// responseSpool 为生产者和原生流提供内存优先、超限溢出临时文件的共享存储
 type responseSpool struct {
-	mu       sync.Mutex
-	file     io.ReadSeekCloser
-	size     int64
-	complete bool
-	err      error
-	refs     int
-	stop     func() bool
+	mu        sync.Mutex
+	directory *temporaryDirectory
+	memory    []byte
+	file      io.ReadSeekCloser
+	size      int64
+	complete  bool
+	err       error
+	refs      int
+	stop      func() bool
 }
 
 // nativeStream 实现可跨线程读取和克隆的只读IStream
@@ -179,17 +182,13 @@ func runOnMTA(fn func() error) error {
 	return <-done
 }
 
-// newResponseSpool 创建可寻址响应临时存储
+// newResponseSpool 创建内存优先并在超限时溢出到临时文件的响应存储
 // 入参: ctx 运行上下文, directory 临时目录
-// 返回: *responseSpool 响应存储, error 创建错误
-func newResponseSpool(ctx context.Context, directory *temporaryDirectory) (*responseSpool, error) {
-	file, err := directory.create("stream-")
-	if err != nil {
-		return nil, err
-	}
-	s := &responseSpool{file: file, refs: 1}
+// 返回: *responseSpool 响应存储
+func newResponseSpool(ctx context.Context, directory *temporaryDirectory) *responseSpool {
+	s := &responseSpool{directory: directory, refs: 1}
 	s.stop = context.AfterFunc(ctx, func() { s.finish(ctx.Err()) })
-	return s, nil
+	return s
 }
 
 // lookupStream 从活动根表安全检索原生流对象
@@ -305,12 +304,60 @@ func streamRead(self uintptr, buffer *byte, count uint32, read *uint32) (result 
 		return 0x80030009
 	}
 	stream, ok := lookupStream(self)
-	if !ok {
+	if !ok || addRefPositive(&stream.refs) == 0 {
 		return 0x80004005
 	}
+	defer streamRelease(self)
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
 	s := stream.spool
+	s.mu.Lock()
+	size, sErr, mem, file := s.size, s.err, s.memory, s.file
+	s.mu.Unlock()
+	if file == nil {
+		if stream.offset >= size {
+			if sErr != nil {
+				return 0x8003001e
+			}
+			return 1
+		}
+		end := min(stream.offset+min(int64(count), size-stream.offset), int64(len(mem)))
+		if stream.offset >= end {
+			return 1
+		}
+		dst := unsafe.Slice(buffer, int(end-stream.offset))
+		n := copy(dst, mem[stream.offset:end])
+		stream.offset += int64(n)
+		if read != nil {
+			*read = uint32(n)
+		}
+		if uint32(n) < count {
+			return 1
+		}
+		return 0
+	}
+	if readerAt, ok := file.(io.ReaderAt); ok {
+		if stream.offset >= size {
+			if sErr != nil {
+				return 0x8003001e
+			}
+			return 1
+		}
+		length := min(int64(count), size-stream.offset)
+		dst := unsafe.Slice(buffer, int(length))
+		n, err := readerAt.ReadAt(dst, stream.offset)
+		stream.offset += int64(n)
+		if read != nil {
+			*read = uint32(n)
+		}
+		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+			return 0x8003001e
+		}
+		if uint32(n) < count {
+			return 1
+		}
+		return 0
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if stream.offset >= s.size {
@@ -320,10 +367,7 @@ func streamRead(self uintptr, buffer *byte, count uint32, read *uint32) (result 
 		return 1
 	}
 	available := s.size - stream.offset
-	length := int64(count)
-	if length > available {
-		length = available
-	}
+	length := min(int64(count), available)
 	bytes := unsafe.Slice(buffer, int(length))
 	if _, err := s.file.Seek(stream.offset, io.SeekStart); err != nil {
 		return 0x80030019
@@ -352,9 +396,10 @@ func streamSeek(self uintptr, offset int64, origin uint32, position *uint64) (re
 		}
 	}()
 	stream, ok := lookupStream(self)
-	if !ok {
+	if !ok || addRefPositive(&stream.refs) == 0 {
 		return 0x80004005
 	}
+	defer streamRelease(self)
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
 	next := offset
@@ -393,9 +438,10 @@ func streamGetStat(self uintptr, out *streamStat, flags uint32) (result uintptr)
 		return 0x80030009
 	}
 	stream, ok := lookupStream(self)
-	if !ok {
+	if !ok || addRefPositive(&stream.refs) == 0 {
 		return 0x80004005
 	}
+	defer streamRelease(self)
 	s := stream.spool
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -417,9 +463,10 @@ func streamClone(self uintptr, out **comObject) (result uintptr) {
 	}
 	*out = nil
 	stream, ok := lookupStream(self)
-	if !ok {
+	if !ok || addRefPositive(&stream.refs) == 0 {
 		return 0x80004005
 	}
+	defer streamRelease(self)
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
 	cloned, err := stream.spool.native(stream.offset)
@@ -541,7 +588,7 @@ func (d *temporaryDirectory) create(prefix string) (*temporaryFile, error) {
 	return nil, os.ErrExist
 }
 
-// Write 增量追加内容至响应存储
+// Write 增量追加内容至响应存储，超出内存阈值后自动溢出到临时文件
 // 入参: b 待写入数据
 // 返回: int 写入字节数, error 写入错误
 func (s *responseSpool) Write(b []byte) (int, error) {
@@ -553,7 +600,35 @@ func (s *responseSpool) Write(b []byte) (int, error) {
 		}
 		return 0, io.ErrClosedPipe
 	}
+	if len(b) == 0 {
+		return 0, nil
+	}
+	if s.file == nil {
+		if s.size+int64(len(b)) <= responseSpoolMemoryLimit {
+			s.memory = append(s.memory, b...)
+			s.size += int64(len(b))
+			return len(b), nil
+		}
+		file, err := s.directory.create("stream-")
+		if err != nil {
+			s.err = err
+			s.complete = true
+			return 0, err
+		}
+		if len(s.memory) > 0 {
+			if _, err := file.Write(s.memory); err != nil {
+				_ = file.Close()
+				s.err = err
+				s.complete = true
+				return 0, err
+			}
+			s.memory = nil
+		}
+		s.file = file
+	}
 	if _, err := s.file.Seek(s.size, io.SeekStart); err != nil {
+		s.err = err
+		s.complete = true
 		return 0, err
 	}
 	n, err := s.file.(io.Writer).Write(b)
@@ -576,16 +651,28 @@ func (s *responseSpool) finish(err error) {
 	}
 }
 
-// drop 释放生产者或流引用并回收临时文件
+// drop 释放生产者或流引用并回收底层存储
 func (s *responseSpool) drop() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.refs--
-	if s.refs == 0 {
-		if s.stop != nil {
-			s.stop()
+	release := s.refs == 0
+	var stop func() bool
+	var file io.ReadSeekCloser
+	if release {
+		stop = s.stop
+		s.stop = nil
+		file = s.file
+		s.file = nil
+		s.memory = nil
+	}
+	s.mu.Unlock()
+	if release {
+		if stop != nil {
+			stop()
 		}
-		s.file.Close()
+		if file != nil {
+			_ = file.Close()
+		}
 	}
 }
 

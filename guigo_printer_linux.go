@@ -59,12 +59,17 @@ type cupsAPI struct {
 	Supported     func(uintptr, *cupsDestination, uintptr, string, string) int32                   `symbol:"cupsCheckDestSupported"`
 	FindDefault   func(uintptr, *cupsDestination, uintptr, string) uintptr                         `symbol:"cupsFindDestDefault"`
 	FindSupported func(uintptr, *cupsDestination, uintptr, string) uintptr                         `symbol:"cupsFindDestSupported"`
+	Count         func(uintptr) int32                                                              `symbol:"ippGetCount"`
+	ValueTag      func(uintptr) int32                                                              `symbol:"ippGetValueTag"`
+	Collection    func(uintptr, int32) uintptr                                                     `symbol:"ippGetCollection"`
+	FindAttribute func(uintptr, string, int32) uintptr                                             `symbol:"ippFindAttribute"`
 	Integer       func(uintptr, int32) int32                                                       `symbol:"ippGetInteger"`
 	Range         func(uintptr, int32, *int32) int32                                               `symbol:"ippGetRange"`
 	String        func(uintptr, int32, uintptr) *byte                                              `symbol:"ippGetString"`
 	MediaCount    func(uintptr, *cupsDestination, uintptr, uint32) int32                           `symbol:"cupsGetDestMediaCount"`
 	MediaIndex    func(uintptr, *cupsDestination, uintptr, int32, uint32, *cupsMedia) int32        `symbol:"cupsGetDestMediaByIndex"`
 	MediaDefault  func(uintptr, *cupsDestination, uintptr, uint32, *cupsMedia) int32               `symbol:"cupsGetDestMediaDefault"`
+	MediaName     func(uintptr, *cupsDestination, uintptr, string, uint32, *cupsMedia) int32       `symbol:"cupsGetDestMediaByName"`
 	MediaSize     func(uintptr, *cupsDestination, uintptr, int32, int32, uint32, *cupsMedia) int32 `symbol:"cupsGetDestMediaBySize"`
 }
 
@@ -93,6 +98,120 @@ func loadCUPS() error {
 	return cupsError
 }
 
+// cupsMediaName 提取cupsMedia中的零结尾纸张名称
+// 入参: media CUPS纸张结构
+// 返回: string 纸张标识
+func cupsMediaName(media *cupsMedia) string {
+	nameBytes := media.Name[:]
+	if zero := bytes.IndexByte(nameBytes, 0); zero >= 0 {
+		nameBytes = nameBytes[:zero]
+	}
+	return string(nameBytes)
+}
+
+// cupsSupportsCustomPaper 解析CUPS的media-size-supported范围集合以判断是否支持自定义纸张尺寸
+// 入参: selected 目标队列, info 能力快照, cups 已加载的CUPS接口
+// 返回: bool 是否支持自定义纸张
+func cupsSupportsCustomPaper(selected *cupsDestination, info uintptr, cups cupsAPI) bool {
+	attr := cups.FindSupported(0, selected, info, "media-size-supported")
+	if attr == 0 || cups.ValueTag(attr) != 0x34 {
+		return false
+	}
+	count := cups.Count(attr)
+	for i := int32(0); i < count; i++ {
+		col := cups.Collection(attr, i)
+		if col == 0 {
+			continue
+		}
+		xAttr := cups.FindAttribute(col, "x-dimension", 0x33)
+		yAttr := cups.FindAttribute(col, "y-dimension", 0x33)
+		if xAttr != 0 && yAttr != 0 {
+			var xMax, yMax int32
+			xMin := cups.Range(xAttr, 0, &xMax)
+			yMin := cups.Range(yAttr, 0, &yMax)
+			if xMin > 0 && xMax > xMin && yMin > 0 && yMax > yMin {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// selectCUPSDestination 从CUPS目标列表中按队列名称或默认标记选择主队列
+// 入参: destinations 队列数组首地址, count 队列数量, printer 指定队列名称
+// 返回: *cupsDestination 选中的队列, string 默认队列名称
+func selectCUPSDestination(destinations *cupsDestination, count int32, printer string) (*cupsDestination, string) {
+	var selected, fallback *cupsDestination
+	defaultName := ""
+	for i := range int(count) {
+		item := (*cupsDestination)(unsafe.Add(unsafe.Pointer(destinations), uintptr(i)*unsafe.Sizeof(cupsDestination{})))
+		name := nativeString(item.Name)
+		if item.Default != 0 && (defaultName == "" || item.Instance == nil) {
+			defaultName = name
+		}
+		if printer != "" {
+			if item.Instance == nil && name == printer {
+				selected = item
+			} else if fallback == nil && name == printer {
+				fallback = item
+			}
+		} else if item.Default != 0 {
+			if item.Instance == nil {
+				selected = item
+			} else if fallback == nil {
+				fallback = item
+			}
+		}
+	}
+	if selected == nil {
+		selected = fallback
+	}
+	return selected, defaultName
+}
+
+// cupsResolvePaper 仅按驱动纸张标识解析CUPS打印机纸张真实毫米尺寸
+// 入参: ctx 查询上下文, printer 队列名称，为空使用默认打印机, paperID 目标纸张标识, cups 已加载的CUPS接口
+// 返回: PrintPaper 匹配到的纸张, error 查询、取消或未找到错误
+func cupsResolvePaper(ctx context.Context, printer, paperID string, cups cupsAPI) (PrintPaper, error) {
+	if err := ctx.Err(); err != nil {
+		return PrintPaper{}, err
+	}
+	var destinations *cupsDestination
+	count := cups.Dests(0, &destinations)
+	if count > 0 && destinations != nil {
+		defer cups.FreeDests(count, destinations)
+	}
+	if count < 0 || count > 65536 || count > 0 && destinations == nil {
+		return PrintPaper{}, fmt.Errorf("invalid CUPS destinations")
+	}
+	selected, _ := selectCUPSDestination(destinations, count, printer)
+	if selected == nil {
+		if printer == "" {
+			return PrintPaper{}, fmt.Errorf("%w: no default printer", ErrPrinterNotFound)
+		}
+		return PrintPaper{}, fmt.Errorf("%w: %s", ErrPrinterNotFound, printer)
+	}
+	info := cups.Info(0, selected)
+	if info == 0 {
+		return PrintPaper{}, fmt.Errorf("printer capabilities unavailable")
+	}
+	defer cups.FreeInfo(info)
+	mediaCount := cups.MediaCount(0, selected, info, 0)
+	if mediaCount < 0 || mediaCount > 4096 {
+		return PrintPaper{}, fmt.Errorf("invalid CUPS paper count")
+	}
+	for i := int32(0); i < mediaCount; i++ {
+		if err := ctx.Err(); err != nil {
+			return PrintPaper{}, err
+		}
+		var media cupsMedia
+		if cups.MediaIndex(0, selected, info, i, 0, &media) != 0 && media.Width > 0 && media.Height > 0 && cupsMediaName(&media) == paperID {
+			return PrintPaper{ID: paperID, Name: pwgPaperDisplayName(paperID), Width: float64(media.Width) / 100, Height: float64(media.Height) / 100}, nil
+		}
+	}
+	return PrintPaper{}, fmt.Errorf("%w: paper id %s", ErrPrintUnsupported, paperID)
+}
+
 // queryCUPSPrinter 将独立CUPS能力快照转换为跨平台设备数据
 // 入参: ctx 查询上下文, o 待核对设备设置, cups 已加载的CUPS接口
 // 返回: PrinterProfile 设备能力及当前纸面, error 配置、查询或取消错误
@@ -108,31 +227,7 @@ func queryCUPSPrinter(ctx context.Context, o PrintOptions, cups cupsAPI) (Printe
 	if count < 0 || count > 65536 || count > 0 && destinations == nil {
 		return PrinterProfile{}, fmt.Errorf("invalid CUPS destinations")
 	}
-	var selected, fallback *cupsDestination
-	defaultName := ""
-	for i := range int(count) {
-		item := (*cupsDestination)(unsafe.Add(unsafe.Pointer(destinations), uintptr(i)*unsafe.Sizeof(cupsDestination{})))
-		name := nativeString(item.Name)
-		if item.Default != 0 && (defaultName == "" || item.Instance == nil) {
-			defaultName = name
-		}
-		if o.Printer != "" {
-			if item.Instance == nil && name == o.Printer {
-				selected = item
-			} else if fallback == nil && name == o.Printer {
-				fallback = item
-			}
-		} else if item.Default != 0 {
-			if item.Instance == nil {
-				selected = item
-			} else if fallback == nil {
-				fallback = item
-			}
-		}
-	}
-	if selected == nil {
-		selected = fallback
-	}
+	selected, defaultName := selectCUPSDestination(destinations, count, o.Printer)
 	if selected == nil {
 		if o.Printer == "" {
 			return PrinterProfile{}, fmt.Errorf("%w: no default printer", ErrPrinterNotFound)
@@ -152,7 +247,7 @@ func queryCUPSPrinter(ctx context.Context, o PrintOptions, cups cupsAPI) (Printe
 		return nativeString(cups.String(cups.FindDefault(0, selected, info, key), 0, 0))
 	}
 	selectedName := nativeString(selected.Name)
-	p := PrinterProfile{Printer: PrinterInfo{Name: selectedName, Default: selected.Default != 0 || selectedName == defaultName}, Papers: []PrintPaper{}, Color: cups.Supported(0, selected, info, "print-color-mode", "color") != 0, Duplex: cups.Supported(0, selected, info, "sides", "two-sided-long-edge") != 0 || cups.Supported(0, selected, info, "sides", "two-sided-short-edge") != 0, MaxCopies: 1}
+	p := PrinterProfile{Printer: PrinterInfo{Name: selectedName, Default: selected.Default != 0 || selectedName == defaultName}, Papers: []PrintPaper{}, Color: cups.Supported(0, selected, info, "print-color-mode", "color") != 0, Duplex: cups.Supported(0, selected, info, "sides", "two-sided-long-edge") != 0 || cups.Supported(0, selected, info, "sides", "two-sided-short-edge") != 0, MaxCopies: 1, CustomPaper: cupsSupportsCustomPaper(selected, info, cups)}
 	if attr := cups.FindSupported(0, selected, info, "copies"); attr != 0 {
 		var upper int32
 		cups.Range(attr, 0, &upper)
@@ -168,20 +263,9 @@ func queryCUPSPrinter(ctx context.Context, o PrintOptions, cups cupsAPI) (Printe
 		}
 		var media cupsMedia
 		if cups.MediaIndex(0, selected, info, i, 0, &media) != 0 && media.Width > 0 && media.Height > 0 {
-			nameBytes := media.Name[:]
-			if zero := bytes.IndexByte(nameBytes, 0); zero >= 0 {
-				nameBytes = nameBytes[:zero]
-			}
-			name := string(nameBytes)
-			p.Papers = append(p.Papers, PrintPaper{ID: name, Name: name, Width: float64(media.Width) / 100, Height: float64(media.Height) / 100})
+			id := cupsMediaName(&media)
+			p.Papers = append(p.Papers, PrintPaper{ID: id, Name: pwgPaperDisplayName(id), Width: float64(media.Width) / 100, Height: float64(media.Height) / 100})
 		}
-	}
-	var media cupsMedia
-	if o.Width == 0 {
-		if cups.MediaDefault(0, selected, info, 0, &media) == 0 {
-			return p, fmt.Errorf("printer has no default media")
-		}
-		o.Width, o.Height = float64(media.Width)/100, float64(media.Height)/100
 	}
 	flags := uint32(4)
 	if o.Duplex == "" {
@@ -196,8 +280,37 @@ func queryCUPSPrinter(ctx context.Context, o PrintOptions, cups cupsAPI) (Printe
 		}
 		flags |= 2
 	}
-	if o.Width > 21474836 || o.Height > 21474836 || cups.MediaSize(0, selected, info, int32(math.Round(o.Width*100)), int32(math.Round(o.Height*100)), flags, &media) == 0 || math.Abs(float64(media.Width)/100-o.Width) > 0.1 || math.Abs(float64(media.Height)/100-o.Height) > 0.1 {
-		return p, fmt.Errorf("%w: paper size", ErrPrintUnsupported)
+	var media cupsMedia
+	if o.PaperID != "" {
+		if _, ok := findPaperByID(p.Papers, o.PaperID); !ok || cups.MediaName(0, selected, info, o.PaperID, flags, &media) == 0 || media.Width <= 0 || media.Height <= 0 {
+			return p, fmt.Errorf("%w: paper id %s", ErrPrintUnsupported, o.PaperID)
+		}
+		o.Width, o.Height = float64(media.Width)/100, float64(media.Height)/100
+	} else {
+		if o.Width == 0 {
+			if cups.MediaDefault(0, selected, info, 0, &media) == 0 {
+				return p, fmt.Errorf("printer has no default media")
+			}
+			o.Width, o.Height = float64(media.Width)/100, float64(media.Height)/100
+			defaultID := cupsMediaName(&media)
+			if _, ok := findPaperByID(p.Papers, defaultID); ok {
+				if cups.MediaName(0, selected, info, defaultID, flags, &media) == 0 || media.Width <= 0 || media.Height <= 0 {
+					return p, fmt.Errorf("%w: paper size", ErrPrintUnsupported)
+				}
+				o.PaperID = defaultID
+				o.Width, o.Height = float64(media.Width)/100, float64(media.Height)/100
+			}
+		}
+		if o.PaperID == "" {
+			if o.Width > 21474836 || o.Height > 21474836 || cups.MediaSize(0, selected, info, int32(math.Round(o.Width*100)), int32(math.Round(o.Height*100)), flags, &media) == 0 || math.Abs(float64(media.Width)/100-o.Width) > 0.1 || math.Abs(float64(media.Height)/100-o.Height) > 0.1 {
+				return p, fmt.Errorf("%w: paper size", ErrPrintUnsupported)
+			}
+			if matchedID := cupsMediaName(&media); matchedID != "" {
+				if _, ok := findPaperByID(p.Papers, matchedID); ok {
+					o.PaperID = matchedID
+				}
+			}
+		}
 	}
 	if o.Orientation == "" {
 		o.Orientation = PrintOrientationPortrait
@@ -304,6 +417,36 @@ func listPrinters(ctx context.Context) ([]PrinterInfo, error) {
 		return r.printers, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	}
+}
+
+// resolveCUPSPaper 在后台仅按纸张标识解析CUPS驱动纸张尺寸并响应上下文取消
+// 入参: ctx 查询上下文, printer 队列名称, paperID 目标纸张标识
+// 返回: PrintPaper 匹配到的纸张, error 查询、取消或未找到错误
+func resolveCUPSPaper(ctx context.Context, printer, paperID string) (PrintPaper, error) {
+	if err := loadCUPS(); err != nil {
+		return PrintPaper{}, err
+	}
+	type response struct {
+		paper PrintPaper
+		err   error
+	}
+	done := make(chan response, 1)
+	go func() {
+		paper, err := cupsResolvePaper(ctx, printer, paperID, cups)
+		done <- response{paper: paper, err: err}
+	}()
+	select {
+	case r := <-done:
+		if r.err != nil {
+			return PrintPaper{}, r.err
+		}
+		if err := ctx.Err(); err != nil {
+			return PrintPaper{}, err
+		}
+		return r.paper, nil
+	case <-ctx.Done():
+		return PrintPaper{}, ctx.Err()
 	}
 }
 

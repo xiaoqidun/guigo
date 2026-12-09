@@ -54,7 +54,7 @@ type streamReader struct {
 	object *comObject
 }
 
-// resourceWriter 将响应写入临时文件而不累积整个响应到内存
+// resourceWriter 将响应写入1MiB内存优先、超限溢出临时文件的共享存储
 type resourceWriter struct {
 	header http.Header
 	status int
@@ -416,17 +416,7 @@ func (n *nativeWindow) resource(args *comObject) {
 				return
 			}
 		}
-		spool, err := newResponseSpool(req.Context(), &n.temporary)
-		if err != nil {
-			if !errors.Is(err, os.ErrClosed) && n.ctx.Err() == nil {
-				n.reportError(err)
-			}
-			_ = n.enqueue(func() {
-				n.respond(args, nil, 500, "")
-				n.finishResource(args)
-			})
-			return
-		}
+		spool := newResponseSpool(req.Context(), &n.temporary)
 		defer spool.drop()
 		w := &resourceWriter{header: make(http.Header), spool: spool}
 		func() {
@@ -443,7 +433,7 @@ func (n *nativeWindow) resource(args *comObject) {
 		}()
 		if w.err != nil {
 			spool.finish(w.err)
-			if req.Context().Err() == nil {
+			if !errors.Is(w.err, os.ErrClosed) && req.Context().Err() == nil {
 				n.reportError(w.err)
 			}
 			_ = n.enqueue(func() {

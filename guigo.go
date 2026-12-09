@@ -130,35 +130,38 @@ type AppOptions struct {
 // Icon与IconPath互斥且为空时沿用应用默认图标；Hidden为真时首屏加载完成后保持隐藏，可用Activate恢复
 // Width/Height零值默认1024x768，Min/Max零值不限，FixedSize生效时忽略Maximized
 // Handler非空时忽略FS，ResourceHandler返回nil, nil时回退到Handler或FS
+// MaxConcurrentCalls限制页面调用并发上限，非正值默认max(32,GOMAXPROCS*2)；DirectCalls指定不占并发槽的轻量调用名
 type WindowOptions struct {
-	Title             string
-	TitleBar          TitleBarMode
-	TitleBarColors    TitleBarColors
-	WindowMaterial    WindowMaterial
-	Icon              []byte
-	IconPath          string
-	Width             int
-	Height            int
-	MinWidth          int
-	MinHeight         int
-	MaxWidth          int
-	MaxHeight         int
-	FixedSize         bool
-	Center            bool
-	Maximized         bool
-	Hidden            bool
-	UserDataDir       string
-	LibraryPath       string
-	EntryPath         string
-	FS                fs.FS
-	Handler           http.Handler
-	ResourceHandler   func(*http.Request) (*Resource, error)
-	Bindings          map[string]HandlerFunc
-	OnTitleBarChanged func(TitleBarInfo)
-	OnClosing         func(context.Context) bool
-	OnClose           func()
-	OnDrop            func([]string)
-	OnError           func(error)
+	Title              string
+	TitleBar           TitleBarMode
+	TitleBarColors     TitleBarColors
+	WindowMaterial     WindowMaterial
+	Icon               []byte
+	IconPath           string
+	Width              int
+	Height             int
+	MinWidth           int
+	MinHeight          int
+	MaxWidth           int
+	MaxHeight          int
+	FixedSize          bool
+	Center             bool
+	Maximized          bool
+	Hidden             bool
+	UserDataDir        string
+	LibraryPath        string
+	EntryPath          string
+	FS                 fs.FS
+	Handler            http.Handler
+	ResourceHandler    func(*http.Request) (*Resource, error)
+	Bindings           map[string]HandlerFunc
+	MaxConcurrentCalls int
+	DirectCalls        []string
+	OnTitleBarChanged  func(TitleBarInfo)
+	OnClosing          func(context.Context) bool
+	OnClose            func()
+	OnDrop             func([]string)
+	OnError            func(error)
 }
 
 // Resource 提供已就绪的可寻址响应流，StatusCode零值默认200，为204或304时允许Body为nil，非空Body所有权交给宿主并由宿主关闭
@@ -620,6 +623,7 @@ func validateWindow(o *WindowOptions) error {
 		bindings[k] = v
 	}
 	o.Bindings = bindings
+	o.DirectCalls = append([]string(nil), o.DirectCalls...)
 	return nil
 }
 

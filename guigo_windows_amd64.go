@@ -34,10 +34,11 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Windows宿主保留资源来源与待发事件上限
+// Windows宿主保留资源来源、待发事件上限与属性窗口关闭定时器标识
 const (
-	resourceOrigin   = "https://guigo.localhost"
-	maxPendingEvents = 1024
+	resourceOrigin      = "https://guigo.localhost"
+	maxPendingEvents    = 1024
+	printerPropsTimerID = 0x5001
 )
 
 // Win32与COM延迟加载库、当前应用宿主状态及原生回调入口
@@ -151,39 +152,44 @@ type windowsEnv struct {
 
 // nativeApp 保存Windows应用级STA事件循环宿主、托盘、对话框与多窗口状态
 type nativeApp struct {
-	options           AppOptions
-	iconData          []byte
-	ctx               context.Context
-	cancel            context.CancelFunc
-	done              chan struct{}
-	threadID          uint32
-	dpi               uint32
-	instanceHandle    uintptr
-	hostHWND          uintptr
-	windowClassAtom   uintptr
-	contentClassAtom  uintptr
-	titleClassAtom    uintptr
-	mu                sync.Mutex
-	queue             []queuedCall
-	topQueue          []func()
-	windows           map[uintptr]*nativeWindow
-	dragWindows       map[uintptr]*nativeWindow
-	trays             map[uint32]*windowsTray
-	nextTrayID        uint32
-	activeTrayMenu    *windowsTray
-	activeDialog      *comObject
-	activeDialogOwner uintptr
-	dialogActive      atomic.Bool
-	modalActive       int
-	quitAfterModal    bool
-	pumpingExit       bool
-	envs              map[windowsEnvKey]*windowsEnv
-	readyWG           sync.WaitGroup
-	closeWG           sync.WaitGroup
-	onCloseReady      atomic.Bool
-	quitting          bool
-	closed            bool
-	err               error
+	options                   AppOptions
+	iconData                  []byte
+	ctx                       context.Context
+	cancel                    context.CancelFunc
+	done                      chan struct{}
+	threadID                  uint32
+	dpi                       uint32
+	instanceHandle            uintptr
+	hostHWND                  uintptr
+	windowClassAtom           uintptr
+	contentClassAtom          uintptr
+	titleClassAtom            uintptr
+	mu                        sync.Mutex
+	queue                     []queuedCall
+	topQueue                  []func()
+	windows                   map[uintptr]*nativeWindow
+	dragWindows               map[uintptr]*nativeWindow
+	trays                     map[uint32]*windowsTray
+	nextTrayID                uint32
+	activeTrayMenu            *windowsTray
+	activeDialog              *comObject
+	activeDialogOwner         uintptr
+	activePrinterProps        bool
+	activePrinterPropsID      uint64
+	activePrinterPropsClosing bool
+	activePrinterPropsOwner   uintptr
+	activePrinterPropsBase    map[uintptr]struct{}
+	dialogActive              atomic.Bool
+	modalActive               int
+	quitAfterModal            bool
+	pumpingExit               bool
+	envs                      map[windowsEnvKey]*windowsEnv
+	readyWG                   sync.WaitGroup
+	closeWG                   sync.WaitGroup
+	onCloseReady              atomic.Bool
+	quitting                  bool
+	closed                    bool
+	err                       error
 }
 
 // nativeWindow 保存单个Windows窗口及WebView2运行状态
@@ -232,6 +238,7 @@ type nativeWindow struct {
 	closing          bool
 	closePending     bool
 	closeRequested   bool
+	unresponsive     bool
 	closed           atomic.Bool
 	initState        atomic.Int32
 	initDone         chan error
@@ -684,6 +691,10 @@ func hostWindowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 	a := activeApp.Load()
 	if a != nil && hwnd == a.hostHWND {
 		if a.trayProc(msg, wparam, lparam) {
+			return 0
+		}
+		if msg == 0x0113 && wparam == printerPropsTimerID {
+			a.closePrinterProperties()
 			return 0
 		}
 		if msg == 0x8001 {
@@ -1160,6 +1171,9 @@ func (n *nativeWindow) destroy() {
 	if n.hwnd != 0 && n.app.activeDialog != nil && n.app.activeDialogOwner == n.hwnd {
 		closeFileDialog(n.app.activeDialog)
 	}
+	if n.hwnd != 0 && n.app.activePrinterProps && n.app.activePrinterPropsOwner == n.hwnd {
+		n.app.cancelPrinterProperties()
+	}
 	n.cancel()
 	if n.pageCancel != nil {
 		n.pageCancel()
@@ -1605,6 +1619,9 @@ func (a *nativeApp) postQuit() {
 	if a.activeDialog != nil {
 		closeFileDialog(a.activeDialog)
 	}
+	if a.activePrinterProps {
+		a.cancelPrinterProperties()
+	}
 	var live []*nativeWindow
 	for _, w := range a.windows {
 		live = append(live, w)
@@ -1922,12 +1939,42 @@ func (n *nativeWindow) setup(createCtx context.Context) error {
 			n.pageCancel()
 		}
 		n.pageCtx, n.pageCancel = context.WithCancel(n.ctx)
-		n.calls = newCallQueue(n.pageCtx)
+		n.calls = newCallQueue(n.pageCtx, n.options.MaxConcurrentCalls, n.options.DirectCalls)
 		n.ready = false
+		n.unresponsive = false
 		n.contentCommitted = true
 		return 0
 	})
 	if err := register(9, 10, contentLoading); err != nil {
+		return err
+	}
+	processFailed := n.callback("{79E0AEA4-990B-42D9-AA1D-0FCC2E5BC7F1}", func(_ uintptr, args *comObject) uintptr {
+		if n.closed.Load() || n.webview == nil || args == nil {
+			return 0
+		}
+		var kind int32
+		if hresult(com(args, 3, uintptr(unsafe.Pointer(&kind)))) != nil {
+			kind = -1
+		}
+		err := fmt.Errorf("webview process failed: kind=%d", kind)
+		n.reportError(err)
+		switch kind {
+		case 0, 1:
+			if n.pageCancel != nil {
+				n.pageCancel()
+			}
+			n.failInit(err)
+			n.destroy()
+		case 2:
+			n.unresponsive = true
+			if n.closeRequested {
+				n.closeRequested = false
+				n.destroy()
+			}
+		}
+		return 0
+	})
+	if err := register(25, 26, processFailed); err != nil {
 		return err
 	}
 	popup := n.callback("{D4C185FE-C81C-4989-97AF-2D3FA7AB5651}", func(_ uintptr, args *comObject) uintptr {
@@ -1964,6 +2011,7 @@ func (n *nativeWindow) setup(createCtx context.Context) error {
 		if json.Unmarshal([]byte(raw), &received) != nil || subtle.ConstantTimeCompare([]byte(received.Token), []byte(n.bridgeToken)) != 1 {
 			return 0
 		}
+		n.unresponsive = false
 		message := received.envelope
 		if message.Type == "drop" {
 			n.fileDrop(args)
@@ -2166,6 +2214,10 @@ func (n *nativeWindow) requestClose() {
 		return
 	}
 	if n.closeRequested {
+		if n.unresponsive {
+			n.closeRequested = false
+			n.destroy()
+		}
 		return
 	}
 	n.closing = true
@@ -2195,7 +2247,7 @@ func (n *nativeWindow) requestClose() {
 				}
 				return
 			}
-			if n.webview == nil {
+			if n.webview == nil || n.unresponsive {
 				n.destroy()
 				return
 			}

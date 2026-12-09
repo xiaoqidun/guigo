@@ -144,6 +144,8 @@ type nativeWindow struct {
 	startupTimer                               uint32
 	filterDone                                 bool
 	entryLoaded                                bool
+	navigating                                 bool
+	navigatingURI                              string
 	shown                                      bool
 	hidden                                     bool
 }
@@ -804,8 +806,11 @@ func (n *nativeWindow) maybeLoadEntry() {
 		return
 	}
 	n.entryLoaded = true
+	entryURL := resourceURL(n.options.EntryPath)
+	n.navigating = true
+	n.navigatingURI = stripFragment(entryURL)
 	n.startupTimer = glib.Timeout(0, 30000, linuxCallbacks.startup, n.windowID, 0)
-	webkit.Load(n.view, resourceURL(n.options.EntryPath))
+	webkit.Load(n.view, entryURL)
 }
 
 // linuxIconDirectory 创建仅用于图标的私有临时目录
@@ -848,6 +853,8 @@ func linuxLoadFailed(view uintptr, event int32, uri *byte, nativeErr *linuxError
 		}
 		message = nativeString(nativeErr.Message)
 	}
+	n.navigating = false
+	n.navigatingURI = ""
 	err := fmt.Errorf("load %s: %s", nativeString(uri), message)
 	n.reportError(err)
 	if !n.shown {
@@ -955,10 +962,19 @@ func linuxLoadedPage(view uintptr, event int32, data uintptr) {
 	if n == nil || n.isClosed() {
 		return
 	}
-	if event == 2 {
+	switch event {
+	case 0, 1:
+		n.navigating = true
+		if uri := stripFragment(webkit.URI(n.view)); uri != "" {
+			n.navigatingURI = uri
+		}
+	case 2:
+		n.navigating = false
+		n.navigatingURI = ""
 		n.newPage()
-	}
-	if event == 3 {
+	case 3:
+		n.navigating = false
+		n.navigatingURI = ""
 		if !n.shown && n.ctx.Err() == nil {
 			n.shown = true
 			if n.startupTimer != 0 {
@@ -1164,6 +1180,7 @@ func linuxPolicy(view, decision uintptr, kind int32, data uintptr) uintptr {
 	action := webkit.NavigationAction(decision)
 	uri := webkit.NavigationURI(webkit.ActionRequest(action))
 	if kind == 0 && localURL(uri) {
+		n.navigatingURI = stripFragment(uri)
 		return 0
 	}
 	webkit.PolicyIgnore(decision)
@@ -1422,7 +1439,7 @@ func (n *nativeWindow) newPage() {
 		n.pageCancel()
 	}
 	n.pageCtx, n.pageCancel = context.WithCancel(n.ctx)
-	n.calls = newCallQueue(n.pageCtx)
+	n.calls = newCallQueue(n.pageCtx, n.options.MaxConcurrentCalls, n.options.DirectCalls)
 	n.generation++
 	n.ready = false
 }

@@ -211,6 +211,19 @@ func (n *nativeWindow) printSettings(o PrintOptions) (*comObject, error) {
 // 入参: ctx 调用上下文, o 设备打印选项
 // 返回: PrintResult 提交结果, error 配置、提交或取消错误
 func (n *nativeWindow) print(ctx context.Context, o PrintOptions) (PrintResult, error) {
+	if n.isClosed() {
+		return PrintResult{}, ErrClosed
+	}
+	if o.PaperID != "" {
+		paper, err := resolveWindowsPaper(ctx, o.Printer, o.PaperID)
+		if err != nil {
+			return PrintResult{}, err
+		}
+		o.Width, o.Height = paper.Width, paper.Height
+		if err := validatePrintMargins(o.Width, o.Height, o.Orientation, o.Margins); err != nil {
+			return PrintResult{}, err
+		}
+	}
 	result := make(chan error, 1)
 	err := n.enqueueCleanup(func() {
 		if n.printActive {

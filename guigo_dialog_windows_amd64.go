@@ -62,6 +62,29 @@ func dialogDefaultLocation(defaultPath, defaultName string) (string, string) {
 	return "", name
 }
 
+// dialogDefaultExtension 从首个有效过滤器中提取不含通配符的默认扩展名
+// 入参: filters 文件类型过滤列表
+// 返回: string 不含前导点的默认扩展名，无有效模式时为空
+func dialogDefaultExtension(filters []FileFilter) string {
+	for _, f := range filters {
+		valid := false
+		for _, part := range strings.Split(f.Pattern, ";") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			valid = true
+			if ext, ok := strings.CutPrefix(part, "*."); ok && ext != "" && !strings.ContainsAny(ext, "*?/\\") && !strings.HasPrefix(ext, ".") {
+				return ext
+			}
+		}
+		if valid {
+			return ""
+		}
+	}
+	return ""
+}
+
 // shellPath 获取原生文件系统路径
 // 入参: item 文件系统对象
 // 返回: string 文件路径, error 读取错误
@@ -186,6 +209,15 @@ func (a *nativeApp) dialogs(ctx context.Context, owner *nativeWindow, o DialogOp
 		if len(filters) > 0 {
 			if err := hresult(com(dialog, 4, uintptr(len(filters)), uintptr(unsafe.Pointer(&filters[0])))); err != nil {
 				return err
+			}
+			if mode == 1 {
+				if ext := dialogDefaultExtension(o.Filters); ext != "" {
+					extPtr := wide(ext)
+					if err := hresult(com(dialog, 22, uintptr(unsafe.Pointer(extPtr)))); err != nil {
+						return err
+					}
+					runtime.KeepAlive(extPtr)
+				}
 			}
 		}
 		folder, name := dialogDefaultLocation(o.DefaultPath, o.DefaultName)

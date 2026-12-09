@@ -57,6 +57,35 @@ type linuxWriter struct {
 	stop    func() bool
 }
 
+// stripFragment 移除URL中的片段标识以便与请求地址比较
+// 入参: raw 原始地址
+// 返回: string 去除片段后的地址
+func stripFragment(raw string) string {
+	if index := strings.IndexByte(raw, '#'); index >= 0 {
+		return raw[:index]
+	}
+	return raw
+}
+
+// linuxNavigationRequest 判断自定义协议请求是否属于主文档导航，避免被旧页面上下文截断
+// 入参: req 已解析请求头的HTTP请求, uri 原始请求地址, navigating 是否处于主框架导航阶段, navigatingURI 待匹配导航地址
+// 返回: bool 是否为主文档导航请求
+func linuxNavigationRequest(req *http.Request, uri string, navigating bool, navigatingURI string) bool {
+	if req.URL.Path == "/__guigo/call" {
+		return false
+	}
+	if navigating {
+		return true
+	}
+	if navigatingURI != "" && stripFragment(uri) == navigatingURI {
+		return true
+	}
+	if strings.EqualFold(req.Header.Get("Sec-Fetch-Mode"), "navigate") || strings.EqualFold(req.Header.Get("Sec-Fetch-Dest"), "document") {
+		return true
+	}
+	return strings.Contains(strings.ToLower(req.Header.Get("Accept")), "text/html")
+}
+
 // isLinuxPeerCanceled 判断写端错误是否来自WebKit取消单个请求关闭读端
 // 入参: err 写入错误
 // 返回: bool 是否为对端取消
@@ -99,6 +128,13 @@ func linuxResource(request, data uintptr) {
 	linuxHeaderTarget = req.Header
 	webkit.HeadersEach(headers, linuxCallbacks.headers, 0)
 	linuxHeaderTarget = nil
+	navigatingURI := n.navigatingURI
+	if navigatingURI != "" && stripFragment(uri) == navigatingURI {
+		n.navigatingURI = ""
+	}
+	if !linuxNavigationRequest(req, uri, n.navigating, navigatingURI) && n.pageCtx != nil {
+		req = req.WithContext(n.pageCtx)
+	}
 	body := webkit.RequestBody(request)
 	if body != 0 {
 		input := &linuxInput{stream: body, cancel: glib.CancelNew()}

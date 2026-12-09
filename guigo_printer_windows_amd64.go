@@ -22,14 +22,30 @@ import (
 	"math"
 	"runtime"
 	"strconv"
+	"sync"
 	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-// winspool 按需加载Windows打印队列及驱动接口
-var winspool = windows.NewLazySystemDLL("winspool.drv")
+// winspool、线程窗口枚举状态及原生回调入口
+var (
+	winspool                  = windows.NewLazySystemDLL("winspool.drv")
+	threadWindowSearches      sync.Map
+	enumThreadWindowsCallback = syscall.NewCallback(func(hwnd, lparam uintptr) (result uintptr) {
+		defer func() {
+			if recover() != nil {
+				result = 1
+			}
+		}()
+		if value, ok := threadWindowSearches.Load(lparam); ok {
+			list := value.(*[]uintptr)
+			*list = append(*list, hwnd)
+		}
+		return 1
+	})
+)
 
 // printerInfo4 对应快速枚举打印队列的PRINTER_INFO_4W
 type printerInfo4 struct {
@@ -135,6 +151,87 @@ func enumWindowsPrinters() ([]PrinterInfo, error) {
 	return nil, fmt.Errorf("printer list changed during enumeration")
 }
 
+// windowsPrinterPapers 读取Windows打印驱动支持的纸张列表
+// 入参: name 系统队列名称, data 驱动DEVMODE数据
+// 返回: []PrintPaper 支持的纸张列表, error 驱动查询错误
+func windowsPrinterPapers(name string, data []byte) ([]PrintPaper, error) {
+	capability := func(code int, output unsafe.Pointer) int {
+		value, _, _ := winspool.NewProc("DeviceCapabilitiesW").Call(uintptr(unsafe.Pointer(wide(name))), 0, uintptr(code), uintptr(output), uintptr(unsafe.Pointer(&data[0])))
+		return int(int32(value))
+	}
+	papers := []PrintPaper{}
+	idCount, sizeCount, nameCount := capability(2, nil), capability(3, nil), capability(16, nil)
+	if idCount > 0 && idCount < 4096 && sizeCount > 0 && sizeCount < 4096 && nameCount > 0 && nameCount < 4096 && idCount == sizeCount && idCount == nameCount {
+		ids := make([]uint16, idCount)
+		sizes := make([]point, sizeCount)
+		names := make([]uint16, nameCount*64)
+		if capability(2, unsafe.Pointer(&ids[0])) != idCount || capability(3, unsafe.Pointer(&sizes[0])) != sizeCount || capability(16, unsafe.Pointer(&names[0])) != nameCount {
+			return nil, fmt.Errorf("printer paper capabilities changed")
+		}
+		for i, id := range ids {
+			if id > 0 && sizes[i].X > 0 && sizes[i].Y > 0 {
+				papers = append(papers, PrintPaper{ID: strconv.Itoa(int(id)), Name: syscall.UTF16ToString(names[i*64 : (i+1)*64]), Width: float64(sizes[i].X) / 10, Height: float64(sizes[i].Y) / 10})
+			}
+		}
+	}
+	runtime.KeepAlive(data)
+	return papers, nil
+}
+
+// windowsResolvePaper 按驱动纸张标识精确解析Windows打印机纸张规格
+// 入参: printer 队列名称，为空使用默认打印机, paperID 目标纸张标识
+// 返回: PrintPaper 匹配到的纸张, error 查询或未找到错误
+func windowsResolvePaper(printer, paperID string) (PrintPaper, error) {
+	name := printer
+	if name == "" {
+		name = windowsDefaultPrinter()
+	}
+	if name == "" {
+		return PrintPaper{}, fmt.Errorf("%w: no default printer", ErrPrinterNotFound)
+	}
+	data, handle, err := windowsPrintMode(name)
+	if err != nil {
+		return PrintPaper{}, err
+	}
+	defer winspool.NewProc("ClosePrinter").Call(handle)
+	papers, err := windowsPrinterPapers(name, data)
+	if err != nil {
+		return PrintPaper{}, err
+	}
+	paper, ok := findPaperByID(papers, paperID)
+	if !ok {
+		return PrintPaper{}, fmt.Errorf("%w: paper id %s", ErrPrintUnsupported, paperID)
+	}
+	return paper, nil
+}
+
+// resolveWindowsPaper 在后台精确解析驱动纸张并响应上下文取消
+// 入参: ctx 调用上下文, printer 队列名称, paperID 目标纸张标识
+// 返回: PrintPaper 匹配到的纸张, error 查询、取消或未找到错误
+func resolveWindowsPaper(ctx context.Context, printer, paperID string) (PrintPaper, error) {
+	type response struct {
+		paper PrintPaper
+		err   error
+	}
+	done := make(chan response, 1)
+	go func() {
+		paper, err := windowsResolvePaper(printer, paperID)
+		done <- response{paper: paper, err: err}
+	}()
+	select {
+	case r := <-done:
+		if r.err != nil {
+			return PrintPaper{}, r.err
+		}
+		if err := ctx.Err(); err != nil {
+			return PrintPaper{}, err
+		}
+		return r.paper, nil
+	case <-ctx.Done():
+		return PrintPaper{}, ctx.Err()
+	}
+}
+
 // queryWindowsPrinter 读取打印机纸张、可打印区域与能力快照，分别校验各项驱动数组长度
 // 入参: o 待核对设备设置
 // 返回: PrinterProfile 设备能力及当前纸面, error 配置或查询错误
@@ -161,49 +258,51 @@ func queryWindowsPrinter(o PrintOptions) (PrinterProfile, error) {
 		return int(int32(rawCapability(code, output)))
 	}
 	p := PrinterProfile{Printer: PrinterInfo{Name: name, Default: name == windowsDefaultPrinter()}, Papers: []PrintPaper{}, Color: capability(32, nil) == 1, Duplex: capability(7, nil) == 1, MaxCopies: min(999, max(1, capability(18, nil))), Properties: true}
-	idCount, sizeCount, nameCount := capability(2, nil), capability(3, nil), capability(16, nil)
-	if idCount > 0 && idCount < 4096 && sizeCount > 0 && sizeCount < 4096 && nameCount > 0 && nameCount < 4096 && idCount == sizeCount && idCount == nameCount {
-		ids := make([]uint16, idCount)
-		sizes := make([]point, sizeCount)
-		names := make([]uint16, nameCount*64)
-		if capability(2, unsafe.Pointer(&ids[0])) != idCount || capability(3, unsafe.Pointer(&sizes[0])) != sizeCount || capability(16, unsafe.Pointer(&names[0])) != nameCount {
-			return p, fmt.Errorf("printer paper capabilities changed")
-		}
-		for i, id := range ids {
-			if sizes[i].X > 0 && sizes[i].Y > 0 {
-				p.Papers = append(p.Papers, PrintPaper{ID: strconv.Itoa(int(id)), Name: syscall.UTF16ToString(names[i*64 : (i+1)*64]), Width: float64(sizes[i].X) / 10, Height: float64(sizes[i].Y) / 10})
-			}
-		}
+	papers, err := windowsPrinterPapers(name, data)
+	if err != nil {
+		return p, err
 	}
+	p.Papers = papers
 	minimum, maximum := rawCapability(4, nil), rawCapability(5, nil)
 	p.CustomPaper = minimum != 0 && minimum != 0xffffffff && maximum != 0 && maximum != 0xffffffff && minimum != maximum
-	if o.Width == 0 {
-		for _, paper := range p.Papers {
-			if paper.ID == strconv.Itoa(get(78)) {
+	paperID := 0
+	if o.PaperID != "" {
+		paper, ok := findPaperByID(p.Papers, o.PaperID)
+		if !ok {
+			return p, fmt.Errorf("%w: paper id %s", ErrPrintUnsupported, o.PaperID)
+		}
+		paperID, _ = strconv.Atoi(paper.ID)
+		o.Width, o.Height = paper.Width, paper.Height
+	} else {
+		if o.Width == 0 {
+			if paper, ok := findPaperByID(p.Papers, strconv.Itoa(get(78))); ok {
+				paperID, _ = strconv.Atoi(paper.ID)
+				o.PaperID = paper.ID
 				o.Width, o.Height = paper.Width, paper.Height
-				break
+			} else {
+				o.Width, o.Height = float64(get(82))/10, float64(get(80))/10
 			}
 		}
-		if o.Width == 0 {
-			o.Width, o.Height = float64(get(82))/10, float64(get(80))/10
+		if o.Width <= 0 || o.Height <= 0 {
+			return p, fmt.Errorf("printer has no usable default paper")
 		}
-	}
-	if o.Width <= 0 || o.Height <= 0 {
-		return p, fmt.Errorf("printer has no usable default paper")
-	}
-	paperID := 0
-	for _, paper := range p.Papers {
-		if math.Abs(paper.Width-o.Width) < 0.2 && math.Abs(paper.Height-o.Height) < 0.2 {
-			paperID, _ = strconv.Atoi(paper.ID)
-			break
+		if paperID == 0 {
+			for _, paper := range p.Papers {
+				if math.Abs(paper.Width-o.Width) < 0.2 && math.Abs(paper.Height-o.Height) < 0.2 {
+					paperID, _ = strconv.Atoi(paper.ID)
+					o.PaperID = paper.ID
+					break
+				}
+			}
 		}
-	}
-	if paperID == 0 {
-		if !p.CustomPaper || o.Width > 3276 || o.Height > 3276 {
-			return p, fmt.Errorf("%w: paper size", ErrPrintUnsupported)
-		}
-		if o.Width < float64(minimum&65535)/10 || o.Height < float64(minimum>>16)/10 || o.Width > float64(maximum&65535)/10 || o.Height > float64(maximum>>16)/10 {
-			return p, fmt.Errorf("%w: custom paper size", ErrPrintUnsupported)
+		if paperID == 0 {
+			o.PaperID = ""
+			if !p.CustomPaper || o.Width > 3276 || o.Height > 3276 {
+				return p, fmt.Errorf("%w: paper size", ErrPrintUnsupported)
+			}
+			if o.Width < float64(minimum&65535)/10 || o.Height < float64(minimum>>16)/10 || o.Width > float64(maximum&65535)/10 || o.Height > float64(maximum>>16)/10 {
+				return p, fmt.Errorf("%w: custom paper size", ErrPrintUnsupported)
+			}
 		}
 	}
 	if o.Orientation == "" {
@@ -354,6 +453,66 @@ func queryPrinter(ctx context.Context, o PrintOptions) (PrinterProfile, error) {
 	}
 }
 
+// enumThreadWindows 枚举指定Win32线程当前持有的全部顶层窗口句柄
+// 入参: threadID 线程标识
+// 返回: []uintptr 顶层窗口句柄列表
+func enumThreadWindows(threadID uint32) []uintptr {
+	var list []uintptr
+	key := uintptr(unsafe.Pointer(&list))
+	threadWindowSearches.Store(key, &list)
+	user32.NewProc("EnumThreadWindows").Call(uintptr(threadID), enumThreadWindowsCallback, key)
+	threadWindowSearches.Delete(key)
+	return list
+}
+
+// closePrinterProperties 在STA线程向当前活动的打印属性弹窗投递取消与关闭消息
+func (a *nativeApp) closePrinterProperties() {
+	if !a.activePrinterProps {
+		return
+	}
+	targets := make(map[uintptr]struct{})
+	addTarget := func(hwnd uintptr) {
+		if hwnd == 0 || hwnd == a.hostHWND || a.windows[hwnd] != nil {
+			return
+		}
+		if _, existing := a.activePrinterPropsBase[hwnd]; existing {
+			return
+		}
+		vis, _, _ := user32.NewProc("IsWindowVisible").Call(hwnd)
+		if vis == 0 {
+			return
+		}
+		targets[hwnd] = struct{}{}
+	}
+	for _, hwnd := range enumThreadWindows(a.threadID) {
+		addTarget(hwnd)
+	}
+	if a.activePrinterPropsOwner != 0 {
+		popup, _, _ := user32.NewProc("GetLastActivePopup").Call(a.activePrinterPropsOwner)
+		if popup != a.activePrinterPropsOwner {
+			addTarget(popup)
+		}
+	}
+	active, _, _ := user32.NewProc("GetActiveWindow").Call()
+	addTarget(active)
+	for hwnd := range targets {
+		user32.NewProc("PostMessageW").Call(hwnd, 0x0111, 2, 0)
+		user32.NewProc("PostMessageW").Call(hwnd, 0x0010, 0, 0)
+	}
+}
+
+// cancelPrinterProperties 在STA线程立即并周期性尝试关闭活动打印属性窗口，避免退出挂死
+func (a *nativeApp) cancelPrinterProperties() {
+	if !a.activePrinterProps {
+		return
+	}
+	a.closePrinterProperties()
+	if !a.activePrinterPropsClosing {
+		a.activePrinterPropsClosing = true
+		user32.NewProc("SetTimer").Call(a.hostHWND, printerPropsTimerID, 50, 0)
+	}
+}
+
 // showPrinterProperties 在应用STA最外层消息循环打开系统设备属性，owner为空时独立弹出
 // 入参: ctx 调用上下文, owner 所属窗口, name 系统队列名称
 // 返回: error 不支持、取消或属性窗口错误
@@ -381,16 +540,55 @@ func (a *nativeApp) showPrinterProperties(ctx context.Context, owner *nativeWind
 			return wrapPrinterError(name, err)
 		}
 		defer winspool.NewProc("ClosePrinter").Call(printer)
+		if a.closed || a.quitting || a.ctx.Err() != nil || owner != nil && owner.isClosed() {
+			return ErrClosed
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		base := make(map[uintptr]struct{})
+		for _, hwnd := range enumThreadWindows(a.threadID) {
+			base[hwnd] = struct{}{}
+		}
+		a.activePrinterPropsID++
+		id := a.activePrinterPropsID
+		a.activePrinterProps = true
+		a.activePrinterPropsClosing = false
+		a.activePrinterPropsOwner = ownerHWND
+		a.activePrinterPropsBase = base
 		a.modalActive++
-		defer a.leaveModal()
+		stop := context.AfterFunc(ctx, func() {
+			_ = a.enqueue(func() {
+				if a.activePrinterProps && a.activePrinterPropsID == id {
+					a.cancelPrinterProperties()
+				}
+			})
+		})
+		defer func() {
+			stop()
+			if a.activePrinterPropsClosing {
+				user32.NewProc("KillTimer").Call(a.hostHWND, printerPropsTimerID)
+			}
+			a.activePrinterProps = false
+			a.activePrinterPropsClosing = false
+			a.activePrinterPropsOwner = 0
+			a.activePrinterPropsBase = nil
+			a.leaveModal()
+		}()
 		ok, _, err = winspool.NewProc("PrinterProperties").Call(ownerHWND, printer)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if a.ctx.Err() != nil || a.quitting || a.closed || owner != nil && owner.isClosed() {
+			return ErrClosed
+		}
 		if ok == 0 {
 			if errors.Is(err, syscall.Errno(0)) || errors.Is(err, syscall.Errno(1223)) {
 				return ErrCanceled
 			}
 			return err
 		}
-		return ctx.Err()
+		return nil
 	})
 }
 

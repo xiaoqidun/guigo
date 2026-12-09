@@ -34,7 +34,7 @@ import (
 // 窗口单实例激活属性名与绑定等待上限
 const (
 	instanceActiveProperty = "GUIGo.Instance.Active"
-	maxWindowBindHold      = 1500 * time.Millisecond
+	maxWindowBindHold      = 5 * time.Second
 )
 
 // 窗口单实例序列号、枚举上下文表及原生枚举回调

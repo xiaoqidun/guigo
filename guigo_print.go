@@ -98,10 +98,12 @@ type PrintCapabilities struct {
 }
 
 // PrintOptions 设置当前顶层文档的直接打印参数，尺寸及边距单位均为毫米
-// Width/Height为未旋转纸张尺寸且须同时设置；Scale范围0.1至2，Copies范围1至999，PagesPerSide支持1/2/4/6/9/16
+// PaperID非空时优先按驱动纸张标识精确匹配；Width/Height为未旋转纸张尺寸且须同时设置
+// Scale范围0.1至2，Copies范围1至999，PagesPerSide支持1/2/4/6/9/16
 // PageRanges为一基闭区间如1-3,5；空值或nil字段采用系统默认设置，提交期间须保持文档内容不变
 type PrintOptions struct {
 	Printer        string           `json:"printer,omitempty"`
+	PaperID        string           `json:"paperId,omitempty"`
 	Orientation    PrintOrientation `json:"orientation,omitempty"`
 	Width          float64          `json:"width,omitempty"`
 	Height         float64          `json:"height,omitempty"`
@@ -149,6 +151,22 @@ func clonePrintOptions(o PrintOptions) PrintOptions {
 	return o
 }
 
+// validatePrintMargins 校验边距是否超出真实纸面尺寸
+// 入参: width 未旋转纸张毫米宽度, height 未旋转纸张毫米高度, orientation 打印方向, margins 物理四边边距
+// 返回: error 边距超界错误
+func validatePrintMargins(width, height float64, orientation PrintOrientation, margins *PrintMargins) error {
+	if margins == nil || width <= 0 || height <= 0 {
+		return nil
+	}
+	if orientation == PrintOrientationLandscape {
+		width, height = height, width
+	}
+	if margins.Left+margins.Right >= width || margins.Top+margins.Bottom >= height {
+		return errors.New("print margins exceed paper size")
+	}
+	return nil
+}
+
 // validatePrint 校验跨平台设备参数，不访问打印机
 // 入参: o 设备打印选项
 // 返回: error 参数校验错误
@@ -167,12 +185,10 @@ func validatePrint(o PrintOptions) error {
 				return errors.New("invalid print margins")
 			}
 		}
-		width, height := o.Width, o.Height
-		if o.Orientation == PrintOrientationLandscape {
-			width, height = height, width
-		}
-		if width > 0 && (o.Margins.Left+o.Margins.Right >= width || o.Margins.Top+o.Margins.Bottom >= height) {
-			return errors.New("print margins exceed paper size")
+		if o.PaperID == "" {
+			if err := validatePrintMargins(o.Width, o.Height, o.Orientation, o.Margins); err != nil {
+				return err
+			}
 		}
 	}
 	if !slices.Contains([]PrintOrientation{"", PrintOrientationPortrait, PrintOrientationLandscape}, o.Orientation) ||
@@ -184,6 +200,9 @@ func validatePrint(o PrintOptions) error {
 	}
 	if strings.ContainsAny(o.Printer, "\x00\r\n") {
 		return errors.New("invalid printer name")
+	}
+	if strings.ContainsAny(o.PaperID, "\x00\r\n") {
+		return errors.New("invalid paper ID")
 	}
 	_, err := printPageRanges(o.PageRanges)
 	return err

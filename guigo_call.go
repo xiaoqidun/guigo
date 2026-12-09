@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"runtime"
 	"strconv"
 	"sync"
 )
@@ -29,10 +30,12 @@ const maxBinaryCallSize int64 = 128 << 20
 
 // callQueue 管理当前页面的调用及执行上限
 type callQueue struct {
-	mu    sync.Mutex
-	ctx   context.Context
-	items map[string]*pendingCall
-	slots chan struct{}
+	mu         sync.Mutex
+	ctx        context.Context
+	items      map[string]*pendingCall
+	slots      chan struct{}
+	maxPending int
+	direct     map[string]struct{}
 }
 
 // pendingCall 保存调用参数和取消状态
@@ -74,10 +77,28 @@ func PageContext(ctx context.Context) context.Context {
 }
 
 // newCallQueue 创建页面调用队列
-// 入参: ctx 页面上下文
+// 入参: ctx 页面上下文, maxConcurrent 并发上限，非正值使用默认值, directCalls 跳过并发槽的轻量调用名
 // 返回: *callQueue 调用队列
-func newCallQueue(ctx context.Context) *callQueue {
-	return &callQueue{ctx: ctx, items: make(map[string]*pendingCall), slots: make(chan struct{}, 8)}
+func newCallQueue(ctx context.Context, maxConcurrent int, directCalls []string) *callQueue {
+	if maxConcurrent <= 0 {
+		maxConcurrent = max(32, runtime.GOMAXPROCS(0)*2)
+	}
+	var direct map[string]struct{}
+	if len(directCalls) > 0 {
+		direct = make(map[string]struct{}, len(directCalls))
+		for _, name := range directCalls {
+			if name != "" {
+				direct[name] = struct{}{}
+			}
+		}
+	}
+	return &callQueue{
+		ctx:        ctx,
+		items:      make(map[string]*pendingCall),
+		slots:      make(chan struct{}, maxConcurrent),
+		maxPending: max(128, maxConcurrent*4),
+		direct:     direct,
+	}
 }
 
 // readBinaryCall 读取元信息与原始字节并还原参数，限制总体积上限
@@ -180,7 +201,7 @@ func (q *callQueue) add(message envelope) (*pendingCall, error) {
 	if message.ID == "" || message.Name == "" || q.items[message.ID] != nil {
 		return nil, errors.New("invalid call")
 	}
-	if len(q.items) >= 128 {
+	if len(q.items) >= q.maxPending {
 		return nil, errors.New("too many pending calls")
 	}
 	ctx, cancel := context.WithCancel(context.WithValue(q.ctx, pageContextKey{}, q.ctx))
@@ -258,11 +279,15 @@ func (q *callQueue) run(call *pendingCall, bindings map[string]HandlerFunc, body
 	q.mu.Lock()
 	call.started = true
 	q.mu.Unlock()
-	select {
-	case q.slots <- struct{}{}:
-		defer func() { <-q.slots }()
-	case <-call.ctx.Done():
-		return envelope{ID: call.message.ID, Type: "reply", Error: call.ctx.Err().Error(), ErrorName: "AbortError", Code: "canceled"}
+	if _, ok := q.direct[call.message.Name]; !ok {
+		select {
+		case q.slots <- struct{}{}:
+			defer func() { <-q.slots }()
+		case <-call.ctx.Done():
+			return envelope{ID: call.message.ID, Type: "reply", Error: call.ctx.Err().Error(), ErrorName: "AbortError", Code: "canceled"}
+		}
+	} else if err := call.ctx.Err(); err != nil {
+		return envelope{ID: call.message.ID, Type: "reply", Error: err.Error(), ErrorName: "AbortError", Code: "canceled"}
 	}
 	if body != nil {
 		args, err := readBinaryCall(call.ctx, body, size)

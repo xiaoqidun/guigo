@@ -110,10 +110,21 @@ func linuxEndPrint(operation uintptr, failure error) {
 	}
 }
 
-// linuxPaperSize 优先匹配GTK标准纸张规格，未命中时回退为自定义纸张
-// 入参: width 纸张毫米宽度, height 纸张毫米高度
+// linuxPaperSize 优先按纸张标识和GTK标准规格匹配，未命中时保留精确名称与毫米尺寸创建自定义纸张
+// 入参: paperID 驱动纸张标识, width 纸张毫米宽度, height 纸张毫米高度
 // 返回: uintptr 原生纸张对象
-func linuxPaperSize(width, height float64) uintptr {
+func linuxPaperSize(paperID string, width, height float64) uintptr {
+	if paperID != "" {
+		base := pwgPaperBaseName(paperID)
+		for _, spec := range linuxStandardPapers {
+			if spec.name == base && math.Abs(width-spec.width) <= 0.5 && math.Abs(height-spec.height) <= 0.5 {
+				if paper := gtk.PaperStandard(spec.name); paper != 0 {
+					return paper
+				}
+			}
+		}
+		return gtk.PaperNew(paperID, pwgPaperDisplayName(paperID), width, height, 3)
+	}
 	for _, spec := range linuxStandardPapers {
 		if math.Abs(width-spec.width) <= 0.5 && math.Abs(height-spec.height) <= 0.5 {
 			if paper := gtk.PaperStandard(spec.name); paper != 0 {
@@ -164,6 +175,16 @@ func (n *nativeWindow) runPrint(ctx context.Context, o PrintOptions, dialog bool
 	}
 	if o.HeadersFooters != nil && *o.HeadersFooters || o.Backgrounds != nil {
 		return PrintResult{}, ErrPrintUnsupported
+	}
+	if !dialog && o.PaperID != "" {
+		paper, err := resolveCUPSPaper(ctx, o.Printer, o.PaperID)
+		if err != nil {
+			return PrintResult{}, err
+		}
+		o.Width, o.Height = paper.Width, paper.Height
+		if err := validatePrintMargins(o.Width, o.Height, o.Orientation, o.Margins); err != nil {
+			return PrintResult{}, err
+		}
 	}
 	result := make(chan error, 1)
 	err := n.enqueueCleanup(func() {
@@ -230,11 +251,11 @@ func (n *nativeWindow) runPrint(ctx context.Context, o PrintOptions, dialog bool
 			runtime.KeepAlive(ranges)
 		}
 		webkit.PrintSettings(operation, settings)
-		if o.Width > 0 || o.Orientation != "" || o.Margins != nil {
+		if o.PaperID != "" || o.Width > 0 || o.Orientation != "" || o.Margins != nil {
 			setup := gtk.PageSetupNew()
 			defer glib.Unref(setup)
-			if o.Width > 0 {
-				paper := linuxPaperSize(o.Width, o.Height)
+			if o.PaperID != "" || o.Width > 0 {
+				paper := linuxPaperSize(o.PaperID, o.Width, o.Height)
 				gtk.PagePaper(setup, paper)
 				gtk.PaperFree(paper)
 			}
