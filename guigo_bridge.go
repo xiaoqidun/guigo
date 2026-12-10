@@ -16,9 +16,13 @@
 
 package guigo
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strconv"
+	"strings"
+)
 
-// bridgeScriptCore 为双平台共用的Promise调用桥与事件订阅主体，依赖外层提供transport、bridgeToken与dropEnabled
+// bridgeScriptCore 为双平台共用的Promise调用桥与事件订阅主体，依赖外层提供transport、bridgeToken、dropEnabled与maxPending
 const bridgeScriptCore = `(() => {
 	let serial = 0;
 	let closed = false;
@@ -133,7 +137,7 @@ const bridgeScriptCore = `(() => {
 				if (typeof name !== "string" || !name) throw new TypeError("method must be a non-empty string");
 				const signal = options?.signal;
 				signal?.throwIfAborted();
-				if (pending.size + uploads.length >= 128) throw new Error("too many pending calls");
+				if (pending.size + uploads.length >= maxPending) throw new Error("too many pending calls");
 				const data = packet(args);
 				let release;
 				if (data.parts) release = await reserve(data.size, signal);
@@ -209,6 +213,20 @@ const bridgeScriptCore = `(() => {
 		});
 	}
 })();`
+
+// bridgeScript 拼接平台适配语句、挂起调用上限与共用调用桥主体
+// 入参: maxPending 挂起调用上限, lines 外层初始化语句
+// 返回: string 完整文档初始化脚本
+func bridgeScript(maxPending int, lines ...string) string {
+	if maxPending < 128 {
+		maxPending = 128
+	}
+	parts := make([]string, 0, len(lines)+4)
+	parts = append(parts, `(() => {`)
+	parts = append(parts, lines...)
+	parts = append(parts, `const maxPending = `+strconv.Itoa(maxPending)+`;`, bridgeScriptCore, `})();`)
+	return strings.Join(parts, "\n")
+}
 
 // bridgeScriptQuoted 编码桥接凭据为JavaScript字符串字面量
 // 入参: token 凭据文本

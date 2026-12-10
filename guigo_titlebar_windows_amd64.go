@@ -27,13 +27,6 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// DWM与GDI延迟加载库及内容标题栏子窗口回调
-var (
-	dwmapi           = windows.NewLazySystemDLL("dwmapi.dll")
-	gdi32            = windows.NewLazySystemDLL("gdi32.dll")
-	titleBarCallback = syscall.NewCallback(titleBarChildProc)
-)
-
 // titleBarButtonInfo 保存系统标题栏各元素的状态及屏幕坐标
 type titleBarButtonInfo struct {
 	Size   uint32
@@ -41,6 +34,13 @@ type titleBarButtonInfo struct {
 	States [6]uint32
 	Rects  [6]rect
 }
+
+// DWM与GDI延迟加载库及内容标题栏子窗口回调
+var (
+	dwmapi           = windows.NewLazySystemDLL("dwmapi.dll")
+	gdi32            = windows.NewLazySystemDLL("gdi32.dll")
+	titleBarCallback = syscall.NewCallback(titleBarChildProc)
+)
 
 // titleBarColor 将已校验的RGB颜色转换为Win32的COLORREF
 // 入参: value #RRGGBB颜色
@@ -480,6 +480,9 @@ func (n *nativeWindow) titleBarProc(hwnd, msg, wparam, lparam uintptr) (uintptr,
 		}
 		n.publishTitleBarChange(false)
 		return 0, true
+	}
+	if msg == 0x1a || msg == 0x31a {
+		n.app.checkSystemTheme()
 	}
 	if msg == 6 || msg == 0x18 || msg == 0x31a || msg == 0x1a || msg == 0x31e {
 		n.scheduleTitleBarChange()

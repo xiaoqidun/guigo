@@ -27,6 +27,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 )
 
@@ -44,21 +45,6 @@ const (
 	WindowMicaAlt WindowMaterial = "micaAlt"
 	// WindowAcrylic 使用亚克力窗口材质
 	WindowAcrylic WindowMaterial = "acrylic"
-)
-
-var (
-	// ErrUnsupportedPlatform 表示当前平台没有可用宿主实现
-	ErrUnsupportedPlatform = errors.New("unsupported platform")
-	// ErrCanceled 表示用户取消操作
-	ErrCanceled = errors.New("canceled")
-	// ErrClosed 表示应用、窗口、托盘或实例已经关闭
-	ErrClosed = errors.New("closed")
-	// ErrAlreadyRunning 表示当前进程已有活动应用循环
-	ErrAlreadyRunning = errors.New("another Run is active")
-	// ErrDialogBusy 表示当前宿主已有活动文件对话框
-	ErrDialogBusy = errors.New("another dialog is active")
-	// ErrRuntimeUnavailable 表示系统原生浏览器或窗口运行时不可用
-	ErrRuntimeUnavailable = errors.New("native runtime unavailable")
 )
 
 // HandlerFunc 异步处理页面通过window.guigo.call(name, args, {signal})发起的调用
@@ -112,16 +98,18 @@ type TitleBarInfo struct {
 // Run启动时不加载WebView运行时也不创建数据目录，仅在首次创建窗口时按需解析UserDataDir或AppID
 // Icon与IconPath互斥，均要求边长不超过2048像素且不超过16MiB的正方形PNG，作为托盘与窗口默认图标
 // Instance传入OpenInstance返回的入口并由调用方关闭；OnReady在事件循环就绪后于后台执行，OnClose在宿主退出后执行
+// OnSystemThemeChanged在系统深浅色外观切换时异步通知
 type AppOptions struct {
-	AppID       string
-	UserDataDir string
-	LibraryPath string
-	Icon        []byte
-	IconPath    string
-	Instance    *Instance
-	OnReady     func(*App)
-	OnError     func(error)
-	OnClose     func()
+	AppID                string
+	UserDataDir          string
+	LibraryPath          string
+	Icon                 []byte
+	IconPath             string
+	Instance             *Instance
+	OnReady              func(*App)
+	OnSystemThemeChanged func(bool)
+	OnError              func(error)
+	OnClose              func()
 }
 
 // WindowOptions 定义单个WebView窗口的几何、外观、内容资源及生命周期回调，路径前缀/__guigo/由宿主保留
@@ -131,6 +119,7 @@ type AppOptions struct {
 // Width/Height零值默认1024x768，Min/Max零值不限，FixedSize生效时忽略Maximized
 // Handler非空时忽略FS，ResourceHandler返回nil, nil时回退到Handler或FS
 // MaxConcurrentCalls限制页面调用并发上限，非正值默认max(32,GOMAXPROCS*2)；DirectCalls指定不占并发槽的轻量调用名
+// OnProcessFailed在浏览器或渲染进程异常终止导致窗口销毁前触发，允许宿主记录或提示后再销毁窗口
 type WindowOptions struct {
 	Title              string
 	TitleBar           TitleBarMode
@@ -161,6 +150,7 @@ type WindowOptions struct {
 	OnClosing          func(context.Context) bool
 	OnClose            func()
 	OnDrop             func([]string)
+	OnProcessFailed    func(error)
 	OnError            func(error)
 }
 
@@ -215,6 +205,21 @@ type envelope struct {
 	ErrorName string `json:"errorName,omitempty"`
 	Code      string `json:"code,omitempty"`
 }
+
+var (
+	// ErrUnsupportedPlatform 表示当前平台没有可用宿主实现
+	ErrUnsupportedPlatform = errors.New("unsupported platform")
+	// ErrCanceled 表示用户取消操作
+	ErrCanceled = errors.New("canceled")
+	// ErrClosed 表示应用、窗口、托盘或实例已经关闭
+	ErrClosed = errors.New("closed")
+	// ErrAlreadyRunning 表示当前进程已有活动应用循环
+	ErrAlreadyRunning = errors.New("another Run is active")
+	// ErrDialogBusy 表示当前宿主已有活动文件对话框
+	ErrDialogBusy = errors.New("another dialog is active")
+	// ErrRuntimeUnavailable 表示系统原生浏览器或窗口运行时不可用
+	ErrRuntimeUnavailable = errors.New("native runtime unavailable")
+)
 
 // SupportsWindowMaterial 查询当前平台是否提供指定窗口材质，空值视为WindowSolid
 // 入参: material 窗口材质
@@ -406,6 +411,20 @@ func validateTitleBarColors(colors TitleBarColors) error {
 		}
 	}
 	return nil
+}
+
+// titleBarColorsDark 根据标题栏激活背景色亮度判断是否偏向深色外观
+// 入参: colors 已校验的标题栏配色
+// 返回: bool 是否偏向深色外观
+func titleBarColorsDark(colors TitleBarColors) bool {
+	if len(colors.Background) != 7 || colors.Background[0] != '#' {
+		return false
+	}
+	rgb, err := strconv.ParseUint(colors.Background[1:], 16, 24)
+	if err != nil {
+		return false
+	}
+	return ((rgb>>16)&0xff)*299+((rgb>>8)&0xff)*587+(rgb&0xff)*114 < 128000
 }
 
 // validateDialog 检查传入原生对话框的字符串

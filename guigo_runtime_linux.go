@@ -28,22 +28,6 @@ import (
 	"github.com/ebitengine/purego"
 )
 
-// Linux三层按需动态库入口、加载状态与默认浏览器启动入口
-var (
-	glib               glibAPI
-	gtk                gtkAPI
-	webkit             webkitAPI
-	linuxLoadMu        sync.Mutex
-	glibLoaded         bool
-	gtkLoaded          bool
-	webkitLoaded       bool
-	webkitLoadedPath   string
-	linuxOpenOnce      sync.Once
-	linuxOpenErr       error
-	linuxLaunchURI     func(string, uintptr, **linuxError) int32
-	linuxOpenErrorFree func(*linuxError)
-)
-
 // linuxError 对应GLib错误结构的原生布局
 type linuxError struct {
 	Domain  uint32
@@ -74,9 +58,11 @@ type glibAPI struct {
 	Prgname          func(*byte)                                                         `symbol:"g_set_prgname"`
 	GetPrgname       func() *byte                                                        `symbol:"g_get_prgname"`
 	ValueInit        func(*nativeValue, uintptr) *nativeValue                            `symbol:"g_value_init"`
+	ValueBool        func(*nativeValue, int32)                                           `symbol:"g_value_set_boolean"`
 	ValueObject      func(*nativeValue, uintptr)                                         `symbol:"g_value_set_object"`
 	ValueBoxed       func(uintptr) uintptr                                               `symbol:"g_value_get_boxed"`
 	ValueUnset       func(*nativeValue)                                                  `symbol:"g_value_unset"`
+	SetProperty      func(uintptr, string, *nativeValue)                                 `symbol:"g_object_set_property"`
 	Idle             func(int32, uintptr, uintptr, uintptr) uint32                       `symbol:"g_idle_add_full"`
 	IOErrorQuark     func() uint32                                                       `symbol:"g_io_error_quark"`
 	UnixInput        func(int32, int32) uintptr                                          `symbol:"g_unix_input_stream_new"`
@@ -149,6 +135,8 @@ type gtkAPI struct {
 	CSSAdd              func(uintptr, uintptr, uint32)                              `symbol:"gtk_style_context_add_provider_for_display"`
 	CSSRemove           func(uintptr, uintptr)                                      `symbol:"gtk_style_context_remove_provider_for_display"`
 	CSSClass            func(uintptr, string)                                       `symbol:"gtk_widget_add_css_class"`
+	SettingsForDisplay  func(uintptr) uintptr                                       `symbol:"gtk_settings_get_for_display"`
+	SettingsDefault     func() uintptr                                              `symbol:"gtk_settings_get_default"`
 	WindowHandle        func() uintptr                                              `symbol:"gtk_window_handle_new"`
 	WidgetWidth         func(uintptr) int32                                         `symbol:"gtk_widget_get_width"`
 	WidgetHeight        func(uintptr) int32                                         `symbol:"gtk_widget_get_height"`
@@ -196,6 +184,7 @@ type webkitAPI struct {
 	PrintNew          func(uintptr) uintptr                                                     `symbol:"webkit_print_operation_new"`
 	PrintDialog       func(uintptr, uintptr) int32                                              `symbol:"webkit_print_operation_run_dialog"`
 	PrintRun          func(uintptr)                                                             `symbol:"webkit_print_operation_print"`
+	PrintCancel       func(uintptr)                                                             `symbol:"webkit_print_operation_cancel" optional:"true"`
 	PrintSettings     func(uintptr, uintptr)                                                    `symbol:"webkit_print_operation_set_print_settings"`
 	PrintPageSetup    func(uintptr, uintptr)                                                    `symbol:"webkit_print_operation_set_page_setup"`
 	RequestView       func(uintptr) uintptr                                                     `symbol:"webkit_uri_scheme_request_get_web_view"`
@@ -226,6 +215,7 @@ type webkitAPI struct {
 	URI               func(uintptr) string                                                      `symbol:"webkit_web_view_get_uri"`
 	Evaluate          func(uintptr, string, int64, uintptr, uintptr, uintptr, uintptr, uintptr) `symbol:"webkit_web_view_evaluate_javascript"`
 	TryClose          func(uintptr)                                                             `symbol:"webkit_web_view_try_close"`
+	Responsive        func(uintptr) int32                                                       `symbol:"webkit_web_view_get_is_web_process_responsive"`
 	JSText            func(uintptr) *byte                                                       `symbol:"jsc_value_to_string"`
 	RequestURI        func(uintptr) string                                                      `symbol:"webkit_uri_scheme_request_get_uri"`
 	RequestMethod     func(uintptr) string                                                      `symbol:"webkit_uri_scheme_request_get_http_method"`
@@ -245,6 +235,22 @@ type webkitAPI struct {
 	NavigationURI     func(uintptr) string                                                      `symbol:"webkit_uri_request_get_uri"`
 	PolicyIgnore      func(uintptr)                                                             `symbol:"webkit_policy_decision_ignore"`
 }
+
+// Linux三层按需动态库入口、加载状态与默认浏览器启动入口
+var (
+	glib               glibAPI
+	gtk                gtkAPI
+	webkit             webkitAPI
+	linuxLoadMu        sync.Mutex
+	glibLoaded         bool
+	gtkLoaded          bool
+	webkitLoaded       bool
+	webkitLoadedPath   string
+	linuxOpenOnce      sync.Once
+	linuxOpenErr       error
+	linuxLaunchURI     func(string, uintptr, **linuxError) int32
+	linuxOpenErrorFree func(*linuxError)
+)
 
 // linuxBool 将Go布尔值转换为GLib的gboolean整数
 // 入参: value 布尔值
@@ -278,7 +284,8 @@ func bindLinuxSymbols(names []string, flags int, target any) error {
 	}
 	value := reflect.ValueOf(target).Elem()
 	for i := 0; i < value.NumField(); i++ {
-		symbol := value.Type().Field(i).Tag.Get("symbol")
+		field := value.Type().Field(i)
+		symbol := field.Tag.Get("symbol")
 		var address uintptr
 		for _, handle := range handles {
 			address, _ = purego.Dlsym(handle, symbol)
@@ -287,6 +294,9 @@ func bindLinuxSymbols(names []string, flags int, target any) error {
 			}
 		}
 		if address == 0 {
+			if field.Tag.Get("optional") == "true" {
+				continue
+			}
 			return fmt.Errorf("%w: missing %s", ErrRuntimeUnavailable, symbol)
 		}
 		purego.RegisterFunc(value.Field(i).Addr().Interface(), address)

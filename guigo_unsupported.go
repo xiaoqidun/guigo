@@ -152,6 +152,19 @@ func (n *nativeWindow) print(ctx context.Context, o PrintOptions) (PrintResult, 
 	return PrintResult{}, ErrUnsupportedPlatform
 }
 
+// printing 返回未适配平台的打印状态
+// 返回: bool 未适配平台返回false
+func (n *nativeWindow) printing() bool {
+	return false
+}
+
+// waitPrint 返回未适配平台的打印等待错误
+// 入参: ctx 等待上下文
+// 返回: error 平台错误
+func (n *nativeWindow) waitPrint(ctx context.Context) error {
+	return ErrUnsupportedPlatform
+}
+
 // emit 返回平台不支持错误
 // 入参: raw 消息文本
 // 返回: error 平台错误

@@ -28,7 +28,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -36,25 +35,12 @@ import (
 	"github.com/ebitengine/purego"
 )
 
-// 内部资源来源、外网拦截规则与页面未就绪时的待发事件上限
+// 内部资源来源、外网拦截规则、页面未就绪时的待发事件上限与关闭状态检查间隔毫秒数
 const (
 	resourceOrigin          = "guigo://localhost"
 	linuxBlockExternalRules = `[{"trigger":{"url-filter":"^http://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^https://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^ws://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^wss://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^ftp://"},"action":{"type":"block"}}]`
 	maxPendingEvents        = 1024
-)
-
-// Linux应用宿主全局运行状态、固定原生线程、代际标识与原生回调表
-var (
-	activeApp      atomic.Pointer[nativeApp]
-	linuxRunning   atomic.Bool
-	linuxThread    sync.Once
-	linuxRuns      = make(chan linuxRun)
-	linuxAppIDs    atomic.Uint64
-	linuxWindowIDs atomic.Uint64
-	linuxCallbacks = struct {
-		tick, closing, closed, loaded, message, scheme, headers, policy, failed, dialog, drop, loadFailed, startup uintptr
-		titleChanged, titlePosition, dragPosition, filterSaved, dialogShutdown                                     uintptr
-	}{}
+	linuxCloseTimeoutMS     = 1500
 )
 
 // linuxWebSession 保存按数据目录引用计数共享的WebKit上下文与网络会话
@@ -80,6 +66,8 @@ type nativeApp struct {
 	done                chan struct{}
 	loop                uintptr
 	gtkReady            bool
+	lastSystemDark      bool
+	systemThemeKnown    bool
 	windows             map[uintptr]*nativeWindow
 	windowsByWidget     map[uintptr]*nativeWindow
 	windowsByView       map[uintptr]*nativeWindow
@@ -133,6 +121,11 @@ type nativeWindow struct {
 	generation                                 uint64
 	ready, closing                             bool
 	closePending                               bool
+	closeRequested                             bool
+	closeTimer                                 uint32
+	unresponsive                               bool
+	processFailing                             bool
+	printTrack                                 printTracker
 	pendingEvents                              []string
 	resources                                  map[uintptr]bool
 	printModalDepth                            int
@@ -175,6 +168,20 @@ type linuxDragHandle struct {
 	region Rect
 }
 
+// Linux应用宿主全局运行状态、固定原生线程、代际标识与原生回调表
+var (
+	activeApp      atomic.Pointer[nativeApp]
+	linuxRunning   atomic.Bool
+	linuxThread    sync.Once
+	linuxRuns      = make(chan linuxRun)
+	linuxAppIDs    atomic.Uint64
+	linuxWindowIDs atomic.Uint64
+	linuxCallbacks = struct {
+		tick, closing, closed, loaded, message, scheme, headers, policy, failed, dialog, drop, loadFailed, startup uintptr
+		titleChanged, titlePosition, dragPosition, filterSaved, dialogShutdown, responsive, closeTimeout           uintptr
+	}{}
+)
+
 // init 注册进程生命周期内复用的原生回调
 func init() {
 	linuxCallbacks.tick = purego.NewCallback(linuxTick)
@@ -195,6 +202,8 @@ func init() {
 	linuxCallbacks.dragPosition = purego.NewCallback(linuxDragPosition)
 	linuxCallbacks.filterSaved = purego.NewCallback(linuxFilterSaved)
 	linuxCallbacks.dialogShutdown = purego.NewCallback(linuxDialogShutdownTimeout)
+	linuxCallbacks.responsive = purego.NewCallback(linuxResponsiveChanged)
+	linuxCallbacks.closeTimeout = purego.NewCallback(linuxCloseTimeout)
 }
 
 // supportsWindowMaterial 查询当前平台是否提供指定窗口材质
@@ -313,6 +322,10 @@ func runLinuxApp(parent context.Context, o AppOptions) (onCloseReady bool, err e
 	stopCancel := context.AfterFunc(a.ctx, func() { _ = a.enqueue(a.shutdown) })
 	defer stopCancel()
 	a.onCloseReady.Store(true)
+	if o.OnSystemThemeChanged != nil {
+		a.lastSystemDark = systemDark()
+		a.systemThemeKnown = true
+	}
 	if o.OnReady != nil {
 		a.readyWG.Add(1)
 		go func() {
@@ -569,7 +582,8 @@ func (n *nativeWindow) setup(dir string) error {
 	if webkit.RegisterMessage(n.manager, "guigo", 0) == 0 {
 		return errors.New("register script message handler")
 	}
-	script := webkit.ScriptNew(linuxBridgeScript(n.bridgeToken, n.receiveToken), 1, 0, 0, 0)
+	_, maxPending := resolveCallLimits(n.options.MaxConcurrentCalls)
+	script := webkit.ScriptNew(linuxBridgeScript(n.bridgeToken, n.receiveToken, maxPending), 1, 0, 0, 0)
 	webkit.AddScript(n.manager, script)
 	webkit.ScriptUnref(script)
 	n.filterStore = webkit.FilterStoreNew(filepath.Join(dir, "filters"))
@@ -624,6 +638,7 @@ func (n *nativeWindow) setup(dir string) error {
 	glib.Connect(n.view, "load-failed", linuxCallbacks.loadFailed, 0, 0, 0)
 	glib.Connect(n.view, "decide-policy", linuxCallbacks.policy, 0, 0, 0)
 	glib.Connect(n.view, "web-process-terminated", linuxCallbacks.failed, 0, 0, 0)
+	glib.Connect(n.view, "notify::is-web-process-responsive", linuxCallbacks.responsive, 0, 0, 0)
 	if n.options.OnDrop != nil {
 		target := gtk.DropNew(gtk.DropType(), 1)
 		n.dropTarget = target
@@ -644,12 +659,20 @@ func (n *nativeWindow) destroy() {
 	n.mu.Unlock()
 	a := n.app
 	if first {
+		n.clearCloseTimer()
+		n.closeRequested = false
+		n.cancel()
+		if n.pageCancel != nil {
+			n.pageCancel()
+		}
+		close(n.done)
 		linuxPrintOperations.Range(func(key, value any) bool {
 			if value.(*linuxPrintOperation).owner == n {
 				linuxEndPrint(key.(uintptr), ErrClosed)
 			}
 			return true
 		})
+		n.printTrack.closeAll()
 		if n.startupTimer != 0 {
 			glib.SourceRemove(n.startupTimer)
 			n.startupTimer = 0
@@ -657,11 +680,6 @@ func (n *nativeWindow) destroy() {
 		if n.filterCancel != 0 {
 			glib.Cancel(n.filterCancel)
 		}
-		n.cancel()
-		if n.pageCancel != nil {
-			n.pageCancel()
-		}
-		close(n.done)
 		for _, d := range a.dialogsPending {
 			if d.owner == n {
 				glib.Cancel(d.cancel)
@@ -880,17 +898,16 @@ func linuxStartupTimeout(data uintptr) uintptr {
 	return 0
 }
 
-// linuxBridgeScript 适配WebKit消息入口、双向凭据校验与公共桥接协议
-// 入参: bridgeToken 顶层页面向宿主发送消息的随机凭据, receiveToken 宿主向页面投递消息的随机凭据
+// linuxBridgeScript 适配WebKit消息入口、双向凭据校验、动态挂起上限与公共桥接协议
+// 入参: bridgeToken 顶层页面向宿主发送消息的随机凭据, receiveToken 宿主向页面投递消息的随机凭据, maxPending 挂起调用上限
 // 返回: string 文档初始化脚本
-func linuxBridgeScript(bridgeToken, receiveToken string) string {
+func linuxBridgeScript(bridgeToken, receiveToken string, maxPending int) string {
 	encodedBridge := bridgeScriptQuoted(bridgeToken)
 	encodedReceive := bridgeScriptQuoted(receiveToken)
-	return strings.Join([]string{
-		`(() => {`,
+	return bridgeScript(maxPending,
 		`if (location.protocol !== "guigo:" || location.host !== "localhost" || window !== window.top) return;`,
-		`const bridgeToken = ` + encodedBridge + `;`,
-		`const receiveToken = ` + encodedReceive + `;`,
+		`const bridgeToken = `+encodedBridge+`;`,
+		`const receiveToken = `+encodedReceive+`;`,
 		`const dropEnabled = false;`,
 		`const nativeFetch = window.fetch.bind(window);`,
 		`window.fetch = async (input, options) => {`,
@@ -920,9 +937,7 @@ func linuxBridgeScript(bridgeToken, receiveToken string) string {
 		`configurable: false,`,
 		`enumerable: false`,
 		`});`,
-		bridgeScriptCore,
-		`})();`,
-	}, "\n")
+	)
 }
 
 // linuxTick 处理应用主线程跨线程队列及上下文取消
@@ -962,6 +977,7 @@ func linuxLoadedPage(view uintptr, event int32, data uintptr) {
 	if n == nil || n.isClosed() {
 		return
 	}
+	n.unresponsive = false
 	switch event {
 	case 0, 1:
 		n.navigating = true
@@ -1022,6 +1038,7 @@ func linuxMessage(manager, value, data uintptr) {
 	if subtle.ConstantTimeCompare([]byte(received.Token), []byte(n.bridgeToken)) != 1 {
 		return
 	}
+	n.unresponsive = false
 	message := received.envelope
 	calls := n.calls
 	if calls == nil {
@@ -1071,14 +1088,54 @@ func linuxClosing(window, data uintptr) uintptr {
 	return 1
 }
 
-// linuxClosed 完成WebKit允许的单窗关闭请求
+// linuxClosed 完成WebKit允许的单窗关闭请求并取消超时兜底定时器
 // 入参: view 浏览器对象, data 用户数据
 func linuxClosed(view, data uintptr) {
 	if a := activeApp.Load(); a != nil {
 		if n := a.windowsByView[view]; n != nil {
+			n.clearCloseTimer()
+			n.closeRequested = false
 			n.destroy()
 		}
 	}
+}
+
+// linuxResponsiveChanged 同步WebKit渲染进程响应状态，若正在等待关闭且失去响应则立即销毁窗口
+// 入参: view 浏览器对象, property 属性定义, data 用户数据
+func linuxResponsiveChanged(view, property, data uintptr) {
+	a := activeApp.Load()
+	if a == nil {
+		return
+	}
+	n := a.windowsByView[view]
+	if n == nil || n.isClosed() || webkit.Responsive == nil {
+		return
+	}
+	n.unresponsive = webkit.Responsive(view) == 0
+	if n.unresponsive && n.closeRequested {
+		n.clearCloseTimer()
+		n.closeRequested = false
+		n.destroy()
+	}
+}
+
+// linuxCloseTimeout 在TryClose超时后检查渲染进程响应状态，仅确认无响应时销毁，否则安全复位关闭请求标记
+// 入参: data 窗口代际标识
+// 返回: uintptr 是否继续计时
+func linuxCloseTimeout(data uintptr) uintptr {
+	a := activeApp.Load()
+	if a == nil {
+		return 0
+	}
+	if n := a.windows[data]; n != nil && !n.isClosed() && n.closeRequested {
+		n.closeTimer = 0
+		n.closeRequested = false
+		if n.unresponsive || n.view == 0 || (webkit.Responsive != nil && webkit.Responsive(n.view) == 0) {
+			n.unresponsive = true
+			n.destroy()
+		}
+	}
+	return 0
 }
 
 // linuxTitleChanged 跟踪对应窗口及原生按钮布局变化
@@ -1198,14 +1255,12 @@ func linuxPolicy(view, decision uintptr, kind int32, data uintptr) uintptr {
 	return 1
 }
 
-// linuxProcessFailed 报告浏览器进程异常并关闭对应窗口
+// linuxProcessFailed 报告浏览器进程异常，在销毁窗口前先通知OnProcessFailed避免无声闪退
 // 入参: view 浏览器对象, reason 退出原因, data 用户数据
 func linuxProcessFailed(view uintptr, reason int32, data uintptr) {
 	if a := activeApp.Load(); a != nil {
 		if n := a.windowsByView[view]; n != nil {
-			err := fmt.Errorf("WebKit web process terminated: %d", reason)
-			n.reportError(err)
-			n.destroy()
+			n.handleProcessFailed(fmt.Errorf("WebKit web process terminated: %d", reason))
 		}
 	}
 }
@@ -1377,6 +1432,42 @@ func (a *nativeApp) shutdown() {
 	}
 }
 
+// handleSystemThemeChanged 排队在原生主线程同步窗口深浅色外观并通知应用主题监听回调
+func (a *nativeApp) handleSystemThemeChanged() {
+	_ = a.enqueue(a.syncSystemTheme)
+}
+
+// syncSystemTheme 刷新跟随系统配色的GTK窗口设置并在深浅色状态变化时异步触发回调
+func (a *nativeApp) syncSystemTheme() {
+	if a.isClosed() {
+		return
+	}
+	dark := systemDark()
+	if a.gtkReady {
+		for _, w := range a.windows {
+			if !w.isClosed() && w.titleBarColors == (TitleBarColors{}) {
+				w.syncDarkTheme()
+				w.queueTitleInfo()
+			}
+		}
+	}
+	if a.systemThemeKnown && dark == a.lastSystemDark {
+		return
+	}
+	a.lastSystemDark = dark
+	a.systemThemeKnown = true
+	if fn := a.options.OnSystemThemeChanged; fn != nil {
+		go func() {
+			defer func() {
+				if v := recover(); v != nil {
+					a.reportError(fmt.Errorf("OnSystemThemeChanged panic: %v", v))
+				}
+			}()
+			fn(dark)
+		}()
+	}
+}
+
 // reportError 异步向应用报告非致命运行错误
 // 入参: err 异步错误
 func (a *nativeApp) reportError(err error) {
@@ -1495,17 +1586,98 @@ func (n *nativeWindow) close() error {
 	return n.enqueue(n.requestClose)
 }
 
-// requestClose 异步检查业务关闭回调，未设置回调时直接触发beforeunload
+// clearCloseTimer 取消并清空TryClose超时兜底定时器
+func (n *nativeWindow) clearCloseTimer() {
+	if n.closeTimer != 0 {
+		if glib.SourceRemove != nil {
+			glib.SourceRemove(n.closeTimer)
+		}
+		n.closeTimer = 0
+	}
+}
+
+// handleProcessFailed 报告渲染进程异常终止，在销毁窗口前先同步完成OnProcessFailed且避免主线程重入死锁
+// 入参: err 进程异常错误
+func (n *nativeWindow) handleProcessFailed(err error) {
+	if n.isClosed() || n.processFailing {
+		return
+	}
+	n.processFailing = true
+	n.clearCloseTimer()
+	n.closeRequested = false
+	if n.pageCancel != nil {
+		n.pageCancel()
+	}
+	n.reportError(err)
+	onProcessFailed := n.options.OnProcessFailed
+	if onProcessFailed == nil {
+		n.destroy()
+		return
+	}
+	n.app.closeWG.Add(1)
+	go func() {
+		defer n.app.closeWG.Done()
+		func() {
+			defer func() {
+				if v := recover(); v != nil {
+					n.reportError(fmt.Errorf("OnProcessFailed panic: %v", v))
+				}
+			}()
+			onProcessFailed(err)
+		}()
+		_ = n.enqueue(n.destroy)
+	}()
+}
+
+// tryClose 触发WebKit关闭检查并安装超时状态检查定时器，确认无响应时立即销毁
+func (n *nativeWindow) tryClose() {
+	if n.isClosed() {
+		return
+	}
+	if n.view == 0 || n.processFailing || n.unresponsive || (webkit.Responsive != nil && webkit.Responsive(n.view) == 0) {
+		n.clearCloseTimer()
+		n.closeRequested = false
+		n.destroy()
+		return
+	}
+	n.clearCloseTimer()
+	n.closeRequested = true
+	if glib.Timeout != nil {
+		n.closeTimer = glib.Timeout(0, linuxCloseTimeoutMS, linuxCallbacks.closeTimeout, n.windowID, 0)
+	}
+	webkit.TryClose(n.view)
+}
+
+// requestClose 异步检查业务关闭回调，无响应或进程异常时直接销毁，否则触发beforeunload并限时检查响应状态
 func (n *nativeWindow) requestClose() {
 	if n.isClosed() {
+		return
+	}
+	if n.ctx.Err() != nil || n.view == 0 || n.processFailing {
+		n.destroy()
 		return
 	}
 	if n.closing {
 		n.closePending = true
 		return
 	}
+	if webkit.Responsive != nil {
+		n.unresponsive = webkit.Responsive(n.view) == 0
+	}
+	if n.closeRequested {
+		if n.unresponsive {
+			n.clearCloseTimer()
+			n.closeRequested = false
+			n.destroy()
+		}
+		return
+	}
+	if n.unresponsive {
+		n.destroy()
+		return
+	}
 	if n.options.OnClosing == nil {
-		webkit.TryClose(n.view)
+		n.tryClose()
 		return
 	}
 	n.closing = true
@@ -1533,7 +1705,7 @@ func (n *nativeWindow) requestClose() {
 				}
 				return
 			}
-			webkit.TryClose(n.view)
+			n.tryClose()
 		})
 	}()
 }
@@ -1585,6 +1757,7 @@ func (n *nativeWindow) initTitleBar() {
 		gtk.Child(n.window, n.captionOverlay)
 	} else {
 		gtk.Child(n.window, n.view)
+		n.syncDarkTheme()
 	}
 	glib.Connect(n.window, "notify::is-active", linuxCallbacks.titleChanged, 0, 0, 0)
 	glib.Connect(n.window, "notify::maximized", linuxCallbacks.titleChanged, 0, 0, 0)
@@ -1592,8 +1765,37 @@ func (n *nativeWindow) initTitleBar() {
 	n.updateTitleInfo()
 }
 
-// initTitleBarColors 仅为当前窗口按钮附加配色，不改动主题按钮的尺寸和交互状态
+// syncDarkTheme 同步GTK全局深浅色偏好，使系统对话框与右键菜单跟随当前窗口配色或系统外观
+func (n *nativeWindow) syncDarkTheme() {
+	if n.window == 0 || gtk.SettingsForDisplay == nil && gtk.SettingsDefault == nil || glib.SetProperty == nil {
+		return
+	}
+	var settings uintptr
+	if gtk.SettingsForDisplay != nil && gtk.Display != nil {
+		settings = gtk.SettingsForDisplay(gtk.Display(n.window))
+	}
+	if settings == 0 && gtk.SettingsDefault != nil {
+		settings = gtk.SettingsDefault()
+	}
+	if settings == 0 {
+		return
+	}
+	var dark bool
+	if n.titleBarColors != (TitleBarColors{}) {
+		dark = titleBarColorsDark(n.titleBarColors)
+	} else {
+		dark = systemDark()
+	}
+	var value nativeValue
+	glib.ValueInit(&value, 20)
+	glib.ValueBool(&value, linuxBool(dark))
+	glib.SetProperty(settings, "gtk-application-prefer-dark-theme", &value)
+	glib.ValueUnset(&value)
+}
+
+// initTitleBarColors 同步GTK深浅色偏好并为当前窗口按钮附加配色，不改动主题按钮的尺寸和交互状态
 func (n *nativeWindow) initTitleBarColors() {
+	n.syncDarkTheme()
 	colors := n.titleBarColors
 	if colors == (TitleBarColors{}) {
 		return

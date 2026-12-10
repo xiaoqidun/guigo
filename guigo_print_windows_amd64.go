@@ -86,7 +86,7 @@ func (n *nativeWindow) showPrintDialog(ctx context.Context, kind PrintDialogKind
 		if n.isClosed() || n.app.quitting {
 			return ErrClosed
 		}
-		if n.printActive {
+		if n.printTrack.activeNow() {
 			return ErrPrintBusy
 		}
 		if err := ctx.Err(); err != nil {
@@ -226,28 +226,31 @@ func (n *nativeWindow) print(ctx context.Context, o PrintOptions) (PrintResult, 
 	}
 	result := make(chan error, 1)
 	err := n.enqueueCleanup(func() {
-		if n.printActive {
-			result <- ErrPrintBusy
-			return
-		}
 		if err := ctx.Err(); err != nil {
 			result <- err
 			return
 		}
+		token, ok := n.printTrack.begin()
+		if !ok {
+			result <- ErrPrintBusy
+			return
+		}
 		view, err := printInterface(n.webview, "{0EB34DC9-9F91-41E1-8639-95CD5943906B}")
 		if err != nil {
+			n.printTrack.end(token)
 			result <- err
 			return
 		}
 		defer release(view)
 		settings, err := n.printSettings(o)
 		if err != nil {
+			n.printTrack.end(token)
 			result <- err
 			return
 		}
 		defer release(settings)
 		cb, callback := newScalarCallback("{8fd80075-ed08-42db-8570-f5d14977461e}", func(hr, status uintptr) uintptr {
-			n.printActive = false
+			n.printTrack.end(token)
 			failure := hresult(hr)
 			if failure == nil {
 				switch uint32(status) {
@@ -265,9 +268,8 @@ func (n *nativeWindow) print(ctx context.Context, o PrintOptions) (PrintResult, 
 			return 0
 		})
 		defer releaseCallback(cb)
-		n.printActive = true
 		if err := hresult(com(view, 113, uintptr(unsafe.Pointer(settings)), callback)); err != nil {
-			n.printActive = false
+			n.printTrack.end(token)
 			result <- err
 		}
 	}, func() { result <- ErrClosed })
@@ -282,4 +284,23 @@ func (n *nativeWindow) print(ctx context.Context, o PrintOptions) (PrintResult, 
 	case <-n.done:
 		return PrintResult{}, ErrClosed
 	}
+}
+
+// printing 查询当前窗口是否仍有尚未完成原生回调的打印作业
+// 返回: bool 是否正在打印
+func (n *nativeWindow) printing() bool {
+	if n.isClosed() {
+		return false
+	}
+	return n.printTrack.activeNow()
+}
+
+// waitPrint 等待当前窗口已启动的原生打印作业真正完成
+// 入参: ctx 等待上下文
+// 返回: error 上下文取消或窗口关闭错误
+func (n *nativeWindow) waitPrint(ctx context.Context) error {
+	if n.isClosed() {
+		return ErrClosed
+	}
+	return n.printTrack.wait(ctx, n.done)
 }

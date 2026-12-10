@@ -34,35 +34,12 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Windows宿主保留资源来源、待发事件上限与属性窗口关闭定时器标识
+// Windows宿主保留资源来源、待发事件上限、属性窗口定时标识与无响应探测超时
 const (
 	resourceOrigin      = "https://guigo.localhost"
 	maxPendingEvents    = 1024
 	printerPropsTimerID = 0x5001
-)
-
-// Win32与COM延迟加载库、当前应用宿主状态及原生回调入口
-var (
-	user32        = windows.NewLazySystemDLL("user32.dll")
-	ole32         = windows.NewLazySystemDLL("ole32.dll")
-	shell32       = windows.NewLazySystemDLL("shell32.dll")
-	kernel32      = windows.NewLazySystemDLL("kernel32.dll")
-	activeApp     atomic.Pointer[nativeApp]
-	hostCallback  = syscall.NewCallback(hostWindowProc)
-	wndCallback   = syscall.NewCallback(windowProc)
-	callbackTable = [4]uintptr{
-		syscall.NewCallback(callbackQuery),
-		syscall.NewCallback(callbackAdd),
-		syscall.NewCallback(callbackRelease),
-		syscall.NewCallback(callbackInvoke),
-	}
-	scalarCallbackTable = [4]uintptr{
-		syscall.NewCallback(callbackQuery),
-		syscall.NewCallback(callbackAdd),
-		syscall.NewCallback(callbackRelease),
-		syscall.NewCallback(scalarCallbackInvoke),
-	}
-	callbackRoots sync.Map
+	closeProbeTimeout   = 500 * time.Millisecond
 )
 
 // rect 保存Win32客户区矩形
@@ -183,6 +160,7 @@ type nativeApp struct {
 	modalActive               int
 	quitAfterModal            bool
 	pumpingExit               bool
+	lastSystemDark            bool
 	envs                      map[windowsEnvKey]*windowsEnv
 	readyWG                   sync.WaitGroup
 	closeWG                   sync.WaitGroup
@@ -219,7 +197,7 @@ type nativeWindow struct {
 	controller       *comObject
 	webview          *comObject
 	titleMenuPending atomic.Bool
-	printActive      bool
+	printTrack       printTracker
 	callbacks        []*comCallback
 	eventTokens      []eventToken
 	generation       uint64
@@ -237,12 +215,17 @@ type nativeWindow struct {
 	hidden           bool
 	closing          bool
 	closePending     bool
+	closeProbing     bool
+	closeProbeTimer  *time.Timer
 	closeRequested   bool
 	unresponsive     bool
+	processFailing   bool
 	closed           atomic.Bool
 	initState        atomic.Int32
 	initDone         chan error
 	initOnce         sync.Once
+	probeTimeout     time.Duration
+	probeResponsive  func(func(bool)) error
 }
 
 // queuedCall 保存主线程操作及关闭时的资源回收操作
@@ -250,6 +233,30 @@ type queuedCall struct {
 	run     func()
 	discard func()
 }
+
+// Win32与COM延迟加载库、当前应用宿主状态及原生回调入口
+var (
+	user32        = windows.NewLazySystemDLL("user32.dll")
+	ole32         = windows.NewLazySystemDLL("ole32.dll")
+	shell32       = windows.NewLazySystemDLL("shell32.dll")
+	kernel32      = windows.NewLazySystemDLL("kernel32.dll")
+	activeApp     atomic.Pointer[nativeApp]
+	hostCallback  = syscall.NewCallback(hostWindowProc)
+	wndCallback   = syscall.NewCallback(windowProc)
+	callbackTable = [4]uintptr{
+		syscall.NewCallback(callbackQuery),
+		syscall.NewCallback(callbackAdd),
+		syscall.NewCallback(callbackRelease),
+		syscall.NewCallback(callbackInvoke),
+	}
+	scalarCallbackTable = [4]uintptr{
+		syscall.NewCallback(callbackQuery),
+		syscall.NewCallback(callbackAdd),
+		syscall.NewCallback(callbackRelease),
+		syscall.NewCallback(scalarCallbackInvoke),
+	}
+	callbackRoots sync.Map
+)
 
 // wide 过滤空字符并将字符串编码为UTF16指针
 // 入参: s 字符串
@@ -478,20 +485,19 @@ func newScalarCallback(iid string, fn func(uintptr, uintptr) uintptr) (*comCallb
 	return c, p
 }
 
-// buildWindowsBridgeScript 构造带随机凭据隔离的Windows文档初始化脚本
-// 入参: token 仅向顶层宿主页面注入的随机凭据, dropEnabled 是否启用文件拖放桥接
+// buildWindowsBridgeScript 构造带随机凭据隔离与动态挂起上限的Windows文档初始化脚本
+// 入参: token 仅向顶层宿主页面注入的随机凭据, dropEnabled 是否启用文件拖放桥接, maxPending 挂起调用上限
 // 返回: string 文档初始化脚本
-func buildWindowsBridgeScript(token string, dropEnabled bool) string {
+func buildWindowsBridgeScript(token string, dropEnabled bool, maxPending int) string {
 	encoded := bridgeScriptQuoted(token)
 	drop := "false"
 	if dropEnabled {
 		drop = "true"
 	}
-	return strings.Join([]string{
-		`(() => {`,
-		`if (location.origin !== "` + resourceOrigin + `" || window !== window.top) return;`,
-		`const bridgeToken = ` + encoded + `;`,
-		`const dropEnabled = ` + drop + `;`,
+	return bridgeScript(maxPending,
+		`if (location.origin !== "`+resourceOrigin+`" || window !== window.top) return;`,
+		`const bridgeToken = `+encoded+`;`,
+		`const dropEnabled = `+drop+`;`,
 		`const webview = chrome.webview;`,
 		`const nativeFetch = window.fetch.bind(window);`,
 		`const transport = {`,
@@ -500,9 +506,7 @@ func buildWindowsBridgeScript(token string, dropEnabled bool) string {
 		`addEventListener: (name, listener) => webview.addEventListener(name, listener),`,
 		`postMessageWithAdditionalObjects: webview.postMessageWithAdditionalObjects ? (message, files) => webview.postMessageWithAdditionalObjects({...message, token: bridgeToken}, files) : null`,
 		`};`,
-		bridgeScriptCore,
-		`})();`,
-	}, "\n")
+	)
 }
 
 // runApp 启动Windows应用级STA事件循环宿主，不预先加载WebView2运行时
@@ -510,11 +514,12 @@ func buildWindowsBridgeScript(token string, dropEnabled bool) string {
 // 返回: error 启动或运行错误
 func runApp(parent context.Context, o AppOptions) error {
 	a := &nativeApp{
-		options:     o,
-		done:        make(chan struct{}),
-		windows:     make(map[uintptr]*nativeWindow),
-		dragWindows: make(map[uintptr]*nativeWindow),
-		envs:        make(map[windowsEnvKey]*windowsEnv),
+		options:        o,
+		done:           make(chan struct{}),
+		windows:        make(map[uintptr]*nativeWindow),
+		dragWindows:    make(map[uintptr]*nativeWindow),
+		envs:           make(map[windowsEnvKey]*windowsEnv),
+		lastSystemDark: systemDark(),
 	}
 	if !activeApp.CompareAndSwap(nil, a) {
 		return ErrAlreadyRunning
@@ -692,6 +697,9 @@ func hostWindowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 	if a != nil && hwnd == a.hostHWND {
 		if a.trayProc(msg, wparam, lparam) {
 			return 0
+		}
+		if msg == 0x1a || msg == 0x31a {
+			a.checkSystemTheme()
 		}
 		if msg == 0x0113 && wparam == printerPropsTimerID {
 			a.closePrinterProperties()
@@ -1168,17 +1176,21 @@ func (n *nativeWindow) destroy() {
 	if !n.closed.CompareAndSwap(false, true) {
 		return
 	}
+	n.clearCloseProbeTimer()
+	n.closeProbing = false
+	n.closeRequested = false
+	n.cancel()
+	if n.pageCancel != nil {
+		n.pageCancel()
+	}
+	close(n.done)
+	n.printTrack.closeAll()
 	if n.hwnd != 0 && n.app.activeDialog != nil && n.app.activeDialogOwner == n.hwnd {
 		closeFileDialog(n.app.activeDialog)
 	}
 	if n.hwnd != 0 && n.app.activePrinterProps && n.app.activePrinterPropsOwner == n.hwnd {
 		n.app.cancelPrinterProperties()
 	}
-	n.cancel()
-	if n.pageCancel != nil {
-		n.pageCancel()
-	}
-	close(n.done)
 	var browserPID uint32
 	if n.webview != nil {
 		_ = hresult(com(n.webview, 37, uintptr(unsafe.Pointer(&browserPID))))
@@ -1645,6 +1657,25 @@ func (a *nativeApp) fail(err error) {
 	a.postQuit()
 }
 
+// checkSystemTheme 检测系统深浅色变化并异步通知应用回调
+func (a *nativeApp) checkSystemTheme() {
+	dark := systemDark()
+	if dark == a.lastSystemDark {
+		return
+	}
+	a.lastSystemDark = dark
+	if fn := a.options.OnSystemThemeChanged; fn != nil {
+		go func() {
+			defer func() {
+				if v := recover(); v != nil {
+					a.reportError(fmt.Errorf("OnSystemThemeChanged panic: %v", v))
+				}
+			}()
+			fn(dark)
+		}()
+	}
+}
+
 // reportError 异步向应用报告非致命运行错误
 // 入参: err 运行错误
 func (a *nativeApp) reportError(err error) {
@@ -1918,6 +1949,7 @@ func (n *nativeWindow) setup(createCtx context.Context) error {
 		if n.closed.Load() || n.webview == nil || args == nil {
 			return 0
 		}
+		n.markResponsive()
 		uri, err := comString(args, 3)
 		if err != nil || !localURL(uri) {
 			com(args, 8, 1)
@@ -1941,7 +1973,7 @@ func (n *nativeWindow) setup(createCtx context.Context) error {
 		n.pageCtx, n.pageCancel = context.WithCancel(n.ctx)
 		n.calls = newCallQueue(n.pageCtx, n.options.MaxConcurrentCalls, n.options.DirectCalls)
 		n.ready = false
-		n.unresponsive = false
+		n.markResponsive()
 		n.contentCommitted = true
 		return 0
 	})
@@ -1957,20 +1989,18 @@ func (n *nativeWindow) setup(createCtx context.Context) error {
 			kind = -1
 		}
 		err := fmt.Errorf("webview process failed: kind=%d", kind)
-		n.reportError(err)
 		switch kind {
 		case 0, 1:
-			if n.pageCancel != nil {
-				n.pageCancel()
-			}
-			n.failInit(err)
-			n.destroy()
+			n.handleProcessFailed(err)
 		case 2:
+			n.reportError(err)
 			n.unresponsive = true
 			if n.closeRequested {
 				n.closeRequested = false
 				n.destroy()
 			}
+		default:
+			n.reportError(err)
 		}
 		return 0
 	})
@@ -1981,6 +2011,7 @@ func (n *nativeWindow) setup(createCtx context.Context) error {
 		if n.closed.Load() || n.webview == nil || args == nil {
 			return 0
 		}
+		n.markResponsive()
 		com(args, 6, 1)
 		uri, err := comString(args, 3)
 		if err == nil && externalURL(uri) && !localURL(uri) {
@@ -1989,6 +2020,15 @@ func (n *nativeWindow) setup(createCtx context.Context) error {
 		return 0
 	})
 	if err := register(44, 45, popup); err != nil {
+		return err
+	}
+	titleChanged := n.callback("{F5F2B923-953E-4042-9F95-F3A118E1AFD4}", func(_ uintptr, _ *comObject) uintptr {
+		if !n.closed.Load() && n.webview != nil {
+			n.markResponsive()
+		}
+		return 0
+	})
+	if err := register(46, 47, titleChanged); err != nil {
 		return err
 	}
 	msg := n.callback("{57213F19-00E6-49FA-8E07-898EA01ECBD2}", func(_ uintptr, args *comObject) uintptr {
@@ -2011,7 +2051,7 @@ func (n *nativeWindow) setup(createCtx context.Context) error {
 		if json.Unmarshal([]byte(raw), &received) != nil || subtle.ConstantTimeCompare([]byte(received.Token), []byte(n.bridgeToken)) != 1 {
 			return 0
 		}
-		n.unresponsive = false
+		n.markResponsive()
 		message := received.envelope
 		if message.Type == "drop" {
 			n.fileDrop(args)
@@ -2070,6 +2110,7 @@ func (n *nativeWindow) setup(createCtx context.Context) error {
 		if n.closed.Load() || n.webview == nil || args == nil {
 			return 0
 		}
+		n.markResponsive()
 		n.resource(args)
 		return 0
 	})
@@ -2084,6 +2125,7 @@ func (n *nativeWindow) setup(createCtx context.Context) error {
 		if n.closed.Load() || n.webview == nil || args == nil {
 			return 0
 		}
+		n.markResponsive()
 		if n.ctx.Err() != nil {
 			n.destroy()
 			return 0
@@ -2177,7 +2219,8 @@ func (n *nativeWindow) setup(createCtx context.Context) error {
 		return 0
 	})
 	defer releaseCallback(completedObj)
-	script := buildWindowsBridgeScript(n.bridgeToken, n.options.OnDrop != nil)
+	_, maxPending := resolveCallLimits(n.options.MaxConcurrentCalls)
+	script := buildWindowsBridgeScript(n.bridgeToken, n.options.OnDrop != nil, maxPending)
 	return hresult(com(n.webview, 27, uintptr(unsafe.Pointer(wide(script))), completed))
 }
 
@@ -2198,28 +2241,122 @@ func (n *nativeWindow) pixels(value int) int32 {
 	return int32((int64(value)*int64(n.dpi) + 48) / 96)
 }
 
-// requestClose 异步检查窗口关闭条件，保留校验期间的新请求并触发浏览器beforeunload
-func (n *nativeWindow) requestClose() {
-	if n.initializing {
-		n.initializing = false
+// clearCloseProbeTimer 停止并清除无响应心跳探测定时器
+func (n *nativeWindow) clearCloseProbeTimer() {
+	if n.closeProbeTimer != nil {
+		n.closeProbeTimer.Stop()
+		n.closeProbeTimer = nil
+	}
+}
+
+// markResponsive 复位无响应标记，若正在关闭探测则立即恢复正常关闭流程
+func (n *nativeWindow) markResponsive() {
+	n.unresponsive = false
+	if n.closeProbing {
+		n.finishCloseProbe(true)
+	}
+}
+
+// handleProcessFailed 报告进程异常终止，在销毁窗口前先同步完成OnProcessFailed回调且避免主线程重入死锁
+// 入参: err 进程异常错误
+func (n *nativeWindow) handleProcessFailed(err error) {
+	if n.closed.Load() || n.processFailing {
+		return
+	}
+	n.processFailing = true
+	n.clearCloseProbeTimer()
+	n.closeProbing = false
+	n.closeRequested = false
+	if n.pageCancel != nil {
+		n.pageCancel()
+	}
+	n.reportError(err)
+	onProcessFailed := n.options.OnProcessFailed
+	if onProcessFailed == nil {
+		n.failInit(err)
 		n.destroy()
 		return
 	}
-	if n.ctx.Err() != nil || n.webview == nil {
-		n.destroy()
-		return
-	}
-	if n.closing {
-		n.closePending = true
-		return
-	}
-	if n.closeRequested {
-		if n.unresponsive {
-			n.closeRequested = false
+	n.app.closeWG.Add(1)
+	go func() {
+		defer n.app.closeWG.Done()
+		func() {
+			defer func() {
+				if v := recover(); v != nil {
+					n.reportError(fmt.Errorf("OnProcessFailed panic: %v", v))
+				}
+			}()
+			onProcessFailed(err)
+		}()
+		_ = n.enqueue(func() {
+			n.failInit(err)
 			n.destroy()
+		})
+	}()
+}
+
+// finishCloseProbe 结束无响应心跳探测，确认恢复响应时继续正常关闭校验，否则直接销毁窗口
+// 入参: responsive 是否确认恢复响应
+func (n *nativeWindow) finishCloseProbe(responsive bool) {
+	if !n.closeProbing {
+		return
+	}
+	n.closeProbing = false
+	n.clearCloseProbeTimer()
+	if n.closed.Load() {
+		return
+	}
+	if !responsive || n.processFailing || n.webview == nil && n.probeResponsive == nil {
+		n.destroy()
+		return
+	}
+	n.unresponsive = false
+	n.runClosingCheck()
+}
+
+// startCloseProbe 在曾触发无响应时发起限时脚本心跳探测，避免粘滞状态误跳过OnClosing
+func (n *nativeWindow) startCloseProbe() {
+	n.closeProbing = true
+	n.clearCloseProbeTimer()
+	timeout := n.probeTimeout
+	if timeout <= 0 {
+		timeout = closeProbeTimeout
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(timeout, func() {
+		_ = n.enqueue(func() {
+			if n.closeProbeTimer == timer {
+				n.finishCloseProbe(false)
+			}
+		})
+	})
+	n.closeProbeTimer = timer
+	if n.probeResponsive != nil {
+		if err := n.probeResponsive(func(ok bool) {
+			_ = n.enqueue(func() {
+				if n.closeProbeTimer == timer {
+					n.finishCloseProbe(ok)
+				}
+			})
+		}); err != nil {
+			n.finishCloseProbe(false)
 		}
 		return
 	}
+	cb, callback := newScalarCallback("{49511172-CC67-4BCA-9923-137112F4C4CC}", func(hr, _ uintptr) uintptr {
+		if n.closeProbeTimer == timer {
+			n.finishCloseProbe(hresult(hr) == nil)
+		}
+		return 0
+	})
+	defer releaseCallback(cb)
+	if err := hresult(com(n.webview, 29, uintptr(unsafe.Pointer(wide("0"))), callback)); err != nil {
+		n.finishCloseProbe(false)
+	}
+}
+
+// runClosingCheck 异步执行OnClosing回调，允许后触发浏览器beforeunload
+func (n *nativeWindow) runClosingCheck() {
 	n.closing = true
 	go func() {
 		allowed := true
@@ -2247,7 +2384,7 @@ func (n *nativeWindow) requestClose() {
 				}
 				return
 			}
-			if n.webview == nil || n.unresponsive {
+			if n.webview == nil || n.unresponsive || n.processFailing {
 				n.destroy()
 				return
 			}
@@ -2259,6 +2396,8 @@ func (n *nativeWindow) requestClose() {
 				if err := hresult(hr); err != nil {
 					n.reportError(err)
 					n.destroy()
+				} else {
+					n.markResponsive()
 				}
 				return 0
 			})
@@ -2271,6 +2410,38 @@ func (n *nativeWindow) requestClose() {
 			}
 		})
 	}()
+}
+
+// requestClose 异步检查窗口关闭条件，保留校验期间的新请求并在无响应时先执行心跳探测
+func (n *nativeWindow) requestClose() {
+	if n.initializing {
+		n.initializing = false
+		n.destroy()
+		return
+	}
+	if n.ctx.Err() != nil || n.processFailing || n.webview == nil && n.probeResponsive == nil {
+		n.destroy()
+		return
+	}
+	if n.closing {
+		n.closePending = true
+		return
+	}
+	if n.closeProbing {
+		return
+	}
+	if n.closeRequested {
+		if n.unresponsive {
+			n.closeRequested = false
+			n.destroy()
+		}
+		return
+	}
+	if n.unresponsive {
+		n.startCloseProbe()
+		return
+	}
+	n.runClosingCheck()
 }
 
 // adjustRect 根据当前显示器DPI计算窗口边框

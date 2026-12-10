@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 const (
@@ -58,15 +59,6 @@ const (
 	PrintDuplexLongEdge PrintDuplex = "longEdge"
 	// PrintDuplexShortEdge 使用短边翻页双面打印
 	PrintDuplexShortEdge PrintDuplex = "shortEdge"
-)
-
-var (
-	// ErrPrintUnsupported 表示当前运行时没有请求的打印能力
-	ErrPrintUnsupported = errors.New("requested printing capability is unavailable")
-	// ErrPrintBusy 表示当前视图仍在处理另一个直接打印作业
-	ErrPrintBusy = errors.New("another print operation is active")
-	// ErrPrinterNotFound 表示指定的打印机或系统默认打印机不存在
-	ErrPrinterNotFound = errors.New("printer not found")
 )
 
 // PrintDialogKind 定义打印对话框类型
@@ -130,6 +122,104 @@ type PrintMargins struct {
 // PrintResult 表示作业提交结果，Submitted为真不确认实体打印机已出纸
 type PrintResult struct {
 	Submitted bool `json:"submitted"`
+}
+
+// printTracker 跟踪单窗口当前活跃的原生打印作业并支持多方安全等待完成
+type printTracker struct {
+	mu     sync.Mutex
+	active *printToken
+}
+
+// printToken 标识单次原生打印作业的完成令牌，保证仅释放自身对应的占位状态
+type printToken struct {
+	done chan struct{}
+	once sync.Once
+}
+
+var (
+	// ErrPrintUnsupported 表示当前运行时没有请求的打印能力
+	ErrPrintUnsupported = errors.New("requested printing capability is unavailable")
+	// ErrPrintBusy 表示当前视图仍在处理另一个直接打印作业
+	ErrPrintBusy = errors.New("another print operation is active")
+	// ErrPrinterNotFound 表示指定的打印机或系统默认打印机不存在
+	ErrPrinterNotFound = errors.New("printer not found")
+)
+
+// begin 尝试占用当前窗口的打印槽，已有活跃作业时返回false
+// 返回: *printToken 作业令牌, bool 是否占用成功
+func (t *printTracker) begin() (*printToken, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.active != nil {
+		return nil, false
+	}
+	tok := &printToken{done: make(chan struct{})}
+	t.active = tok
+	return tok, true
+}
+
+// end 幂等结束指定令牌对应的打印作业，不误释放后续新建作业
+// 入参: tok 作业令牌
+func (t *printTracker) end(tok *printToken) {
+	if tok == nil {
+		return
+	}
+	tok.once.Do(func() {
+		t.mu.Lock()
+		if t.active == tok {
+			t.active = nil
+		}
+		t.mu.Unlock()
+		close(tok.done)
+	})
+}
+
+// closeAll 在窗口销毁时结束当前残留的打印作业占位并唤醒所有等待方
+func (t *printTracker) closeAll() {
+	t.mu.Lock()
+	tok := t.active
+	t.active = nil
+	t.mu.Unlock()
+	t.end(tok)
+}
+
+// activeNow 查询当前是否存在尚未完成的原生打印作业
+// 返回: bool 是否正在打印
+func (t *printTracker) activeNow() bool {
+	t.mu.Lock()
+	busy := t.active != nil
+	t.mu.Unlock()
+	return busy
+}
+
+// wait 等待当前正在进行的打印作业完成、上下文取消或窗口关闭
+// 入参: ctx 等待上下文, windowDone 窗口关闭信号通道
+// 返回: error 等待错误
+func (t *printTracker) wait(ctx context.Context, windowDone <-chan struct{}) error {
+	t.mu.Lock()
+	tok := t.active
+	t.mu.Unlock()
+	if tok == nil {
+		select {
+		case <-windowDone:
+			return ErrClosed
+		default:
+			return nil
+		}
+	}
+	select {
+	case <-tok.done:
+		select {
+		case <-windowDone:
+			return ErrClosed
+		default:
+			return nil
+		}
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-windowDone:
+		return ErrClosed
+	}
 }
 
 // clonePrintOptions 隔离异步设备操作使用的可选设置，不保留调用方指针
@@ -278,7 +368,7 @@ func (w *Window) ShowPrintDialog(ctx context.Context, kind PrintDialogKind) erro
 }
 
 // Print 直接提交当前顶层文档，设备设置仍受打印机驱动能力约束
-// 返回前内容须保持不变；取消上下文不保证撤回已经提交给系统的作业
+// 返回前内容须保持不变；取消上下文不保证撤回已经提交给系统的作业，可用Printing或WaitPrint感知原生完成状态
 // 入参: ctx 调用上下文, options 设备打印选项
 // 返回: PrintResult 提交结果, error 配置、提交或取消错误
 func (w *Window) Print(ctx context.Context, options PrintOptions) (PrintResult, error) {
@@ -295,4 +385,29 @@ func (w *Window) Print(ctx context.Context, options PrintOptions) (PrintResult, 
 		return PrintResult{}, err
 	}
 	return w.native.print(ctx, clonePrintOptions(options))
+}
+
+// Printing 返回当前窗口是否仍有尚未完成的原生打印作业
+// 返回: bool 是否正在打印
+func (w *Window) Printing() bool {
+	if w == nil || w.native == nil {
+		return false
+	}
+	return w.native.printing()
+}
+
+// WaitPrint 等待当前窗口已启动的原生打印作业真正完成，无活跃作业时立即返回
+// 入参: ctx 等待上下文
+// 返回: error 上下文取消或窗口关闭错误
+func (w *Window) WaitPrint(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if w == nil || w.native == nil {
+		return ErrClosed
+	}
+	return w.native.waitPrint(ctx)
 }

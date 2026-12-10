@@ -23,16 +23,10 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
-)
-
-// 原生打印作业表与GTK打印信号回调地址
-var (
-	linuxPrintOperations       sync.Map
-	linuxPrintFinishedCallback = purego.NewCallback(linuxPrintFinished)
-	linuxPrintFailedCallback   = purego.NewCallback(linuxPrintFailed)
 )
 
 // linuxStandardPaper 描述GTK支持的标准纸张名称与未旋转毫米尺寸
@@ -41,29 +35,38 @@ type linuxStandardPaper struct {
 	width, height float64
 }
 
-// linuxStandardPapers 保存常见ISO、JIS与北美标准纸张规格表
-var linuxStandardPapers = []linuxStandardPaper{
-	{name: "iso_a3", width: 297, height: 420},
-	{name: "iso_a4", width: 210, height: 297},
-	{name: "iso_a5", width: 148, height: 210},
-	{name: "iso_a6", width: 105, height: 148},
-	{name: "iso_b4", width: 250, height: 353},
-	{name: "iso_b5", width: 176, height: 250},
-	{name: "jis_b4", width: 257, height: 364},
-	{name: "jis_b5", width: 182, height: 257},
-	{name: "na_letter", width: 215.9, height: 279.4},
-	{name: "na_legal", width: 215.9, height: 355.6},
-	{name: "na_executive", width: 184.15, height: 266.7},
-	{name: "na_ledger", width: 279.4, height: 431.8},
-}
-
-// linuxPrintOperation 持有底层消费内容期间的打印对象
+// linuxPrintOperation 持有底层消费内容期间的打印对象与取消状态
 type linuxPrintOperation struct {
 	owner            *nativeWindow
+	token            *printToken
+	operation        uintptr
 	result           chan error
 	err              error
 	failed, finished uint64
+	started          bool
+	canceled         atomic.Bool
 }
+
+// 原生打印作业表、标准纸张规格表与GTK打印信号回调地址
+var (
+	linuxPrintOperations       sync.Map
+	linuxPrintFinishedCallback = purego.NewCallback(linuxPrintFinished)
+	linuxPrintFailedCallback   = purego.NewCallback(linuxPrintFailed)
+	linuxStandardPapers        = []linuxStandardPaper{
+		{name: "iso_a3", width: 297, height: 420},
+		{name: "iso_a4", width: 210, height: 297},
+		{name: "iso_a5", width: 148, height: 210},
+		{name: "iso_a6", width: 105, height: 148},
+		{name: "iso_b4", width: 250, height: 353},
+		{name: "iso_b5", width: 176, height: 250},
+		{name: "jis_b4", width: 257, height: 364},
+		{name: "jis_b5", width: 182, height: 257},
+		{name: "na_letter", width: 215.9, height: 279.4},
+		{name: "na_legal", width: 215.9, height: 355.6},
+		{name: "na_executive", width: 184.15, height: 266.7},
+		{name: "na_ledger", width: 279.4, height: 431.8},
+	}
+)
 
 // linuxPrintFailed 保留底层错误，finished随后统一释放原生对象
 // 入参: operation 原生打印对象, failure 底层错误, _ 信号用户数据
@@ -90,7 +93,7 @@ func linuxPrintFinished(operation uintptr, _ uintptr) {
 	linuxEndPrint(operation, nil)
 }
 
-// linuxEndPrint 断开信号并交付一次结果，仅从原生主线程调用
+// linuxEndPrint 断开信号、释放打印占用并交付一次结果，仅从原生主线程调用
 // 入参: operation 原生打印对象, failure 提交或取消错误
 func linuxEndPrint(operation uintptr, failure error) {
 	value, ok := linuxPrintOperations.LoadAndDelete(operation)
@@ -98,9 +101,19 @@ func linuxEndPrint(operation uintptr, failure error) {
 		return
 	}
 	job := value.(*linuxPrintOperation)
-	glib.SignalDisconnect(operation, job.failed)
-	glib.SignalDisconnect(operation, job.finished)
-	glib.Unref(operation)
+	job.operation = 0
+	if job.failed != 0 && glib.SignalDisconnect != nil {
+		glib.SignalDisconnect(operation, job.failed)
+	}
+	if job.finished != 0 && glib.SignalDisconnect != nil {
+		glib.SignalDisconnect(operation, job.finished)
+	}
+	if glib.Unref != nil {
+		glib.Unref(operation)
+	}
+	if job.owner != nil {
+		job.owner.printTrack.end(job.token)
+	}
 	if failure == nil {
 		failure = job.err
 	}
@@ -135,6 +148,32 @@ func linuxPaperSize(paperID string, width, height float64) uintptr {
 	return gtk.PaperNew("guigo-custom", "Custom", width, height, 3)
 }
 
+// tryCancelLinuxPrint 在原生主线程尝试取消仍处于活动态的原生打印作业
+// 入参: job 打印作业记录
+func (n *nativeWindow) tryCancelLinuxPrint(job *linuxPrintOperation) {
+	if job == nil || !job.started || job.operation == 0 {
+		return
+	}
+	op := job.operation
+	value, ok := linuxPrintOperations.Load(op)
+	if !ok || value.(*linuxPrintOperation) != job {
+		return
+	}
+	if webkit.PrintCancel != nil {
+		webkit.PrintCancel(op)
+	}
+}
+
+// cancelPrintJob 标记打印已取消并排队在原生主线程触发取消尝试
+// 入参: job 打印作业记录
+func (n *nativeWindow) cancelPrintJob(job *linuxPrintOperation) {
+	if job == nil {
+		return
+	}
+	job.canceled.Store(true)
+	_ = n.enqueue(func() { n.tryCancelLinuxPrint(job) })
+}
+
 // printCapabilities 返回WebKitGTK支持的通用打印机制
 // 入参: ctx 查询上下文
 // 返回: PrintCapabilities 打印机制能力, error 查询或取消错误
@@ -166,7 +205,26 @@ func (n *nativeWindow) print(ctx context.Context, o PrintOptions) (PrintResult, 
 	return n.runPrint(ctx, o, false)
 }
 
-// runPrint 在GTK线程配置、调起并跟踪一次打印，模态结束时与关闭流程协同退出主循环
+// printing 查询当前窗口是否仍有尚未完成的原生打印作业
+// 返回: bool 是否正在打印
+func (n *nativeWindow) printing() bool {
+	if n.isClosed() {
+		return false
+	}
+	return n.printTrack.activeNow()
+}
+
+// waitPrint 等待当前窗口已启动的原生打印作业真正完成
+// 入参: ctx 等待上下文
+// 返回: error 上下文取消或窗口关闭错误
+func (n *nativeWindow) waitPrint(ctx context.Context) error {
+	if n.isClosed() {
+		return ErrClosed
+	}
+	return n.printTrack.wait(ctx, n.done)
+}
+
+// runPrint 在GTK线程配置、调起并跟踪一次打印，取消时尝试取消原生作业并在完成回调统一清理占用
 // 入参: ctx 调用上下文, o 设备打印选项, dialog 是否显示系统窗口
 // 返回: PrintResult 提交结果, error 配置、提交或取消错误
 func (n *nativeWindow) runPrint(ctx context.Context, o PrintOptions, dialog bool) (PrintResult, error) {
@@ -175,6 +233,10 @@ func (n *nativeWindow) runPrint(ctx context.Context, o PrintOptions, dialog bool
 	}
 	if o.HeadersFooters != nil && *o.HeadersFooters || o.Backgrounds != nil {
 		return PrintResult{}, ErrPrintUnsupported
+	}
+	ranges, err := printPageRanges(o.PageRanges)
+	if err != nil {
+		return PrintResult{}, err
 	}
 	if !dialog && o.PaperID != "" {
 		paper, err := resolveCUPSPaper(ctx, o.Printer, o.PaperID)
@@ -187,25 +249,21 @@ func (n *nativeWindow) runPrint(ctx context.Context, o PrintOptions, dialog bool
 		}
 	}
 	result := make(chan error, 1)
-	err := n.enqueueCleanup(func() {
-		busy := false
-		linuxPrintOperations.Range(func(_, value any) bool {
-			if value.(*linuxPrintOperation).owner == n {
-				busy = true
-				return false
-			}
-			return true
-		})
-		if busy {
-			result <- ErrPrintBusy
-			return
-		}
+	job := &linuxPrintOperation{owner: n, result: result}
+	err = n.enqueueCleanup(func() {
 		if err := ctx.Err(); err != nil {
 			result <- err
 			return
 		}
+		token, ok := n.printTrack.begin()
+		if !ok {
+			result <- ErrPrintBusy
+			return
+		}
+		job.token = token
 		operation := webkit.PrintNew(n.view)
 		if operation == 0 {
+			n.printTrack.end(token)
 			result <- fmt.Errorf("create print operation")
 			return
 		}
@@ -239,13 +297,7 @@ func (n *nativeWindow) runPrint(ctx context.Context, o PrintOptions, dialog bool
 		if o.Duplex != "" {
 			set("duplex", map[PrintDuplex]string{PrintDuplexSimplex: "simplex", PrintDuplexLongEdge: "horizontal", PrintDuplexShortEdge: "vertical"}[o.Duplex])
 		}
-		if o.PageRanges != "" {
-			ranges, err := printPageRanges(o.PageRanges)
-			if err != nil {
-				glib.Unref(operation)
-				result <- err
-				return
-			}
+		if len(ranges) > 0 {
 			set("print-pages", "ranges")
 			gtk.PrintRanges(settings, unsafe.Pointer(&ranges[0]), int32(len(ranges)))
 			runtime.KeepAlive(ranges)
@@ -274,7 +326,7 @@ func (n *nativeWindow) runPrint(ctx context.Context, o PrintOptions, dialog bool
 			}
 			webkit.PrintPageSetup(operation, setup)
 		}
-		job := &linuxPrintOperation{owner: n, result: result}
+		job.operation = operation
 		job.failed = glib.Connect(operation, "failed", linuxPrintFailedCallback, 0, 0, 0)
 		job.finished = glib.Connect(operation, "finished", linuxPrintFinishedCallback, 0, 0, 0)
 		linuxPrintOperations.Store(operation, job)
@@ -297,9 +349,22 @@ func (n *nativeWindow) runPrint(ctx context.Context, o PrintOptions, dialog bool
 			}()
 			if webkit.PrintDialog(operation, n.window) != 0 {
 				linuxEndPrint(operation, ErrCanceled)
+			} else {
+				job.started = true
+				if n.isClosed() {
+					if webkit.PrintCancel != nil {
+						webkit.PrintCancel(operation)
+					}
+				} else if job.canceled.Load() {
+					n.tryCancelLinuxPrint(job)
+				}
 			}
 		} else {
+			job.started = true
 			webkit.PrintRun(operation)
+			if job.canceled.Load() {
+				n.tryCancelLinuxPrint(job)
+			}
 		}
 	}, func() { result <- ErrClosed })
 	if err != nil {
@@ -309,6 +374,7 @@ func (n *nativeWindow) runPrint(ctx context.Context, o PrintOptions, dialog bool
 	case err := <-result:
 		return PrintResult{Submitted: err == nil}, err
 	case <-ctx.Done():
+		n.cancelPrintJob(job)
 		return PrintResult{}, ctx.Err()
 	case <-n.done:
 		return PrintResult{}, ErrClosed

@@ -33,9 +33,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// linuxHeaderTarget 保存GTK线程同步遍历请求头时的目标头映射
-var linuxHeaderTarget http.Header
-
 // linuxInput 持有原生请求流及取消标识
 type linuxInput struct {
 	mu     sync.Mutex
@@ -55,6 +52,19 @@ type linuxWriter struct {
 	pipe    *os.File
 	err     error
 	stop    func() bool
+}
+
+// linuxHeaderTarget 保存GTK线程同步遍历请求头时的目标头映射
+var linuxHeaderTarget http.Header
+
+// writeLinuxBinaryReply 写入二进制调用响应，写入失败时立即完成调用并触发Discard清理未交付资源
+// 入参: w 响应写入器, calls 调用队列, call 当前调用, reply 调用结果
+func writeLinuxBinaryReply(w http.ResponseWriter, calls *callQueue, call *pendingCall, reply envelope) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	if _, err := w.Write(marshalReply(reply)); err != nil {
+		calls.finish(call)
+	}
 }
 
 // stripFragment 移除URL中的片段标识以便与请求地址比较
@@ -206,9 +216,7 @@ func linuxResource(request, data uintptr) {
 				return
 			}
 			reply := calls.run(call, n.options.Bindings, req.Body, size)
-			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("Cache-Control", "no-store")
-			_, _ = w.Write(marshalReply(reply))
+			writeLinuxBinaryReply(w, calls, call, reply)
 			return
 		}
 		if isReservedPath(req.URL.Path) {

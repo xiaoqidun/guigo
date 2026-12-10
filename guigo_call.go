@@ -76,13 +76,21 @@ func PageContext(ctx context.Context) context.Context {
 	return ctx
 }
 
+// resolveCallLimits 计算页面调用并发上限与挂起队列上限
+// 入参: maxConcurrent 期望并发上限，非正值使用默认值
+// 返回: int 并发上限, int 挂起队列上限
+func resolveCallLimits(maxConcurrent int) (int, int) {
+	if maxConcurrent <= 0 {
+		maxConcurrent = max(32, runtime.GOMAXPROCS(0)*2)
+	}
+	return maxConcurrent, max(128, maxConcurrent*4)
+}
+
 // newCallQueue 创建页面调用队列
 // 入参: ctx 页面上下文, maxConcurrent 并发上限，非正值使用默认值, directCalls 跳过并发槽的轻量调用名
 // 返回: *callQueue 调用队列
 func newCallQueue(ctx context.Context, maxConcurrent int, directCalls []string) *callQueue {
-	if maxConcurrent <= 0 {
-		maxConcurrent = max(32, runtime.GOMAXPROCS(0)*2)
-	}
+	maxConcurrent, maxPending := resolveCallLimits(maxConcurrent)
 	var direct map[string]struct{}
 	if len(directCalls) > 0 {
 		direct = make(map[string]struct{}, len(directCalls))
@@ -96,7 +104,7 @@ func newCallQueue(ctx context.Context, maxConcurrent int, directCalls []string) 
 		ctx:        ctx,
 		items:      make(map[string]*pendingCall),
 		slots:      make(chan struct{}, maxConcurrent),
-		maxPending: max(128, maxConcurrent*4),
+		maxPending: maxPending,
 		direct:     direct,
 	}
 }
