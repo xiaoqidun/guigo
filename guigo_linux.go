@@ -28,6 +28,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -1007,8 +1008,8 @@ func linuxLoadedPage(view uintptr, event int32, data uintptr) {
 		n.ready = true
 		events := n.pendingEvents
 		n.pendingEvents = nil
-		for _, raw := range events {
-			n.evaluate(raw)
+		for _, script := range events {
+			n.evaluate(script)
 		}
 	}
 }
@@ -1052,20 +1053,20 @@ func linuxMessage(manager, value, data uintptr) {
 	case "call":
 		call, err := calls.add(message)
 		if err != nil {
-			n.evaluate(string(marshalReply(envelope{Type: "reply", ID: message.ID, Error: err.Error()})))
+			n.evaluate(n.receiveScript(marshalReply(envelope{Type: "reply", ID: message.ID, Error: err.Error()})))
 			return
 		}
 		if message.Binary {
-			n.evaluate(string(marshalReply(envelope{Type: "upload", ID: message.ID})))
+			n.evaluate(n.receiveScript(marshalReply(envelope{Type: "upload", ID: message.ID})))
 			return
 		}
 		generation := n.generation
 		go func() {
 			reply := calls.run(call, n.options.Bindings, nil, 0)
-			encoded := string(marshalReply(reply))
+			script := n.receiveScript(marshalReply(reply))
 			if err := n.enqueue(func() {
 				if !n.isClosed() && generation == n.generation && n.pageCtx.Err() == nil {
-					n.evaluate(encoded)
+					n.evaluate(script)
 				} else {
 					calls.remove(message.ID)
 				}
@@ -1535,24 +1536,43 @@ func (n *nativeWindow) newPage() {
 	n.ready = false
 }
 
-// evaluate 携带接收凭据将消息投递到当前页面
-// 入参: raw JSON消息
-func (n *nativeWindow) evaluate(raw string) {
-	webkit.Evaluate(n.view, "window.__guigoReceive?.("+bridgeScriptQuoted(n.receiveToken)+","+raw+")", -1, 0, 0, 0, 0, 0)
+// receiveScript 构造携带接收凭据的页面消息投递脚本
+// 入参: raw JSON消息字节
+// 返回: string 可执行脚本
+func (n *nativeWindow) receiveScript(raw []byte) string {
+	token := bridgeScriptQuoted(n.receiveToken)
+	var b strings.Builder
+	b.Grow(len(token) + len(raw) + 26)
+	b.WriteString("window.__guigoReceive?.(")
+	b.WriteString(token)
+	b.WriteByte(',')
+	b.Write(raw)
+	b.WriteByte(')')
+	return b.String()
+}
+
+// evaluate 在原生主线程执行已构造的页面消息脚本
+// 入参: script 可执行脚本
+func (n *nativeWindow) evaluate(script string) {
+	webkit.Evaluate(n.view, script, -1, 0, 0, 0, 0, 0)
 }
 
 // emit 在原生线程发送事件并同步等待完成
-// 入参: raw JSON消息
+// 入参: raw JSON消息字节
 // 返回: error 队列上限或关闭错误
-func (n *nativeWindow) emit(raw string) error {
+func (n *nativeWindow) emit(raw []byte) error {
+	if n.isClosed() {
+		return ErrClosed
+	}
+	script := n.receiveScript(raw)
 	return n.invoke(func() error {
 		if !n.ready {
 			if len(n.pendingEvents) >= maxPendingEvents {
 				return errors.New("too many pending events")
 			}
-			n.pendingEvents = append(n.pendingEvents, raw)
+			n.pendingEvents = append(n.pendingEvents, script)
 		} else {
-			n.evaluate(raw)
+			n.evaluate(script)
 		}
 		return nil
 	})

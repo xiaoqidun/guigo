@@ -166,9 +166,9 @@ func (n *nativeWindow) waitPrint(ctx context.Context) error {
 }
 
 // emit 返回平台不支持错误
-// 入参: raw 消息文本
+// 入参: raw 消息字节
 // 返回: error 平台错误
-func (n *nativeWindow) emit(raw string) error {
+func (n *nativeWindow) emit(raw []byte) error {
 	return ErrUnsupportedPlatform
 }
 

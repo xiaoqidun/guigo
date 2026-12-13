@@ -687,7 +687,7 @@ func (w *Window) Emit(name string, value any) error {
 	if err != nil {
 		return err
 	}
-	return w.native.emit(string(b))
+	return w.native.emit(b)
 }
 
 // Close 请求关闭窗口，OnClosing和页面beforeunload可以取消此次请求

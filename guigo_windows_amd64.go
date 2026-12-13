@@ -29,6 +29,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -204,7 +205,7 @@ type nativeWindow struct {
 	pageCtx          context.Context
 	pageCancel       context.CancelFunc
 	calls            *callQueue
-	pendingEvents    []string
+	pendingEvents    [][]uint16
 	resources        map[*comObject]resourceRequest
 	temporary        temporaryDirectory
 	initializing     bool
@@ -258,12 +259,35 @@ var (
 	callbackRoots sync.Map
 )
 
+// wideSlice 过滤空字符并将字符串编码为以零结尾的UTF16切片
+// 入参: s 字符串
+// 返回: []uint16 以零结尾的UTF16切片
+func wideSlice(s string) []uint16 {
+	if strings.IndexByte(s, 0) >= 0 {
+		s = strings.ReplaceAll(s, "\x00", "")
+	}
+	a := make([]uint16, 0, len(s)+1)
+	for _, r := range s {
+		a = utf16.AppendRune(a, r)
+	}
+	return append(a, 0)
+}
+
+// wideBytes 过滤空字节并将字节切片编码为以零结尾的UTF16切片
+// 入参: b 字节切片
+// 返回: []uint16 以零结尾的UTF16切片
+func wideBytes(b []byte) []uint16 {
+	if len(b) == 0 {
+		return []uint16{0}
+	}
+	return wideSlice(unsafe.String(&b[0], len(b)))
+}
+
 // wide 过滤空字符并将字符串编码为UTF16指针
 // 入参: s 字符串
 // 返回: *uint16 UTF16字符串
 func wide(s string) *uint16 {
-	p, _ := syscall.UTF16PtrFromString(strings.ReplaceAll(s, "\x00", ""))
-	return p
+	return &wideSlice(s)[0]
 }
 
 // com 调用COM虚函数
@@ -1781,10 +1805,23 @@ func (n *nativeWindow) close() error {
 	return n.enqueue(func() { user32.NewProc("PostMessageW").Call(n.hwnd, 0x10, 0, 0) })
 }
 
+// postWebMessage 在STA线程向WebView投递已编码的UTF16 JSON消息
+// 入参: msg 以零结尾的UTF16消息切片
+// 返回: error COM调用错误
+func (n *nativeWindow) postWebMessage(msg []uint16) error {
+	hr := com(n.webview, 32, uintptr(unsafe.Pointer(&msg[0])))
+	runtime.KeepAlive(msg)
+	return hresult(hr)
+}
+
 // emit 投递JSON消息
-// 入参: raw 消息文本
+// 入参: raw 消息字节
 // 返回: error 队列上限或投递错误
-func (n *nativeWindow) emit(raw string) error {
+func (n *nativeWindow) emit(raw []byte) error {
+	if n.isClosed() {
+		return ErrClosed
+	}
+	msgUTF16 := wideBytes(raw)
 	return n.invoke(func() error {
 		if n.webview == nil {
 			return errors.New("webview not ready")
@@ -1793,10 +1830,10 @@ func (n *nativeWindow) emit(raw string) error {
 			if len(n.pendingEvents) >= maxPendingEvents {
 				return errors.New("too many pending events")
 			}
-			n.pendingEvents = append(n.pendingEvents, raw)
+			n.pendingEvents = append(n.pendingEvents, msgUTF16)
 			return nil
 		}
-		return hresult(com(n.webview, 32, uintptr(unsafe.Pointer(wide(raw)))))
+		return n.postWebMessage(msgUTF16)
 	})
 }
 
@@ -1804,8 +1841,13 @@ func (n *nativeWindow) emit(raw string) error {
 // 入参: title 窗口标题
 // 返回: error 设置错误
 func (n *nativeWindow) setTitle(title string) error {
+	if n.isClosed() {
+		return ErrClosed
+	}
+	titleUTF16 := wideSlice(title)
 	return n.invoke(func() error {
-		r, _, e := user32.NewProc("SetWindowTextW").Call(n.hwnd, uintptr(unsafe.Pointer(wide(title))))
+		r, _, e := user32.NewProc("SetWindowTextW").Call(n.hwnd, uintptr(unsafe.Pointer(&titleUTF16[0])))
+		runtime.KeepAlive(titleUTF16)
 		if r == 0 {
 			return e
 		}
@@ -2074,23 +2116,21 @@ func (n *nativeWindow) setup(createCtx context.Context) error {
 		}
 		call, err := calls.add(message)
 		if err != nil {
-			b := marshalReply(envelope{ID: message.ID, Type: "reply", Error: err.Error()})
-			com(n.webview, 32, uintptr(unsafe.Pointer(wide(string(b)))))
+			_ = n.postWebMessage(wideBytes(marshalReply(envelope{ID: message.ID, Type: "reply", Error: err.Error()})))
 			return 0
 		}
 		if message.Binary {
-			b := marshalReply(envelope{ID: message.ID, Type: "upload"})
-			if hresult(com(n.webview, 32, uintptr(unsafe.Pointer(wide(string(b)))))) != nil {
+			if n.postWebMessage(wideBytes(marshalReply(envelope{ID: message.ID, Type: "upload"}))) != nil {
 				calls.remove(message.ID)
 			}
 			return 0
 		}
 		go func() {
 			reply := calls.run(call, n.options.Bindings, nil, 0)
-			b := marshalReply(reply)
+			msgUTF16 := wideBytes(marshalReply(reply))
 			err := n.enqueue(func() {
 				if !n.closed.Load() && n.webview != nil && generation == n.generation {
-					if hresult(com(n.webview, 32, uintptr(unsafe.Pointer(wide(string(b)))))) != nil {
+					if n.postWebMessage(msgUTF16) != nil {
 						calls.remove(message.ID)
 					}
 				} else {
@@ -2168,7 +2208,7 @@ func (n *nativeWindow) setup(createCtx context.Context) error {
 		if !n.ready {
 			n.ready = true
 			for _, event := range n.pendingEvents {
-				com(n.webview, 32, uintptr(unsafe.Pointer(wide(event))))
+				_ = n.postWebMessage(event)
 			}
 			n.pendingEvents = nil
 		}
