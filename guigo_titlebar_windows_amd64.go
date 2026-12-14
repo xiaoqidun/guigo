@@ -151,26 +151,22 @@ func titleBarChildProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 }
 
 // initializeTitleBarZoom 禁止内容标题栏模式的浏览器缩放和捏合缩放，保持网页与原生按钮对齐
+// 入参: settings 当前WebView2设置接口
 // 返回: error WebView接口或缩放设置错误
-func (n *nativeWindow) initializeTitleBarZoom() error {
+func (n *nativeWindow) initializeTitleBarZoom(settings *comObject) error {
 	if n.options.TitleBar != TitleBarContent {
 		return nil
 	}
-	var settings *comObject
-	if err := hresult(com(n.webview, 3, uintptr(unsafe.Pointer(&settings)))); err != nil {
-		return err
-	}
-	defer release(settings)
-	if err := hresult(com(settings, 18, 0)); err != nil {
+	if err := hresult(com1(settings, 18, 0)); err != nil {
 		return err
 	}
 	iid := guid("{183E7052-1D03-43A0-AB99-98E043B66B39}")
 	var settings5 *comObject
-	if err := hresult(com(settings, 0, uintptr(unsafe.Pointer(&iid)), uintptr(unsafe.Pointer(&settings5)))); err != nil {
+	if err := hresult(com2(settings, 0, uintptr(unsafe.Pointer(&iid)), uintptr(unsafe.Pointer(&settings5)))); err != nil {
 		return err
 	}
 	defer release(settings5)
-	return hresult(com(settings5, 30, 0))
+	return hresult(com1(settings5, 30, 0))
 }
 
 // titleBarInfo 在宿主线程查询标题栏布局

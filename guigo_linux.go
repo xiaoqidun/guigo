@@ -36,12 +36,13 @@ import (
 	"github.com/ebitengine/purego"
 )
 
-// 内部资源来源、外网拦截规则、页面未就绪时的待发事件上限与关闭状态检查间隔毫秒数
+// 内部资源来源、外网拦截规则、桌面快捷键抑制脚本、待发事件上限与关闭状态检查间隔毫秒数
 const (
-	resourceOrigin          = "guigo://localhost"
-	linuxBlockExternalRules = `[{"trigger":{"url-filter":"^http://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^https://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^ws://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^wss://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^ftp://"},"action":{"type":"block"}}]`
-	maxPendingEvents        = 1024
-	linuxCloseTimeoutMS     = 1500
+	resourceOrigin             = "guigo://localhost"
+	linuxBlockExternalRules    = `[{"trigger":{"url-filter":"^http://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^https://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^ws://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^wss://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^ftp://"},"action":{"type":"block"}}]`
+	linuxDesktopShortcutScript = `window.addEventListener("keydown",event=>{if(event.defaultPrevented||event.isComposing)return;const key=event.key.toLowerCase();if(key==="f5"||(event.ctrlKey||event.metaKey)&&!event.altKey&&key==="r"||event.altKey&&!event.ctrlKey&&!event.metaKey&&(key==="arrowleft"||key==="arrowright"))event.preventDefault();});`
+	maxPendingEvents           = 1024
+	linuxCloseTimeoutMS        = 1500
 )
 
 // linuxWebSession 保存按数据目录引用计数共享的WebKit上下文与网络会话
@@ -180,6 +181,7 @@ var (
 	linuxCallbacks = struct {
 		tick, closing, closed, loaded, message, scheme, headers, policy, failed, dialog, drop, loadFailed, startup uintptr
 		titleChanged, titlePosition, dragPosition, filterSaved, dialogShutdown, responsive, closeTimeout           uintptr
+		contextMenu                                                                                                uintptr
 	}{}
 )
 
@@ -205,6 +207,7 @@ func init() {
 	linuxCallbacks.dialogShutdown = purego.NewCallback(linuxDialogShutdownTimeout)
 	linuxCallbacks.responsive = purego.NewCallback(linuxResponsiveChanged)
 	linuxCallbacks.closeTimeout = purego.NewCallback(linuxCloseTimeout)
+	linuxCallbacks.contextMenu = purego.NewCallback(linuxContextMenu)
 }
 
 // supportsWindowMaterial 查询当前平台是否提供指定窗口材质
@@ -587,6 +590,11 @@ func (n *nativeWindow) setup(dir string) error {
 	script := webkit.ScriptNew(linuxBridgeScript(n.bridgeToken, n.receiveToken, maxPending), 1, 0, 0, 0)
 	webkit.AddScript(n.manager, script)
 	webkit.ScriptUnref(script)
+	if !n.options.DevTools {
+		shortcutScript := webkit.ScriptNew(linuxDesktopShortcutScript, 0, 0, 0, 0)
+		webkit.AddScript(n.manager, shortcutScript)
+		webkit.ScriptUnref(shortcutScript)
+	}
 	n.filterStore = webkit.FilterStoreNew(filepath.Join(dir, "filters"))
 	if n.filterStore != 0 {
 		rules := []byte(linuxBlockExternalRules)
@@ -607,6 +615,7 @@ func (n *nativeWindow) setup(dir string) error {
 		return errors.New("create WebKitGTK view")
 	}
 	glib.Sink(n.view)
+	n.configureViewSettings()
 	n.window = gtk.WindowNew()
 	glib.Ref(n.window)
 	gtk.Title(n.window, n.options.Title)
@@ -640,6 +649,9 @@ func (n *nativeWindow) setup(dir string) error {
 	glib.Connect(n.view, "decide-policy", linuxCallbacks.policy, 0, 0, 0)
 	glib.Connect(n.view, "web-process-terminated", linuxCallbacks.failed, 0, 0, 0)
 	glib.Connect(n.view, "notify::is-web-process-responsive", linuxCallbacks.responsive, 0, 0, 0)
+	if !n.options.DevTools {
+		glib.Connect(n.view, "context-menu", linuxCallbacks.contextMenu, 0, 0, 0)
+	}
 	if n.options.OnDrop != nil {
 		target := gtk.DropNew(gtk.DropType(), 1)
 		n.dropTarget = target
@@ -1271,6 +1283,83 @@ func linuxProcessFailed(view uintptr, reason int32, data uintptr) {
 		if n := a.windowsByView[view]; n != nil {
 			n.handleProcessFailed(fmt.Errorf("WebKit web process terminated: %d", reason))
 		}
+	}
+}
+
+// configureViewSettings 配置WebKitGTK桌面应用设置，关闭滑动导航并按选项控制开发者工具
+func (n *nativeWindow) configureViewSettings() {
+	settings := webkit.ViewSettings(n.view)
+	if settings == 0 {
+		return
+	}
+	webkit.SetDevTools(settings, linuxBool(n.options.DevTools))
+	if webkit.SetSwipeNav != nil {
+		webkit.SetSwipeNav(settings, 0)
+	}
+}
+
+// linuxContextMenu 过滤WebKitGTK右键菜单，非编辑与非选区直接拦截，编辑区仅留纯文本操作项
+// 入参: view 浏览器对象, menu 原生右键菜单, hitTest 命中测试结果, data 用户数据
+// 返回: uintptr 非零表示阻止弹出默认菜单
+func linuxContextMenu(view, menu, hitTest, data uintptr) uintptr {
+	a := activeApp.Load()
+	if a == nil {
+		return 0
+	}
+	n := a.windowsByView[view]
+	if n == nil || n.options.DevTools {
+		return 0
+	}
+	if menu == 0 || hitTest == 0 {
+		return 1
+	}
+	editable := webkit.HitEditable(hitTest) != 0
+	selection := webkit.HitSelection(hitTest) != 0
+	if !editable && !selection {
+		return 1
+	}
+	count := webkit.MenuCount(menu)
+	if count == 0 {
+		return 1
+	}
+	items := make([]uintptr, count)
+	entries := make([]contextMenuEntry, count)
+	for i := uint32(0); i < count; i++ {
+		item := webkit.MenuItemAt(menu, i)
+		items[i] = item
+		if item == 0 {
+			continue
+		}
+		if webkit.MenuItemSeparator(item) != 0 {
+			entries[i].separator = true
+		} else {
+			entries[i].keep = allowLinuxContextMenuAction(webkit.MenuItemAction(item), editable)
+		}
+	}
+	keep, commands := contextMenuRetention(entries)
+	if commands == 0 {
+		return 1
+	}
+	for i := int(count) - 1; i >= 0; i-- {
+		if !keep[i] && items[i] != 0 {
+			webkit.MenuRemove(menu, items[i])
+		}
+	}
+	return 0
+}
+
+// allowLinuxContextMenuAction 判断WebKitGTK右键动作是否属于允许保留的编辑命令
+// 入参: action WebKitContextMenuAction枚举值, editable 目标是否可编辑
+// 返回: bool 是否允许保留
+func allowLinuxContextMenuAction(action int32, editable bool) bool {
+	if !editable {
+		return action == 14
+	}
+	switch action {
+	case 14, 15, 16, 17, 18, 19, 20, 44, 45:
+		return true
+	default:
+		return false
 	}
 }
 

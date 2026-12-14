@@ -152,6 +152,7 @@ type AppOptions struct {
 // Width/Height零值默认1024x768，Min/Max零值不限，FixedSize生效时忽略Maximized
 // Handler非空时忽略FS，ResourceHandler返回nil, nil时回退到Handler或FS
 // MaxConcurrentCalls限制页面调用并发上限，非正值默认max(32,GOMAXPROCS*2)；DirectCalls指定不占并发槽的轻量调用名
+// DevTools为假时按桌面应用关闭开发者工具、浏览器状态条、滑动导航、浏览器快捷键并仅保留编辑区右键菜单
 // OnProcessFailed在浏览器或渲染进程异常终止导致窗口销毁前触发，允许宿主记录或提示后再销毁窗口
 type WindowOptions struct {
 	Title              string
@@ -170,6 +171,7 @@ type WindowOptions struct {
 	Center             bool
 	Maximized          bool
 	Hidden             bool
+	DevTools           bool
 	UserDataDir        string
 	LibraryPath        string
 	EntryPath          string
@@ -243,6 +245,12 @@ type envelope struct {
 type jsonBuffer struct {
 	buf bytes.Buffer
 	enc *json.Encoder
+}
+
+// contextMenuEntry 描述待过滤原生右键菜单项的保留标记与分隔符属性
+type contextMenuEntry struct {
+	keep      bool
+	separator bool
 }
 
 // SupportsWindowMaterial 查询当前平台是否提供指定窗口材质，空值视为WindowSolid
@@ -735,6 +743,33 @@ func resolveUserDataDir(windowDir, appDir, appID string) (string, error) {
 		return DefaultUserDataDir(appID)
 	}
 	return filepath.Abs(dir)
+}
+
+// contextMenuRetention 计算桌面应用过滤后应保留的原生右键菜单项掩码，自动去除首尾及连续分隔符
+// 入参: entries 原菜单项的命令保留标记与分隔符属性
+// 返回: []bool 各位置保留掩码, int 保留的命令项总数
+func contextMenuRetention(entries []contextMenuEntry) ([]bool, int) {
+	keep := make([]bool, len(entries))
+	commands := 0
+	pendingSep := -1
+	for i, entry := range entries {
+		if entry.separator {
+			if commands > 0 && pendingSep < 0 {
+				pendingSep = i
+			}
+			continue
+		}
+		if !entry.keep {
+			continue
+		}
+		if pendingSep >= 0 {
+			keep[pendingSep] = true
+			pendingSep = -1
+		}
+		keep[i] = true
+		commands++
+	}
+	return keep, commands
 }
 
 // Error 返回错误说明，nil接收者安全返回空字符串

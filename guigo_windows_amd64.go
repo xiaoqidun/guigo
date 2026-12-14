@@ -275,6 +275,8 @@ type nativeWindow struct {
 	envEntry         *windowsEnv
 	controller       *comObject
 	webview          *comObject
+	contextMenuView  *comObject
+	contextMenuToken int64
 	titleMenuPending atomic.Bool
 	printTrack       printTracker
 	callbacks        []*comCallback
@@ -1397,6 +1399,12 @@ func (n *nativeWindow) destroy() {
 		}
 	}
 	n.eventTokens = nil
+	if n.contextMenuView != nil {
+		com1(n.contextMenuView, 101, uintptr(n.contextMenuToken))
+		release(n.contextMenuView)
+		n.contextMenuView = nil
+		n.contextMenuToken = 0
+	}
 	if n.controller != nil {
 		com(n.controller, 24)
 	}
@@ -2213,11 +2221,148 @@ func (n *nativeWindow) resize() {
 	n.scheduleTitleBarChange()
 }
 
+// initializeSettings 配置WebView2桌面应用设置，关闭浏览器状态条、滑动导航、标题栏缩放及非调试态开发与菜单入口
+// 返回: error WebView2设置错误
+func (n *nativeWindow) initializeSettings() error {
+	var settings *comObject
+	if err := hresult(com1(n.webview, 3, uintptr(unsafe.Pointer(&settings)))); err != nil {
+		return err
+	}
+	defer release(settings)
+	if err := hresult(com1(settings, 10, 0)); err != nil {
+		return err
+	}
+	devTools := uintptr(0)
+	if n.options.DevTools {
+		devTools = 1
+	}
+	if err := hresult(com1(settings, 12, devTools)); err != nil {
+		return err
+	}
+	iid3 := guid("{FDB5AB74-AF33-4854-84F0-0A631DEB5EBA}")
+	var settings3 *comObject
+	if hresult(com2(settings, 0, uintptr(unsafe.Pointer(&iid3)), uintptr(unsafe.Pointer(&settings3)))) == nil {
+		com1(settings3, 24, devTools)
+		release(settings3)
+	}
+	iid6 := guid("{11CB3ACD-9BC8-43B8-83BF-F40753714F87}")
+	var settings6 *comObject
+	if hresult(com2(settings, 0, uintptr(unsafe.Pointer(&iid6)), uintptr(unsafe.Pointer(&settings6)))) == nil {
+		com1(settings6, 32, 0)
+		release(settings6)
+	}
+	if err := n.initializeTitleBarZoom(settings); err != nil {
+		return err
+	}
+	if !n.options.DevTools {
+		return n.initializeContextMenu(settings)
+	}
+	return nil
+}
+
+// initializeContextMenu 注册桌面右键菜单过滤器，运行时不支持扩展接口时回退禁用默认菜单
+// 入参: settings 当前WebView2设置接口
+// 返回: error 接口设置错误
+func (n *nativeWindow) initializeContextMenu(settings *comObject) error {
+	iid := guid("{0BE78E56-C193-4051-B943-23B460C08BDB}")
+	var view11 *comObject
+	if hresult(com2(n.webview, 0, uintptr(unsafe.Pointer(&iid)), uintptr(unsafe.Pointer(&view11)))) != nil {
+		return hresult(com1(settings, 14, 0))
+	}
+	handler := n.callback("{04D3FE1D-AB87-42FB-A898-DA241D35B63C}", func(_ uintptr, args *comObject) uintptr {
+		if n.closed.Load() || n.webview == nil || args == nil {
+			return 0
+		}
+		n.markResponsive()
+		n.filterContextMenu(args)
+		return 0
+	})
+	var token int64
+	if hresult(com2(view11, 100, handler, uintptr(unsafe.Pointer(&token)))) != nil {
+		release(view11)
+		return hresult(com1(settings, 14, 0))
+	}
+	n.contextMenuView = view11
+	n.contextMenuToken = token
+	return nil
+}
+
+// filterContextMenu 按桌面应用策略过滤WebView2右键菜单，非编辑与非选区直接拦截，编辑区仅留纯文本操作项
+// 入参: args 右键菜单事件参数接口
+func (n *nativeWindow) filterContextMenu(args *comObject) {
+	var target *comObject
+	if hresult(com1(args, 4, uintptr(unsafe.Pointer(&target)))) != nil {
+		com1(args, 8, 1)
+		return
+	}
+	defer release(target)
+	var kind, editable, hasSelection int32
+	com1(target, 3, uintptr(unsafe.Pointer(&kind)))
+	com1(target, 4, uintptr(unsafe.Pointer(&editable)))
+	com1(target, 14, uintptr(unsafe.Pointer(&hasSelection)))
+	isEditable := editable != 0
+	isSelection := hasSelection != 0 || kind == 2
+	if !isEditable && !isSelection {
+		com1(args, 8, 1)
+		return
+	}
+	var items *comObject
+	if hresult(com1(args, 3, uintptr(unsafe.Pointer(&items)))) != nil {
+		com1(args, 8, 1)
+		return
+	}
+	defer release(items)
+	var count uint32
+	if hresult(com1(items, 3, uintptr(unsafe.Pointer(&count)))) != nil || count == 0 {
+		com1(args, 8, 1)
+		return
+	}
+	entries := make([]contextMenuEntry, count)
+	for i := uint32(0); i < count; i++ {
+		var item *comObject
+		if hresult(com2(items, 4, uintptr(i), uintptr(unsafe.Pointer(&item)))) != nil {
+			continue
+		}
+		var itemKind int32
+		if hresult(com1(item, 8, uintptr(unsafe.Pointer(&itemKind)))) == nil && itemKind == 3 {
+			entries[i].separator = true
+		} else if name, err := comString(item, 3); err == nil {
+			entries[i].keep = allowWindowsContextMenuItem(name, isEditable)
+		}
+		release(item)
+	}
+	keep, commands := contextMenuRetention(entries)
+	if commands == 0 {
+		com1(args, 8, 1)
+		return
+	}
+	for i := int(count) - 1; i >= 0; i-- {
+		if !keep[i] {
+			com1(items, 5, uintptr(i))
+		}
+	}
+}
+
+// allowWindowsContextMenuItem 判断WebView2内置右键菜单项是否属于允许保留的编辑命令
+// 入参: name 菜单项英文标识, editable 目标是否可编辑
+// 返回: bool 是否允许保留
+func allowWindowsContextMenuItem(name string, editable bool) bool {
+	if !editable {
+		return name == "copy"
+	}
+	switch name {
+	case "undo", "redo", "cut", "copy", "paste", "pasteAndMatchStyle", "delete", "selectAll", "emoji":
+		return true
+	default:
+		return false
+	}
+}
+
 // setup 注册资源与桥接并保存事件令牌，等待注入完成后交付句柄并开始导航
 // 入参: createCtx 窗口创建上下文
 // 返回: error 初始化错误
 func (n *nativeWindow) setup(createCtx context.Context) error {
-	if err := n.initializeTitleBarZoom(); err != nil {
+	if err := n.initializeSettings(); err != nil {
 		return err
 	}
 	if err := n.initializeWindowMaterial(); err != nil {

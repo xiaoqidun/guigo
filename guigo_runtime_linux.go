@@ -234,6 +234,16 @@ type webkitAPI struct {
 	ActionFrameName   func(uintptr) *byte                                                       `symbol:"webkit_navigation_action_get_frame_name"`
 	NavigationURI     func(uintptr) string                                                      `symbol:"webkit_uri_request_get_uri"`
 	PolicyIgnore      func(uintptr)                                                             `symbol:"webkit_policy_decision_ignore"`
+	ViewSettings      func(uintptr) uintptr                                                     `symbol:"webkit_web_view_get_settings"`
+	SetDevTools       func(uintptr, int32)                                                      `symbol:"webkit_settings_set_enable_developer_extras"`
+	SetSwipeNav       func(uintptr, int32)                                                      `symbol:"webkit_settings_set_enable_back_forward_navigation_gestures" optional:"true"`
+	MenuCount         func(uintptr) uint32                                                      `symbol:"webkit_context_menu_get_n_items"`
+	MenuItemAt        func(uintptr, uint32) uintptr                                             `symbol:"webkit_context_menu_get_item_at_position"`
+	MenuRemove        func(uintptr, uintptr)                                                    `symbol:"webkit_context_menu_remove"`
+	MenuItemAction    func(uintptr) int32                                                       `symbol:"webkit_context_menu_item_get_stock_action"`
+	MenuItemSeparator func(uintptr) int32                                                       `symbol:"webkit_context_menu_item_is_separator"`
+	HitEditable       func(uintptr) int32                                                       `symbol:"webkit_hit_test_result_context_is_editable"`
+	HitSelection      func(uintptr) int32                                                       `symbol:"webkit_hit_test_result_context_is_selection"`
 }
 
 // Linux三层按需动态库入口、加载状态与默认浏览器启动入口
