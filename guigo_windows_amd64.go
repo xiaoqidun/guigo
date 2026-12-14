@@ -50,6 +50,7 @@ var (
 	user32                            = windows.NewLazySystemDLL("user32.dll")
 	ole32                             = windows.NewLazySystemDLL("ole32.dll")
 	shell32                           = windows.NewLazySystemDLL("shell32.dll")
+	shlwapi                           = windows.NewLazySystemDLL("shlwapi.dll")
 	kernel32                          = windows.NewLazySystemDLL("kernel32.dll")
 	procGetMessageW                   = user32.NewProc("GetMessageW")
 	procPeekMessageW                  = user32.NewProc("PeekMessageW")
@@ -93,6 +94,7 @@ var (
 	procDragFinish                    = shell32.NewProc("DragFinish")
 	procShellExecuteW                 = shell32.NewProc("ShellExecuteW")
 	procSHGetPropertyStoreForWindow   = shell32.NewProc("SHGetPropertyStoreForWindow")
+	procSHCreateMemStream             = shlwapi.NewProc("SHCreateMemStream")
 	procGetStockObject                = gdi32.NewProc("GetStockObject")
 	procDwmGetWindowAttribute         = dwmapi.NewProc("DwmGetWindowAttribute")
 	wideBufferPool                    = sync.Pool{
@@ -929,6 +931,212 @@ func hostWindowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 	return r
 }
 
+// waitBrowserExit 在清理阶段继续处理消息并限时等待浏览器进程退出，保留期间到达的WM_QUIT
+// 入参: process 浏览器进程句柄
+func waitBrowserExit(process uintptr) {
+	sawQuit := false
+	var quitCode uintptr
+	defer func() {
+		if sawQuit {
+			procPostQuitMessage.Call(quitCode)
+		}
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return
+		}
+		timeout := uint32(remaining / time.Millisecond)
+		if timeout == 0 {
+			timeout = 1
+		}
+		status, _, _ := procMsgWaitForMultipleObjects.Call(1, uintptr(unsafe.Pointer(&process)), 0, uintptr(timeout), 0x4ff)
+		if status == 0 || status == 0x102 || status == 0xffffffff {
+			return
+		}
+		var msg message
+		for {
+			ok, _, _ := procPeekMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0, 1)
+			if ok == 0 {
+				break
+			}
+			if msg.Message == 0x12 {
+				sawQuit = true
+				quitCode = msg.WParam
+			} else {
+				procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
+				procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
+			}
+		}
+	}
+}
+
+// centerPosition 计算工作区内的可见窗口位置，保留负坐标显示器原点
+// 入参: bounds 可见边框, work 显示器工作区
+// 返回: point 窗口左上角坐标
+func centerPosition(bounds, work rect) point {
+	return point{
+		X: work.Left + max(0, (work.Right-work.Left-(bounds.Right-bounds.Left))/2),
+		Y: work.Top + max(0, (work.Bottom-work.Top-(bounds.Bottom-bounds.Top))/2),
+	}
+}
+
+// windowProc 按窗口句柄路由并处理Win32消息
+// 入参: hwnd 窗口句柄, msg 消息类型, wparam 消息参数, lparam 消息参数
+// 返回: uintptr 消息处理结果
+func windowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
+	a := activeApp.Load()
+	var n *nativeWindow
+	if a != nil {
+		n = a.windows[hwnd]
+	}
+	if n != nil {
+		if result, handled := n.titleBarProc(hwnd, msg, wparam, lparam); handled {
+			return result
+		}
+		switch msg {
+		case 0x14:
+			if n.options.WindowMaterial != WindowSolid {
+				var bounds rect
+				procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&bounds)))
+				brush, _, _ := procGetStockObject.Call(4)
+				procFillRect.Call(wparam, uintptr(unsafe.Pointer(&bounds)), brush)
+				return 1
+			}
+		case 5:
+			n.resize()
+			return 0
+		case 3:
+			if n.controller != nil {
+				com(n.controller, 23)
+			}
+		case 6:
+			if wparam&0xffff != 0 && a.options.Instance != nil {
+				if entry, ok := a.options.Instance.listener.(*windowInstance); ok {
+					entry.recordActivation(hwnd)
+				}
+			}
+		case 0x10:
+			n.requestClose()
+			return 0
+		case 0x2e0:
+			dpi := uint32(wparam & 0xffff)
+			if dpi == 0 {
+				dpi = uint32(wparam >> 16)
+			}
+			if dpi != 0 {
+				n.dpi = dpi
+			}
+			if lparam != 0 {
+				r := *(**rect)(unsafe.Pointer(&lparam))
+				procSetWindowPos.Call(hwnd, 0, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), 0x14)
+			}
+			if err := n.updateIcons(); err != nil {
+				n.reportError(err)
+			}
+			n.resize()
+			return 0
+		case 0x24:
+			if lparam == 0 {
+				return 0
+			}
+			info := *(**[5]point)(unsafe.Pointer(&lparam))
+			o := n.options
+			minw, minh, maxw, maxh := o.MinWidth, o.MinHeight, o.MaxWidth, o.MaxHeight
+			if o.FixedSize {
+				minw = o.Width
+				maxw = o.Width
+				minh = o.Height
+				maxh = o.Height
+			}
+			r := rect{}
+			if err := n.adjustRect(&r); err != nil {
+				n.reportError(err)
+				return 0
+			}
+			dx, dy := r.Right-r.Left, r.Bottom-r.Top
+			if minw > 0 {
+				info[3].X = n.pixels(minw) + dx
+			}
+			if minh > 0 {
+				info[3].Y = n.pixels(minh) + dy
+			}
+			if maxw > 0 {
+				info[4].X = n.pixels(maxw) + dx
+				if info[1].X > info[4].X {
+					info[1].X = info[4].X
+				}
+			}
+			if maxh > 0 {
+				info[4].Y = n.pixels(maxh) + dy
+				if info[1].Y > info[4].Y {
+					info[1].Y = info[4].Y
+				}
+			}
+			return 0
+		case 0x233:
+			count, _, _ := procDragQueryFileW.Call(wparam, 0xffffffff, 0, 0)
+			if count == 0 || n.options.OnDrop == nil {
+				procDragFinish.Call(wparam)
+				return 0
+			}
+			paths := make([]string, 0, count)
+			for i := uintptr(0); i < count; i++ {
+				size, _, _ := procDragQueryFileW.Call(wparam, i, 0, 0)
+				if size == 0 {
+					continue
+				}
+				b := make([]uint16, size+1)
+				procDragQueryFileW.Call(wparam, i, uintptr(unsafe.Pointer(&b[0])), size+1)
+				if path := syscall.UTF16ToString(b); path != "" {
+					paths = append(paths, path)
+				}
+			}
+			procDragFinish.Call(wparam)
+			if len(paths) > 0 {
+				go func() {
+					defer func() {
+						if v := recover(); v != nil {
+							n.reportError(fmt.Errorf("OnDrop panic: %v", v))
+						}
+					}()
+					n.options.OnDrop(paths)
+				}()
+			}
+			return 0
+		}
+	}
+	r, _, _ := procDefWindowProcW.Call(hwnd, msg, wparam, lparam)
+	return r
+}
+
+// openURL 调用系统浏览器并返回ShellExecute失败信息
+// 入参: raw 外部地址
+// 返回: error 打开错误
+func openURL(raw string) error {
+	result, _, _ := procShellExecuteW.Call(0, uintptr(unsafe.Pointer(wide("open"))), uintptr(unsafe.Pointer(wide(raw))), 0, 0, 1)
+	if result <= 32 {
+		return fmt.Errorf("open external URL failed (%d)", result)
+	}
+	return nil
+}
+
+// allowWindowsContextMenuItem 判断WebView2内置右键菜单项是否属于允许保留的编辑命令
+// 入参: name 菜单项英文标识, editable 目标是否可编辑
+// 返回: bool 是否允许保留
+func allowWindowsContextMenuItem(name string, editable bool) bool {
+	if !editable {
+		return name == "copy"
+	}
+	switch name {
+	case "undo", "redo", "cut", "copy", "paste", "pasteAndMatchStyle", "delete", "selectAll", "emoji":
+		return true
+	default:
+		return false
+	}
+}
+
 // ensureWindowClass 按需注册普通窗口或内容标题栏窗口类
 // 入参: content 是否为内容标题栏模式
 // 返回: *uint16 类名指针, error 注册错误
@@ -1218,6 +1426,255 @@ func (a *nativeApp) newWindow(ctx context.Context, o WindowOptions) (*Window, er
 	}
 }
 
+// drainTop 仅在最外层消息循环运行模态操作，避免重入WndProc或COM回调
+func (a *nativeApp) drainTop() {
+	a.mu.Lock()
+	queue := a.topQueue
+	a.topQueue = nil
+	a.mu.Unlock()
+	for _, fn := range queue {
+		if a.closed || a.quitting {
+			return
+		}
+		fn()
+	}
+}
+
+// invokeTop 等待最外层消息循环执行操作，不在WndProc或COM回调栈显示模态窗口，排队阶段响应上下文取消
+// 入参: ctx 调用上下文, fn 待执行操作
+// 返回: error 执行错误
+func (a *nativeApp) invokeTop(ctx context.Context, fn func() error) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	result := make(chan error, 1)
+	var state atomic.Int32
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return ErrClosed
+	}
+	a.topQueue = append(a.topQueue, func() {
+		if !state.CompareAndSwap(0, 1) {
+			return
+		}
+		result <- fn()
+	})
+	ok, _, err := procPostMessageW.Call(a.hostHWND, 0x8002, 0, 0)
+	if ok == 0 {
+		a.topQueue = a.topQueue[:len(a.topQueue)-1]
+		a.mu.Unlock()
+		return err
+	}
+	a.mu.Unlock()
+	if ctx == nil {
+		select {
+		case err := <-result:
+			return err
+		case <-a.done:
+			return ErrClosed
+		}
+	}
+	select {
+	case err := <-result:
+		return err
+	case <-ctx.Done():
+		if state.CompareAndSwap(0, 2) {
+			return ctx.Err()
+		}
+		select {
+		case err := <-result:
+			return err
+		case <-a.done:
+			return ErrClosed
+		}
+	case <-a.done:
+		return ErrClosed
+	}
+}
+
+// leaveModal 退出嵌套模态循环并在需要时补发主循环退出消息
+func (a *nativeApp) leaveModal() {
+	a.modalActive--
+	if a.modalActive == 0 && a.quitAfterModal {
+		a.quitAfterModal = false
+		procPostQuitMessage.Call(0)
+	}
+}
+
+// postQuit 关闭全部窗口、菜单与对话框并退出主消息循环，存在嵌套模态循环时延迟退出
+func (a *nativeApp) postQuit() {
+	if a.quitting {
+		return
+	}
+	a.quitting = true
+	if a.activeTrayMenu != nil {
+		a.activeTrayMenu.endMenu()
+	}
+	procEndMenu.Call()
+	if a.activeDialog != nil {
+		closeFileDialog(a.activeDialog)
+	}
+	if a.activePrinterProps {
+		a.cancelPrinterProperties()
+	}
+	var live []*nativeWindow
+	for _, w := range a.windows {
+		live = append(live, w)
+	}
+	for _, w := range live {
+		w.destroy()
+	}
+	if a.modalActive > 0 {
+		a.quitAfterModal = true
+		return
+	}
+	procPostQuitMessage.Call(0)
+}
+
+// fail 在STA主线程保存首个致命错误并退出消息循环
+// 入参: err 运行错误
+func (a *nativeApp) fail(err error) {
+	if a.err == nil {
+		a.err = err
+	}
+	a.postQuit()
+}
+
+// checkSystemTheme 检测系统深浅色变化并异步通知应用回调
+func (a *nativeApp) checkSystemTheme() {
+	dark := systemDark()
+	if dark == a.lastSystemDark {
+		return
+	}
+	a.lastSystemDark = dark
+	if fn := a.options.OnSystemThemeChanged; fn != nil {
+		go func() {
+			defer func() {
+				if v := recover(); v != nil {
+					a.reportError(fmt.Errorf("OnSystemThemeChanged panic: %v", v))
+				}
+			}()
+			fn(dark)
+		}()
+	}
+}
+
+// reportError 异步向应用报告非致命运行错误
+// 入参: err 运行错误
+func (a *nativeApp) reportError(err error) {
+	if err != nil && a.options.OnError != nil {
+		go func() {
+			defer func() { _ = recover() }()
+			a.options.OnError(err)
+		}()
+	}
+}
+
+// postWakeMessage 向应用隐藏宿主窗口投递唤醒消息
+// 入参: msg Win32消息标识
+// 返回: error 投递错误
+func (a *nativeApp) postWakeMessage(msg uintptr) error {
+	if a.postMessage != nil {
+		return a.postMessage(a.hostHWND, msg)
+	}
+	r, _, err := procPostMessageW.Call(a.hostHWND, msg, 0, 0)
+	if r == 0 {
+		if err == nil || err == syscall.Errno(0) {
+			return errors.New("PostMessageW failed")
+		}
+		return err
+	}
+	return nil
+}
+
+// resumeQueueAfterExit 在等待浏览器退出结束后持锁恢复待执行队列唤醒，连续投递失败时排空并通知取消清理
+func (a *nativeApp) resumeQueueAfterExit() {
+	var drop []queuedCall
+	a.mu.Lock()
+	pendingTop := len(a.topQueue) > 0 && !a.closed
+	if len(a.queue) > 0 && !a.closed {
+		posted := false
+		for range 3 {
+			if a.postWakeMessage(0x8001) == nil {
+				posted = true
+				break
+			}
+		}
+		if posted {
+			a.queuePosted = true
+		} else {
+			drop = a.queue
+			a.queue = nil
+			a.queuePosted = false
+		}
+	} else {
+		a.queuePosted = false
+	}
+	a.mu.Unlock()
+	for _, call := range drop {
+		if call.discard != nil {
+			call.discard()
+		}
+	}
+	if pendingTop {
+		_ = a.postWakeMessage(0x8002)
+	}
+}
+
+// enqueue 将操作投递到应用STA线程
+// 入参: fn 待执行操作
+// 返回: error 投递错误
+func (a *nativeApp) enqueue(fn func()) error {
+	return a.enqueueCleanup(fn, nil)
+}
+
+// enqueueCleanup 将带有取消清理的操作投递到应用STA线程并合并冗余唤醒消息
+// 入参: fn 待执行操作, discard 取消清理操作
+// 返回: error 投递错误
+func (a *nativeApp) enqueueCleanup(fn, discard func()) error {
+	var drop []queuedCall
+	var postErr error
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return ErrClosed
+	}
+	a.queue = append(a.queue, queuedCall{run: fn, discard: discard})
+	if !a.queuePosted {
+		if err := a.postWakeMessage(0x8001); err != nil {
+			a.queue = a.queue[:len(a.queue)-1]
+			if len(a.queue) > 0 {
+				drop = a.queue
+				a.queue = nil
+			}
+			postErr = err
+		} else {
+			a.queuePosted = true
+		}
+	}
+	a.mu.Unlock()
+	for _, call := range drop {
+		if call.discard != nil {
+			call.discard()
+		}
+	}
+	return postErr
+}
+
+// invoke 等待应用STA线程执行操作完成或被关闭流程丢弃
+// 入参: fn 待执行操作
+// 返回: error 执行错误
+func (a *nativeApp) invoke(fn func() error) error {
+	result := make(chan error, 1)
+	if err := a.enqueueCleanup(func() { result <- fn() }, func() { result <- ErrClosed }); err != nil {
+		return err
+	}
+	return <-result
+}
+
 // failInit 记录窗口初始化失败并交付错误结果，阻止触发OnClose
 // 入参: err 初始化错误
 func (n *nativeWindow) failInit(err error) {
@@ -1467,197 +1924,6 @@ func (n *nativeWindow) isClosed() bool {
 	return n.closed.Load()
 }
 
-// waitBrowserExit 在清理阶段继续处理消息并限时等待浏览器进程退出，保留期间到达的WM_QUIT
-// 入参: process 浏览器进程句柄
-func waitBrowserExit(process uintptr) {
-	sawQuit := false
-	var quitCode uintptr
-	defer func() {
-		if sawQuit {
-			procPostQuitMessage.Call(quitCode)
-		}
-	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return
-		}
-		timeout := uint32(remaining / time.Millisecond)
-		if timeout == 0 {
-			timeout = 1
-		}
-		status, _, _ := procMsgWaitForMultipleObjects.Call(1, uintptr(unsafe.Pointer(&process)), 0, uintptr(timeout), 0x4ff)
-		if status == 0 || status == 0x102 || status == 0xffffffff {
-			return
-		}
-		var msg message
-		for {
-			ok, _, _ := procPeekMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0, 1)
-			if ok == 0 {
-				break
-			}
-			if msg.Message == 0x12 {
-				sawQuit = true
-				quitCode = msg.WParam
-			} else {
-				procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
-				procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
-			}
-		}
-	}
-}
-
-// centerPosition 计算工作区内的可见窗口位置，保留负坐标显示器原点
-// 入参: bounds 可见边框, work 显示器工作区
-// 返回: point 窗口左上角坐标
-func centerPosition(bounds, work rect) point {
-	return point{
-		X: work.Left + max(0, (work.Right-work.Left-(bounds.Right-bounds.Left))/2),
-		Y: work.Top + max(0, (work.Bottom-work.Top-(bounds.Bottom-bounds.Top))/2),
-	}
-}
-
-// windowProc 按窗口句柄路由并处理Win32消息
-// 入参: hwnd 窗口句柄, msg 消息类型, wparam 消息参数, lparam 消息参数
-// 返回: uintptr 消息处理结果
-func windowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
-	a := activeApp.Load()
-	var n *nativeWindow
-	if a != nil {
-		n = a.windows[hwnd]
-	}
-	if n != nil {
-		if result, handled := n.titleBarProc(hwnd, msg, wparam, lparam); handled {
-			return result
-		}
-		switch msg {
-		case 0x14:
-			if n.options.WindowMaterial != WindowSolid {
-				var bounds rect
-				procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&bounds)))
-				brush, _, _ := procGetStockObject.Call(4)
-				procFillRect.Call(wparam, uintptr(unsafe.Pointer(&bounds)), brush)
-				return 1
-			}
-		case 5:
-			n.resize()
-			return 0
-		case 3:
-			if n.controller != nil {
-				com(n.controller, 23)
-			}
-		case 6:
-			if wparam&0xffff != 0 && a.options.Instance != nil {
-				if entry, ok := a.options.Instance.listener.(*windowInstance); ok {
-					entry.recordActivation(hwnd)
-				}
-			}
-		case 0x10:
-			n.requestClose()
-			return 0
-		case 0x2e0:
-			dpi := uint32(wparam & 0xffff)
-			if dpi == 0 {
-				dpi = uint32(wparam >> 16)
-			}
-			if dpi != 0 {
-				n.dpi = dpi
-			}
-			if lparam != 0 {
-				r := *(**rect)(unsafe.Pointer(&lparam))
-				procSetWindowPos.Call(hwnd, 0, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), 0x14)
-			}
-			if err := n.updateIcons(); err != nil {
-				n.reportError(err)
-			}
-			n.resize()
-			return 0
-		case 0x24:
-			if lparam == 0 {
-				return 0
-			}
-			info := *(**[5]point)(unsafe.Pointer(&lparam))
-			o := n.options
-			minw, minh, maxw, maxh := o.MinWidth, o.MinHeight, o.MaxWidth, o.MaxHeight
-			if o.FixedSize {
-				minw = o.Width
-				maxw = o.Width
-				minh = o.Height
-				maxh = o.Height
-			}
-			r := rect{}
-			if err := n.adjustRect(&r); err != nil {
-				n.reportError(err)
-				return 0
-			}
-			dx, dy := r.Right-r.Left, r.Bottom-r.Top
-			if minw > 0 {
-				info[3].X = n.pixels(minw) + dx
-			}
-			if minh > 0 {
-				info[3].Y = n.pixels(minh) + dy
-			}
-			if maxw > 0 {
-				info[4].X = n.pixels(maxw) + dx
-				if info[1].X > info[4].X {
-					info[1].X = info[4].X
-				}
-			}
-			if maxh > 0 {
-				info[4].Y = n.pixels(maxh) + dy
-				if info[1].Y > info[4].Y {
-					info[1].Y = info[4].Y
-				}
-			}
-			return 0
-		case 0x233:
-			count, _, _ := procDragQueryFileW.Call(wparam, 0xffffffff, 0, 0)
-			if count == 0 || n.options.OnDrop == nil {
-				procDragFinish.Call(wparam)
-				return 0
-			}
-			paths := make([]string, 0, count)
-			for i := uintptr(0); i < count; i++ {
-				size, _, _ := procDragQueryFileW.Call(wparam, i, 0, 0)
-				if size == 0 {
-					continue
-				}
-				b := make([]uint16, size+1)
-				procDragQueryFileW.Call(wparam, i, uintptr(unsafe.Pointer(&b[0])), size+1)
-				if path := syscall.UTF16ToString(b); path != "" {
-					paths = append(paths, path)
-				}
-			}
-			procDragFinish.Call(wparam)
-			if len(paths) > 0 {
-				go func() {
-					defer func() {
-						if v := recover(); v != nil {
-							n.reportError(fmt.Errorf("OnDrop panic: %v", v))
-						}
-					}()
-					n.options.OnDrop(paths)
-				}()
-			}
-			return 0
-		}
-	}
-	r, _, _ := procDefWindowProcW.Call(hwnd, msg, wparam, lparam)
-	return r
-}
-
-// openURL 调用系统浏览器并返回ShellExecute失败信息
-// 入参: raw 外部地址
-// 返回: error 打开错误
-func openURL(raw string) error {
-	result, _, _ := procShellExecuteW.Call(0, uintptr(unsafe.Pointer(wide("open"))), uintptr(unsafe.Pointer(wide(raw))), 0, 0, 1)
-	if result <= 32 {
-		return fmt.Errorf("open external URL failed (%d)", result)
-	}
-	return nil
-}
-
 // callback 注册随窗口生命周期释放的COM对象参数回调
 // 入参: iid 接口标识, fn 回调函数
 // 返回: uintptr 回调地址
@@ -1732,75 +1998,6 @@ func (n *nativeWindow) setAppID(appID string) error {
 	return hresult(hr)
 }
 
-// drainTop 仅在最外层消息循环运行模态操作，避免重入WndProc或COM回调
-func (a *nativeApp) drainTop() {
-	a.mu.Lock()
-	queue := a.topQueue
-	a.topQueue = nil
-	a.mu.Unlock()
-	for _, fn := range queue {
-		if a.closed || a.quitting {
-			return
-		}
-		fn()
-	}
-}
-
-// invokeTop 等待最外层消息循环执行操作，不在WndProc或COM回调栈显示模态窗口，排队阶段响应上下文取消
-// 入参: ctx 调用上下文, fn 待执行操作
-// 返回: error 执行错误
-func (a *nativeApp) invokeTop(ctx context.Context, fn func() error) error {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-	}
-	result := make(chan error, 1)
-	var state atomic.Int32
-	a.mu.Lock()
-	if a.closed {
-		a.mu.Unlock()
-		return ErrClosed
-	}
-	a.topQueue = append(a.topQueue, func() {
-		if !state.CompareAndSwap(0, 1) {
-			return
-		}
-		result <- fn()
-	})
-	ok, _, err := procPostMessageW.Call(a.hostHWND, 0x8002, 0, 0)
-	if ok == 0 {
-		a.topQueue = a.topQueue[:len(a.topQueue)-1]
-		a.mu.Unlock()
-		return err
-	}
-	a.mu.Unlock()
-	if ctx == nil {
-		select {
-		case err := <-result:
-			return err
-		case <-a.done:
-			return ErrClosed
-		}
-	}
-	select {
-	case err := <-result:
-		return err
-	case <-ctx.Done():
-		if state.CompareAndSwap(0, 2) {
-			return ctx.Err()
-		}
-		select {
-		case err := <-result:
-			return err
-		case <-a.done:
-			return ErrClosed
-		}
-	case <-a.done:
-		return ErrClosed
-	}
-}
-
 // style 返回窗口样式
 // 返回: uintptr 窗口样式
 func (n *nativeWindow) style() uintptr {
@@ -1808,84 +2005,6 @@ func (n *nativeWindow) style() uintptr {
 		return 0x00CA0000
 	}
 	return 0x00CF0000
-}
-
-// leaveModal 退出嵌套模态循环并在需要时补发主循环退出消息
-func (a *nativeApp) leaveModal() {
-	a.modalActive--
-	if a.modalActive == 0 && a.quitAfterModal {
-		a.quitAfterModal = false
-		procPostQuitMessage.Call(0)
-	}
-}
-
-// postQuit 关闭全部窗口、菜单与对话框并退出主消息循环，存在嵌套模态循环时延迟退出
-func (a *nativeApp) postQuit() {
-	if a.quitting {
-		return
-	}
-	a.quitting = true
-	if a.activeTrayMenu != nil {
-		a.activeTrayMenu.endMenu()
-	}
-	procEndMenu.Call()
-	if a.activeDialog != nil {
-		closeFileDialog(a.activeDialog)
-	}
-	if a.activePrinterProps {
-		a.cancelPrinterProperties()
-	}
-	var live []*nativeWindow
-	for _, w := range a.windows {
-		live = append(live, w)
-	}
-	for _, w := range live {
-		w.destroy()
-	}
-	if a.modalActive > 0 {
-		a.quitAfterModal = true
-		return
-	}
-	procPostQuitMessage.Call(0)
-}
-
-// fail 在STA主线程保存首个致命错误并退出消息循环
-// 入参: err 运行错误
-func (a *nativeApp) fail(err error) {
-	if a.err == nil {
-		a.err = err
-	}
-	a.postQuit()
-}
-
-// checkSystemTheme 检测系统深浅色变化并异步通知应用回调
-func (a *nativeApp) checkSystemTheme() {
-	dark := systemDark()
-	if dark == a.lastSystemDark {
-		return
-	}
-	a.lastSystemDark = dark
-	if fn := a.options.OnSystemThemeChanged; fn != nil {
-		go func() {
-			defer func() {
-				if v := recover(); v != nil {
-					a.reportError(fmt.Errorf("OnSystemThemeChanged panic: %v", v))
-				}
-			}()
-			fn(dark)
-		}()
-	}
-}
-
-// reportError 异步向应用报告非致命运行错误
-// 入参: err 运行错误
-func (a *nativeApp) reportError(err error) {
-	if err != nil && a.options.OnError != nil {
-		go func() {
-			defer func() { _ = recover() }()
-			a.options.OnError(err)
-		}()
-	}
 }
 
 // reportError 异步向窗口或应用报告非致命运行错误
@@ -1902,108 +2021,6 @@ func (n *nativeWindow) reportError(err error) {
 		return
 	}
 	n.app.reportError(err)
-}
-
-// postWakeMessage 向应用隐藏宿主窗口投递唤醒消息
-// 入参: msg Win32消息标识
-// 返回: error 投递错误
-func (a *nativeApp) postWakeMessage(msg uintptr) error {
-	if a.postMessage != nil {
-		return a.postMessage(a.hostHWND, msg)
-	}
-	r, _, err := procPostMessageW.Call(a.hostHWND, msg, 0, 0)
-	if r == 0 {
-		if err == nil || err == syscall.Errno(0) {
-			return errors.New("PostMessageW failed")
-		}
-		return err
-	}
-	return nil
-}
-
-// resumeQueueAfterExit 在等待浏览器退出结束后持锁恢复待执行队列唤醒，连续投递失败时排空并通知取消清理
-func (a *nativeApp) resumeQueueAfterExit() {
-	var drop []queuedCall
-	a.mu.Lock()
-	pendingTop := len(a.topQueue) > 0 && !a.closed
-	if len(a.queue) > 0 && !a.closed {
-		posted := false
-		for range 3 {
-			if a.postWakeMessage(0x8001) == nil {
-				posted = true
-				break
-			}
-		}
-		if posted {
-			a.queuePosted = true
-		} else {
-			drop = a.queue
-			a.queue = nil
-			a.queuePosted = false
-		}
-	} else {
-		a.queuePosted = false
-	}
-	a.mu.Unlock()
-	for _, call := range drop {
-		if call.discard != nil {
-			call.discard()
-		}
-	}
-	if pendingTop {
-		_ = a.postWakeMessage(0x8002)
-	}
-}
-
-// enqueue 将操作投递到应用STA线程
-// 入参: fn 待执行操作
-// 返回: error 投递错误
-func (a *nativeApp) enqueue(fn func()) error {
-	return a.enqueueCleanup(fn, nil)
-}
-
-// enqueueCleanup 将带有取消清理的操作投递到应用STA线程并合并冗余唤醒消息
-// 入参: fn 待执行操作, discard 取消清理操作
-// 返回: error 投递错误
-func (a *nativeApp) enqueueCleanup(fn, discard func()) error {
-	var drop []queuedCall
-	var postErr error
-	a.mu.Lock()
-	if a.closed {
-		a.mu.Unlock()
-		return ErrClosed
-	}
-	a.queue = append(a.queue, queuedCall{run: fn, discard: discard})
-	if !a.queuePosted {
-		if err := a.postWakeMessage(0x8001); err != nil {
-			a.queue = a.queue[:len(a.queue)-1]
-			if len(a.queue) > 0 {
-				drop = a.queue
-				a.queue = nil
-			}
-			postErr = err
-		} else {
-			a.queuePosted = true
-		}
-	}
-	a.mu.Unlock()
-	for _, call := range drop {
-		if call.discard != nil {
-			call.discard()
-		}
-	}
-	return postErr
-}
-
-// invoke 等待应用STA线程执行操作完成或被关闭流程丢弃
-// 入参: fn 待执行操作
-// 返回: error 执行错误
-func (a *nativeApp) invoke(fn func() error) error {
-	result := make(chan error, 1)
-	if err := a.enqueueCleanup(func() { result <- fn() }, func() { result <- ErrClosed }); err != nil {
-		return err
-	}
-	return <-result
 }
 
 // enqueue 将窗口操作投递到应用STA线程，窗口已关闭时安全忽略
@@ -2061,7 +2078,7 @@ func (n *nativeWindow) postWebMessage(msg []uint16) error {
 // 入参: reply 消息信封
 // 返回: error COM调用错误
 func (n *nativeWindow) postReply(reply envelope) error {
-	buf, raw := marshalReplyBuffer(reply)
+	buf, raw, _ := marshalReplyBuffer(reply)
 	msgBuf := acquireWideBytes(raw)
 	releaseJSONBuffer(buf)
 	defer releaseWideBuffer(msgBuf)
@@ -2245,6 +2262,13 @@ func (n *nativeWindow) initializeSettings() error {
 		com1(settings3, 24, devTools)
 		release(settings3)
 	}
+	iid4 := guid("{CB56846C-4168-4D53-B04F-03B6D6796FF2}")
+	var settings4 *comObject
+	if hresult(com2(settings, 0, uintptr(unsafe.Pointer(&iid4)), uintptr(unsafe.Pointer(&settings4)))) == nil {
+		com1(settings4, 26, 0)
+		com1(settings4, 28, 0)
+		release(settings4)
+	}
 	iid6 := guid("{11CB3ACD-9BC8-43B8-83BF-F40753714F87}")
 	var settings6 *comObject
 	if hresult(com2(settings, 0, uintptr(unsafe.Pointer(&iid6)), uintptr(unsafe.Pointer(&settings6)))) == nil {
@@ -2340,21 +2364,6 @@ func (n *nativeWindow) filterContextMenu(args *comObject) {
 		if !keep[i] {
 			com1(items, 5, uintptr(i))
 		}
-	}
-}
-
-// allowWindowsContextMenuItem 判断WebView2内置右键菜单项是否属于允许保留的编辑命令
-// 入参: name 菜单项英文标识, editable 目标是否可编辑
-// 返回: bool 是否允许保留
-func allowWindowsContextMenuItem(name string, editable bool) bool {
-	if !editable {
-		return name == "copy"
-	}
-	switch name {
-	case "undo", "redo", "cut", "copy", "paste", "pasteAndMatchStyle", "delete", "selectAll", "emoji":
-		return true
-	default:
-		return false
 	}
 }
 
@@ -2520,25 +2529,34 @@ func (n *nativeWindow) setup(createCtx context.Context) error {
 		}
 		go func() {
 			reply := calls.run(call, n.options.Bindings, nil, 0)
-			buf, raw := marshalReplyBuffer(reply)
+			needAck := reply.NeedAck
+			buf, raw, ok := marshalReplyBuffer(reply)
+			if needAck && !ok {
+				calls.finish(call)
+				needAck = false
+			}
 			msgBuf := acquireWideBytes(raw)
 			releaseJSONBuffer(buf)
 			err := n.enqueueCleanup(func() {
 				defer releaseWideBuffer(msgBuf)
 				if !n.closed.Load() && n.webview != nil && generation == n.generation {
-					if n.postWebMessage(msgBuf.data) != nil {
+					if n.postWebMessage(msgBuf.data) != nil && needAck {
 						calls.remove(message.ID)
 					}
-				} else {
+				} else if needAck {
 					calls.remove(message.ID)
 				}
 			}, func() {
 				releaseWideBuffer(msgBuf)
-				calls.remove(message.ID)
+				if needAck {
+					calls.remove(message.ID)
+				}
 			})
 			if err != nil {
 				releaseWideBuffer(msgBuf)
-				calls.remove(message.ID)
+				if needAck {
+					calls.remove(message.ID)
+				}
 			}
 		}()
 		return 0

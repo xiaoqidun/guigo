@@ -80,17 +80,20 @@ var (
 	}
 )
 
-// HandlerFunc 异步处理页面通过window.guigo.call(name, args, {signal})发起的调用
+// HandlerFunc 异步处理页面通过window.guigo.call(name, args, {signal})与window.guigo.callRaw(name, args, {signal})发起的调用
 // 支持Blob/ArrayBuffer/TypedArray二进制直传与BridgeError结构化错误，调用结束、取消或页面退出时取消上下文
-// 返回带Discard的Result时，上下文保持到页面确认接收或调用取消
+// call返回带Discard的Result时上下文保持到页面确认接收或取消；callRaw返回带RawBytes的Result时以单次HTTP响应直出并在写完后触发Discard
 // 入参: ctx 调用上下文, args 已解码参数，二进制为[]byte
 // 返回: any 可JSON编码的值或Result, error 错误信息
 type HandlerFunc func(context.Context, any) (any, error)
 
-// Result 保存调用结果，Discard在结果未交付时异步释放资源，页面确认接收后不再调用
+// Result 保存调用结果，RawBytes非空时供callRaw单次HTTP响应直出，Discard在未交付或原始响应写完后释放资源
 type Result struct {
-	Value   any
-	Discard func()
+	Value       any
+	RawBytes    []byte
+	ContentType string
+	Header      http.Header
+	Discard     func()
 }
 
 // TitleBarMode 定义窗口标题栏的显示方式
@@ -150,51 +153,56 @@ type AppOptions struct {
 // TitleBarColors非零时需启用TitleBarContent并提供全部四种颜色；WindowMaterial非纯色需系统支持，否则返回ErrUnsupportedPlatform
 // Icon与IconPath互斥且为空时沿用应用默认图标；Hidden为真时首屏加载完成后保持隐藏，可用Activate恢复
 // Width/Height零值默认1024x768，Min/Max零值不限，FixedSize生效时忽略Maximized
-// Handler非空时忽略FS，ResourceHandler返回nil, nil时回退到Handler或FS
+// Handler非空时忽略FS；FastResourceHandler在原生UI线程同步调用，不可阻塞或重入窗口方法，命中纯内存或无体响应时免后台调度直出，未命中时依次回退ResourceHandler、Handler或FS
 // MaxConcurrentCalls限制页面调用并发上限，非正值默认max(32,GOMAXPROCS*2)；DirectCalls指定不占并发槽的轻量调用名
 // DevTools为假时按桌面应用关闭开发者工具、浏览器状态条、滑动导航、浏览器快捷键并仅保留编辑区右键菜单
 // OnProcessFailed在浏览器或渲染进程异常终止导致窗口销毁前触发，允许宿主记录或提示后再销毁窗口
 type WindowOptions struct {
-	Title              string
-	TitleBar           TitleBarMode
-	TitleBarColors     TitleBarColors
-	WindowMaterial     WindowMaterial
-	Icon               []byte
-	IconPath           string
-	Width              int
-	Height             int
-	MinWidth           int
-	MinHeight          int
-	MaxWidth           int
-	MaxHeight          int
-	FixedSize          bool
-	Center             bool
-	Maximized          bool
-	Hidden             bool
-	DevTools           bool
-	UserDataDir        string
-	LibraryPath        string
-	EntryPath          string
-	FS                 fs.FS
-	Handler            http.Handler
-	ResourceHandler    func(*http.Request) (*Resource, error)
-	Bindings           map[string]HandlerFunc
-	MaxConcurrentCalls int
-	DirectCalls        []string
-	OnTitleBarChanged  func(TitleBarInfo)
-	OnClosing          func(context.Context) bool
-	OnClose            func()
-	OnDrop             func([]string)
-	OnProcessFailed    func(error)
-	OnError            func(error)
+	Title               string
+	TitleBar            TitleBarMode
+	TitleBarColors      TitleBarColors
+	WindowMaterial      WindowMaterial
+	Icon                []byte
+	IconPath            string
+	Width               int
+	Height              int
+	MinWidth            int
+	MinHeight           int
+	MaxWidth            int
+	MaxHeight           int
+	FixedSize           bool
+	Center              bool
+	Maximized           bool
+	Hidden              bool
+	DevTools            bool
+	UserDataDir         string
+	LibraryPath         string
+	EntryPath           string
+	FS                  fs.FS
+	Handler             http.Handler
+	FastResourceHandler func(method, rawURL, rangeHeader, ifNoneMatch string) (*Resource, bool)
+	ResourceHandler     func(*http.Request) (*Resource, error)
+	Bindings            map[string]HandlerFunc
+	MaxConcurrentCalls  int
+	DirectCalls         []string
+	OnTitleBarChanged   func(TitleBarInfo)
+	OnClosing           func(context.Context) bool
+	OnClose             func()
+	OnDrop              func([]string)
+	OnProcessFailed     func(error)
+	OnError             func(error)
 }
 
-// Resource 提供已就绪的可寻址响应流，StatusCode零值默认200，为204或304时允许Body为nil，非空Body所有权交给宿主并由宿主关闭
+// Resource 提供已就绪的响应内容，Bytes非空时优先于Body走纯内存快路径且调用方保证只读不可变，零关闭开销
+// StatusCode零值默认200，为204或304时允许Bytes与Body均为空，非空Body所有权交给宿主并由宿主关闭
 // ResourceHandler返回nil, nil时回退到Handler或FS，范围请求需由处理器提供对应状态与区间内容
 type Resource struct {
 	StatusCode int
 	Header     http.Header
+	Bytes      []byte
 	Body       io.ReadSeekCloser
+	onDone     func()
+	onFail     func()
 }
 
 // FileFilter 定义文件类型显示名及分号分隔的通配符模式，如*.txt;*.md
@@ -235,6 +243,7 @@ type envelope struct {
 	Name      string `json:"name,omitempty"`
 	Args      any    `json:"args,omitempty"`
 	Binary    bool   `json:"binary,omitempty"`
+	NeedAck   bool   `json:"ack,omitempty"`
 	Value     any    `json:"value"`
 	Error     string `json:"error,omitempty"`
 	ErrorName string `json:"errorName,omitempty"`
@@ -312,119 +321,6 @@ func Run(ctx context.Context, options AppOptions) error {
 		return err
 	}
 	return runApp(ctx, options)
-}
-
-// Quit 请求关闭全部托管组件并退出应用事件循环
-// 返回: error 请求投递错误
-func (a *App) Quit() error {
-	if a == nil || a.native == nil {
-		return ErrClosed
-	}
-	return a.native.quit()
-}
-
-// Windows 返回当前尚未关闭的窗口快照
-// 返回: []*Window 活动窗口列表
-func (a *App) Windows() []*Window {
-	if a == nil || a.native == nil {
-		return nil
-	}
-	return a.native.listWindows()
-}
-
-// NewWindow 创建并初始化新的WebView窗口，窗口桥接就绪后返回句柄，支持多窗口并存
-// 入参: ctx 创建上下文, options 窗口选项
-// 返回: *Window 窗口句柄, error 创建或配置错误
-func (a *App) NewWindow(ctx context.Context, options WindowOptions) (*Window, error) {
-	if ctx == nil {
-		return nil, errors.New("nil context")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if a == nil || a.native == nil {
-		return nil, ErrClosed
-	}
-	if err := validateWindow(&options); err != nil {
-		return nil, err
-	}
-	return a.native.newWindow(ctx, options)
-}
-
-// OpenFile 打开不依附窗口的单文件选择对话框
-// 入参: ctx 调用上下文, options 对话框选项
-// 返回: string 文件路径, error 错误信息，用户取消返回ErrCanceled，并发调用返回ErrDialogBusy
-func (a *App) OpenFile(ctx context.Context, options DialogOptions) (string, error) {
-	if ctx == nil {
-		return "", errors.New("nil context")
-	}
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	if a == nil || a.native == nil {
-		return "", ErrClosed
-	}
-	if err := validateDialog(options); err != nil {
-		return "", err
-	}
-	return a.native.dialog(ctx, nil, options, 0)
-}
-
-// OpenFiles 打开不依附窗口的多文件选择对话框
-// 入参: ctx 调用上下文, options 对话框选项
-// 返回: []string 文件路径, error 错误信息，用户取消返回ErrCanceled，并发调用返回ErrDialogBusy
-func (a *App) OpenFiles(ctx context.Context, options DialogOptions) ([]string, error) {
-	if ctx == nil {
-		return nil, errors.New("nil context")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if a == nil || a.native == nil {
-		return nil, ErrClosed
-	}
-	if err := validateDialog(options); err != nil {
-		return nil, err
-	}
-	return a.native.dialogs(ctx, nil, options, 3)
-}
-
-// SaveFile 打开不依附窗口的保存文件对话框并提示覆盖已有文件
-// 入参: ctx 调用上下文, options 对话框选项
-// 返回: string 保存路径, error 错误信息，用户取消返回ErrCanceled，并发调用返回ErrDialogBusy
-func (a *App) SaveFile(ctx context.Context, options DialogOptions) (string, error) {
-	if ctx == nil {
-		return "", errors.New("nil context")
-	}
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	if a == nil || a.native == nil {
-		return "", ErrClosed
-	}
-	if err := validateDialog(options); err != nil {
-		return "", err
-	}
-	return a.native.dialog(ctx, nil, options, 1)
-}
-
-// OpenDirectory 打开不依附窗口的目录选择对话框
-// 入参: ctx 调用上下文, options 对话框选项
-// 返回: string 目录路径, error 错误信息，用户取消返回ErrCanceled，并发调用返回ErrDialogBusy
-func (a *App) OpenDirectory(ctx context.Context, options DialogOptions) (string, error) {
-	if ctx == nil {
-		return "", errors.New("nil context")
-	}
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	if a == nil || a.native == nil {
-		return "", ErrClosed
-	}
-	if err := validateDialog(options); err != nil {
-		return "", err
-	}
-	return a.native.dialog(ctx, nil, options, 2)
 }
 
 // validateTitleBarColors 校验内容标题栏的完整配色或系统默认值
@@ -557,39 +453,42 @@ func marshalJSONBuffer(value any) (*jsonBuffer, []byte, error) {
 
 // marshalReplyBuffer 将调用结果编码到池化缓冲区并保留编码错误的响应标识
 // 入参: reply 调用结果
-// 返回: *jsonBuffer 池化编码缓冲, []byte 响应切片
-func marshalReplyBuffer(reply envelope) (jb *jsonBuffer, data []byte) {
+// 返回: *jsonBuffer 池化编码缓冲, []byte 响应切片, bool 是否正常编码而未触发错误降级
+func marshalReplyBuffer(reply envelope) (jb *jsonBuffer, data []byte, ok bool) {
 	defer func() {
 		if recover() != nil {
 			releaseJSONBuffer(jb)
 			reply.Value = nil
+			reply.NeedAck = false
 			reply.Error = "result is not JSON encodable"
 			jb, data, _ = marshalJSONBuffer(reply)
+			ok = false
 		}
 	}()
 	var err error
 	jb, data, err = marshalJSONBuffer(reply)
 	if err == nil {
-		return jb, data
+		return jb, data, true
 	}
 	reply.Value = nil
+	reply.NeedAck = false
 	reply.Error = "result is not JSON encodable"
 	jb, data, _ = marshalJSONBuffer(reply)
-	return jb, data
+	return jb, data, false
 }
 
 // marshalReply 编码调用结果并保留编码错误的响应标识
 // 入参: reply 调用结果
-// 返回: []byte 响应数据
-func marshalReply(reply envelope) []byte {
-	buf, raw := marshalReplyBuffer(reply)
+// 返回: []byte 响应数据, bool 是否正常编码而未触发错误降级
+func marshalReply(reply envelope) ([]byte, bool) {
+	buf, raw, ok := marshalReplyBuffer(reply)
 	if buf == nil {
-		return nil
+		return nil, false
 	}
 	out := make([]byte, len(raw))
 	copy(out, raw)
 	releaseJSONBuffer(buf)
-	return out
+	return out, ok
 }
 
 // validateAppID 检查应用标识及目录字符限制
@@ -770,6 +669,119 @@ func contextMenuRetention(entries []contextMenuEntry) ([]bool, int) {
 		commands++
 	}
 	return keep, commands
+}
+
+// Quit 请求关闭全部托管组件并退出应用事件循环
+// 返回: error 请求投递错误
+func (a *App) Quit() error {
+	if a == nil || a.native == nil {
+		return ErrClosed
+	}
+	return a.native.quit()
+}
+
+// Windows 返回当前尚未关闭的窗口快照
+// 返回: []*Window 活动窗口列表
+func (a *App) Windows() []*Window {
+	if a == nil || a.native == nil {
+		return nil
+	}
+	return a.native.listWindows()
+}
+
+// NewWindow 创建并初始化新的WebView窗口，窗口桥接就绪后返回句柄，支持多窗口并存
+// 入参: ctx 创建上下文, options 窗口选项
+// 返回: *Window 窗口句柄, error 创建或配置错误
+func (a *App) NewWindow(ctx context.Context, options WindowOptions) (*Window, error) {
+	if ctx == nil {
+		return nil, errors.New("nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if a == nil || a.native == nil {
+		return nil, ErrClosed
+	}
+	if err := validateWindow(&options); err != nil {
+		return nil, err
+	}
+	return a.native.newWindow(ctx, options)
+}
+
+// OpenFile 打开不依附窗口的单文件选择对话框
+// 入参: ctx 调用上下文, options 对话框选项
+// 返回: string 文件路径, error 错误信息，用户取消返回ErrCanceled，并发调用返回ErrDialogBusy
+func (a *App) OpenFile(ctx context.Context, options DialogOptions) (string, error) {
+	if ctx == nil {
+		return "", errors.New("nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if a == nil || a.native == nil {
+		return "", ErrClosed
+	}
+	if err := validateDialog(options); err != nil {
+		return "", err
+	}
+	return a.native.dialog(ctx, nil, options, 0)
+}
+
+// OpenFiles 打开不依附窗口的多文件选择对话框
+// 入参: ctx 调用上下文, options 对话框选项
+// 返回: []string 文件路径, error 错误信息，用户取消返回ErrCanceled，并发调用返回ErrDialogBusy
+func (a *App) OpenFiles(ctx context.Context, options DialogOptions) ([]string, error) {
+	if ctx == nil {
+		return nil, errors.New("nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if a == nil || a.native == nil {
+		return nil, ErrClosed
+	}
+	if err := validateDialog(options); err != nil {
+		return nil, err
+	}
+	return a.native.dialogs(ctx, nil, options, 3)
+}
+
+// SaveFile 打开不依附窗口的保存文件对话框并提示覆盖已有文件
+// 入参: ctx 调用上下文, options 对话框选项
+// 返回: string 保存路径, error 错误信息，用户取消返回ErrCanceled，并发调用返回ErrDialogBusy
+func (a *App) SaveFile(ctx context.Context, options DialogOptions) (string, error) {
+	if ctx == nil {
+		return "", errors.New("nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if a == nil || a.native == nil {
+		return "", ErrClosed
+	}
+	if err := validateDialog(options); err != nil {
+		return "", err
+	}
+	return a.native.dialog(ctx, nil, options, 1)
+}
+
+// OpenDirectory 打开不依附窗口的目录选择对话框
+// 入参: ctx 调用上下文, options 对话框选项
+// 返回: string 目录路径, error 错误信息，用户取消返回ErrCanceled，并发调用返回ErrDialogBusy
+func (a *App) OpenDirectory(ctx context.Context, options DialogOptions) (string, error) {
+	if ctx == nil {
+		return "", errors.New("nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if a == nil || a.native == nil {
+		return "", ErrClosed
+	}
+	if err := validateDialog(options); err != nil {
+		return "", err
+	}
+	return a.native.dialog(ctx, nil, options, 2)
 }
 
 // Error 返回错误说明，nil接收者安全返回空字符串

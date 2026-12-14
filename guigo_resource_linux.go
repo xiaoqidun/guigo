@@ -59,17 +59,84 @@ type linuxWriter struct {
 	stop    func() bool
 }
 
-// writeLinuxBinaryReply 写入二进制调用响应，写入失败时立即完成调用并触发Discard清理未交付资源
-// 入参: w 响应写入器, calls 调用队列, call 当前调用, reply 调用结果
-func writeLinuxBinaryReply(w http.ResponseWriter, calls *callQueue, call *pendingCall, reply envelope) {
+// writeLinuxBinaryReply 写入已编码的二进制调用响应，写入失败时立即完成调用并触发Discard清理未交付资源
+// 入参: w 响应写入器, calls 调用队列, call 当前调用, data 已编码响应字节
+func writeLinuxBinaryReply(w http.ResponseWriter, calls *callQueue, call *pendingCall, data []byte) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	buf, data := marshalReplyBuffer(reply)
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	_, err := w.Write(data)
-	releaseJSONBuffer(buf)
 	if err != nil && call != nil {
 		calls.finish(call)
 	}
+}
+
+// writeLinuxCallRawData 向标准响应写入器写出已编码的callRaw响应字节并管理Discard生命周期
+// 入参: w 响应写入器, code 状态码, headers 响应头, data 响应字节, discardOnFinish 写完释放回调, discardOnFail 失败释放回调
+// 返回: error 写入错误
+func writeLinuxCallRawData(w http.ResponseWriter, code int, headers http.Header, data []byte, discardOnFinish, discardOnFail func()) error {
+	defer invokeDiscard(discardOnFinish)
+	dst := w.Header()
+	for k, vals := range headers {
+		dst[k] = append([]string(nil), vals...)
+	}
+	w.WriteHeader(code)
+	_, err := w.Write(data)
+	if err != nil {
+		invokeDiscard(discardOnFail)
+	}
+	return err
+}
+
+// normalizeLinuxStatus 规范化Linux原生HTTP响应状态码
+// 入参: status 原始状态码
+// 返回: int 合法状态码
+func normalizeLinuxStatus(status int) int {
+	if status == 0 {
+		return http.StatusOK
+	}
+	if status < 200 || status > 599 {
+		return http.StatusInternalServerError
+	}
+	return status
+}
+
+// prepareLinuxHeaders 复制响应头并按需补齐或删除Content-Length，不修改调用方头映射
+// 入参: src 原始响应头, contentLength 待补齐长度，负值不补齐, omitLength 是否删除Content-Length
+// 返回: http.Header 副本响应头
+func prepareLinuxHeaders(src http.Header, contentLength int64, omitLength bool) http.Header {
+	headers := src.Clone()
+	if headers == nil {
+		headers = make(http.Header)
+	}
+	if omitLength {
+		headers.Del("Content-Length")
+		return headers
+	}
+	if contentLength >= 0 && headers.Get("Content-Length") == "" {
+		headers.Set("Content-Length", strconv.FormatInt(contentLength, 10))
+	}
+	return headers
+}
+
+// newLinuxMemoryStream 使用GMemoryInputStream零管道构造只读字节输入流
+// 入参: data 只读字节切片
+// 返回: uintptr 原生GInputStream句柄，失败返回0
+func newLinuxMemoryStream(data []byte) uintptr {
+	if len(data) == 0 {
+		return glib.MemoryInput()
+	}
+	if glib.MemoryInputFromBytes == nil || glib.BytesNew == nil {
+		return 0
+	}
+	bytesObj := glib.BytesNew(unsafe.Pointer(&data[0]), uintptr(len(data)))
+	runtime.KeepAlive(data)
+	if bytesObj == 0 {
+		return 0
+	}
+	stream := glib.MemoryInputFromBytes(bytesObj)
+	glib.BytesUnref(bytesObj)
+	return stream
 }
 
 // stripFragment 移除URL中的片段标识以便与请求地址比较
@@ -116,7 +183,78 @@ func linuxHeaders(key, value *byte, data uintptr) {
 	}
 }
 
-// linuxResource 获取原生请求并按所属视图路由交给后台Goroutine
+// serveLinuxResource 将Resource交付给WebKit，优先走GMemoryInputStream免管道路径
+// 入参: w 管道写入器, n 所属窗口, request 原生请求, req HTTP请求, resource 资源响应
+func serveLinuxResource(w *linuxWriter, n *nativeWindow, request uintptr, req *http.Request, resource *Resource) {
+	if resource.Body != nil {
+		defer resource.Body.Close()
+	}
+	rawStatus := resource.StatusCode
+	if rawStatus == 0 {
+		rawStatus = http.StatusOK
+	}
+	status := normalizeLinuxStatus(rawStatus)
+	if !statusAllowsBody(rawStatus) {
+		w.header = prepareLinuxHeaders(resource.Header, -1, true)
+		invokeDiscard(resource.onDone)
+		w.WriteHeader(rawStatus)
+		return
+	}
+	if resource.Bytes != nil {
+		headers := prepareLinuxHeaders(resource.Header, int64(len(resource.Bytes)), false)
+		if req.Method == http.MethodHead {
+			if n.respondMemory(request, nil, status, headers, resource.onDone, resource.onFail) {
+				w.status = status
+				return
+			}
+			invokeDiscard(resource.onDone)
+			w.header = headers
+			w.WriteHeader(status)
+			return
+		}
+		if n.respondMemory(request, resource.Bytes, status, headers, resource.onDone, resource.onFail) {
+			w.status = status
+			return
+		}
+		defer invokeDiscard(resource.onDone)
+		w.header = headers
+		w.WriteHeader(status)
+		_, w.err = w.Write(resource.Bytes)
+		if w.err != nil {
+			invokeDiscard(resource.onFail)
+		}
+		return
+	}
+	if resource.Body == nil {
+		invokeDiscard(resource.onDone)
+		invokeDiscard(resource.onFail)
+		w.err = errors.New("missing resource body")
+		http.Error(w, "Missing resource body", 500)
+		return
+	}
+	size, err := resource.Body.Seek(0, io.SeekEnd)
+	if err == nil {
+		_, err = resource.Body.Seek(0, io.SeekStart)
+	}
+	if err != nil || size < 0 {
+		invokeDiscard(resource.onDone)
+		invokeDiscard(resource.onFail)
+		w.err = err
+		if w.err == nil {
+			w.err = errors.New("invalid resource stream")
+		}
+		http.Error(w, "Invalid resource stream", 500)
+		return
+	}
+	w.header = prepareLinuxHeaders(resource.Header, size, false)
+	w.WriteHeader(status)
+	if req.Method != http.MethodHead {
+		_, w.err = io.Copy(w, resource.Body)
+	}
+	invokeDiscard(resource.onDone)
+}
+
+// linuxResource 获取原生请求，优先同源校验与FastResourceHandler同步直出，未命中时交给后台Goroutine
 // 入参: request 请求对象, data 用户数据
 func linuxResource(request, data uintptr) {
 	a := activeApp.Load()
@@ -132,20 +270,52 @@ func linuxResource(request, data uintptr) {
 		return
 	}
 	uri := webkit.RequestURI(request)
-	req, err := http.NewRequestWithContext(n.ctx, webkit.RequestMethod(request), uri, nil)
+	method := webkit.RequestMethod(request)
+	if !localURL(uri) {
+		n.finishEmpty(request, 403, nil)
+		return
+	}
+	navigatingURI := n.navigatingURI
+	if navigatingURI != "" && stripFragment(uri) == navigatingURI {
+		n.navigatingURI = ""
+	}
+	var preloaded *Resource
+	if n.options.FastResourceHandler != nil && (method == http.MethodGet || method == http.MethodHead) && !isReservedLocalURL(parsedResourceOrigin, uri) && webkit.HeadersGetOne != nil {
+		var rangeHeader, ifNoneMatch string
+		if rawHeaders := webkit.RequestHeaders(request); rawHeaders != 0 {
+			rangeHeader = nativeString(webkit.HeadersGetOne(rawHeaders, "Range"))
+			ifNoneMatch = nativeString(webkit.HeadersGetOne(rawHeaders, "If-None-Match"))
+		}
+		res, hit, fastErr := invokeFastResourceHandler(n.options.FastResourceHandler, method, uri, rangeHeader, ifNoneMatch)
+		if fastErr != nil {
+			if res != nil && res.Body != nil {
+				_ = res.Body.Close()
+			}
+			n.reportError(fastErr)
+			n.finishEmpty(request, 500, nil)
+			return
+		}
+		if hit && res != nil {
+			if n.tryRespondFast(request, method, res) {
+				return
+			}
+			preloaded = res
+		}
+	}
+	req, err := http.NewRequestWithContext(n.ctx, method, uri, nil)
 	if err != nil {
+		if preloaded != nil && preloaded.Body != nil {
+			_ = preloaded.Body.Close()
+		}
 		n.reportError(err)
 		n.finishEmpty(request, 400, nil)
 		return
 	}
 	req.RequestURI = req.URL.RequestURI()
-	headers := webkit.RequestHeaders(request)
-	linuxHeaderTarget = req.Header
-	webkit.HeadersEach(headers, linuxCallbacks.headers, 0)
-	linuxHeaderTarget = nil
-	navigatingURI := n.navigatingURI
-	if navigatingURI != "" && stripFragment(uri) == navigatingURI {
-		n.navigatingURI = ""
+	if headers := webkit.RequestHeaders(request); headers != 0 {
+		linuxHeaderTarget = req.Header
+		webkit.HeadersEach(headers, linuxCallbacks.headers, 0)
+		linuxHeaderTarget = nil
 	}
 	if !linuxNavigationRequest(req, uri, n.navigating, navigatingURI) && n.pageCtx != nil {
 		req = req.WithContext(n.pageCtx)
@@ -159,7 +329,9 @@ func linuxResource(request, data uintptr) {
 		req.Body = input
 		req.ContentLength = -1
 		if value := req.Header.Get("Content-Length"); value != "" {
-			req.ContentLength, _ = strconv.ParseInt(value, 10, 64)
+			if parsed, parseErr := strconv.ParseInt(value, 10, 64); parseErr == nil && parsed >= 0 {
+				req.ContentLength = parsed
+			}
 		}
 	}
 	glib.Ref(request)
@@ -191,8 +363,8 @@ func linuxResource(request, data uintptr) {
 				n.reportError(w.err)
 			}
 		}()
-		if !localURL(uri) {
-			http.Error(w, "Forbidden", 403)
+		if preloaded != nil {
+			serveLinuxResource(w, n, request, req, preloaded)
 			return
 		}
 		if req.URL.Path == "/__guigo/call" {
@@ -208,9 +380,29 @@ func linuxResource(request, data uintptr) {
 				http.Error(w, "Call closed", 410)
 				return
 			}
-			call, size, status, replyErr := resolveBinaryCall(calls, req)
+			call, size, jsonBody, rawMode, status, replyErr := resolveCallRequest(calls, req)
 			if replyErr != nil {
-				writeLinuxBinaryReply(w, calls, nil, *replyErr)
+				buf, errData, _ := marshalReplyBuffer(*replyErr)
+				defer releaseJSONBuffer(buf)
+				if rawMode {
+					errHeaders := http.Header{"Content-Type": {"application/json"}, "Cache-Control": {"no-store"}, "X-Guigo-Error": {"1"}, "Content-Length": {strconv.Itoa(len(errData))}}
+					if n.respondMemory(request, errData, http.StatusInternalServerError, errHeaders, nil, nil) {
+						w.status = http.StatusInternalServerError
+						return
+					}
+					for k, vals := range errHeaders {
+						w.header[k] = vals
+					}
+					w.WriteHeader(http.StatusInternalServerError)
+					_, w.err = w.Write(errData)
+					return
+				}
+				errHeaders := http.Header{"Content-Type": {"application/json"}, "Cache-Control": {"no-store"}, "Content-Length": {strconv.Itoa(len(errData))}}
+				if n.respondMemory(request, errData, http.StatusOK, errHeaders, nil, nil) {
+					w.status = http.StatusOK
+					return
+				}
+				writeLinuxBinaryReply(w, calls, nil, errData)
 				return
 			}
 			if status != 0 {
@@ -221,8 +413,34 @@ func linuxResource(request, data uintptr) {
 				stop := context.AfterFunc(call.ctx, input.cancelRead)
 				defer stop()
 			}
-			reply := calls.run(call, n.options.Bindings, req.Body, size)
-			writeLinuxBinaryReply(w, calls, call, reply)
+			outcome := calls.runCall(call, n.options.Bindings, req.Body, size, jsonBody, rawMode)
+			if rawMode {
+				code, respHeaders, respData, discardOnFinish, discardOnFail := buildCallRawResponse(outcome)
+				if n.respondMemory(request, respData, code, respHeaders, discardOnFinish, discardOnFail) {
+					w.status = code
+					return
+				}
+				w.err = writeLinuxCallRawData(w, code, respHeaders, respData, discardOnFinish, discardOnFail)
+				return
+			}
+			buf, respData, ok := marshalReplyBuffer(outcome.reply)
+			defer releaseJSONBuffer(buf)
+			var onFail func()
+			var failCall *pendingCall
+			if outcome.reply.NeedAck {
+				if !ok {
+					calls.finish(call)
+				} else {
+					onFail = func() { calls.finish(call) }
+					failCall = call
+				}
+			}
+			respHeaders := http.Header{"Content-Type": {"application/json"}, "Cache-Control": {"no-store"}, "Content-Length": {strconv.Itoa(len(respData))}}
+			if n.respondMemory(request, respData, http.StatusOK, respHeaders, nil, onFail) {
+				w.status = http.StatusOK
+				return
+			}
+			writeLinuxBinaryReply(w, calls, failCall, respData)
 			return
 		}
 		if isReservedPath(req.URL.Path) {
@@ -231,54 +449,20 @@ func linuxResource(request, data uintptr) {
 		}
 		if n.options.ResourceHandler != nil {
 			resource, err := n.options.ResourceHandler(req)
-			if resource != nil && resource.Body != nil {
-				defer resource.Body.Close()
-			}
 			if err != nil {
+				if resource != nil {
+					if resource.Body != nil {
+						_ = resource.Body.Close()
+					}
+					invokeDiscard(resource.onDone)
+					invokeDiscard(resource.onFail)
+				}
 				w.err = err
 				http.Error(w, "Internal Server Error", 500)
 				return
 			}
 			if resource != nil {
-				status := resource.StatusCode
-				if status == 0 {
-					status = http.StatusOK
-				}
-				if !statusAllowsBody(status) {
-					if resource.Header != nil {
-						w.header = resource.Header.Clone()
-					}
-					w.header.Del("Content-Length")
-					w.WriteHeader(status)
-					return
-				}
-				if resource.Body == nil {
-					w.err = errors.New("missing resource body")
-					http.Error(w, "Missing resource body", 500)
-					return
-				}
-				size, err := resource.Body.Seek(0, io.SeekEnd)
-				if err == nil {
-					_, err = resource.Body.Seek(0, io.SeekStart)
-				}
-				if err != nil || size < 0 {
-					w.err = err
-					if w.err == nil {
-						w.err = errors.New("invalid resource stream")
-					}
-					http.Error(w, "Invalid resource stream", 500)
-					return
-				}
-				if resource.Header != nil {
-					w.header = resource.Header.Clone()
-				}
-				if w.header.Get("Content-Length") == "" {
-					w.header.Set("Content-Length", strconv.FormatInt(size, 10))
-				}
-				w.WriteHeader(status)
-				if req.Method != http.MethodHead {
-					_, w.err = io.Copy(w, resource.Body)
-				}
+				serveLinuxResource(w, n, request, req, resource)
 				return
 			}
 		}
@@ -543,4 +727,93 @@ func (n *nativeWindow) finishResponse(request uintptr, status int, headers http.
 	stream := glib.MemoryInput()
 	defer glib.Unref(stream)
 	n.respondStream(request, stream, 0, status, headers)
+}
+
+// tryRespondFast 在GTK主线程通过GMemoryInputStream同步完成响应，零管道零Goroutine
+// 入参: request 原生请求对象, method 请求方法, res 同步命中资源
+// 返回: bool 是否已同步完成响应
+func (n *nativeWindow) tryRespondFast(request uintptr, method string, res *Resource) bool {
+	rawStatus := res.StatusCode
+	if rawStatus == 0 {
+		rawStatus = http.StatusOK
+	}
+	status := normalizeLinuxStatus(rawStatus)
+	if !statusAllowsBody(rawStatus) {
+		if res.Body != nil {
+			_ = res.Body.Close()
+			res.Body = nil
+		}
+		headers := prepareLinuxHeaders(res.Header, -1, true)
+		stream := glib.MemoryInput()
+		defer glib.Unref(stream)
+		n.sendResponse(request, stream, -1, status, headers)
+		invokeDiscard(res.onDone)
+		return true
+	}
+	if res.Bytes != nil {
+		if len(res.Bytes) > maxMemStreamSize || (len(res.Bytes) > 0 && glib.MemoryInputFromBytes == nil) {
+			return false
+		}
+		headers := prepareLinuxHeaders(res.Header, int64(len(res.Bytes)), false)
+		if method == http.MethodHead {
+			if res.Body != nil {
+				_ = res.Body.Close()
+				res.Body = nil
+			}
+			n.finishEmpty(request, status, headers)
+			invokeDiscard(res.onDone)
+			return true
+		}
+		stream := newLinuxMemoryStream(res.Bytes)
+		if stream == 0 {
+			return false
+		}
+		if res.Body != nil {
+			_ = res.Body.Close()
+			res.Body = nil
+		}
+		invokeDiscard(res.onDone)
+		defer glib.Unref(stream)
+		n.sendResponse(request, stream, int64(len(res.Bytes)), status, headers)
+		return true
+	}
+	if res.Body == nil {
+		invokeDiscard(res.onDone)
+		invokeDiscard(res.onFail)
+		n.reportError(errors.New("missing resource body"))
+		n.finishEmpty(request, 500, nil)
+		return true
+	}
+	return false
+}
+
+// respondMemory 在后台线程构造GMemoryInputStream并投递至GTK线程完成响应，绕过os.Pipe
+// 入参: request 原生请求对象, data 响应字节, status 状态码, headers 响应头, onDone 拷贝完释放回调, onFail 投递失败释放回调
+// 返回: bool 是否已走纯内存快路径提交
+func (n *nativeWindow) respondMemory(request uintptr, data []byte, status int, headers http.Header, onDone, onFail func()) bool {
+	if len(data) > maxMemStreamSize || (len(data) > 0 && glib.MemoryInputFromBytes == nil) {
+		return false
+	}
+	status = normalizeLinuxStatus(status)
+	stream := newLinuxMemoryStream(data)
+	if stream == 0 {
+		return false
+	}
+	invokeDiscard(onDone)
+	size := int64(len(data))
+	discard := func() {
+		glib.Unref(stream)
+		invokeDiscard(onFail)
+	}
+	if err := n.enqueueCleanup(func() {
+		defer glib.Unref(stream)
+		if !n.resources[request] {
+			invokeDiscard(onFail)
+			return
+		}
+		n.respondStream(request, stream, size, status, headers)
+	}, discard); err != nil {
+		discard()
+	}
+	return true
 }

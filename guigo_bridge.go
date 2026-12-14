@@ -108,12 +108,14 @@ const bridgeScriptCore = `(() => {
 			call.reject(error);
 			return;
 		}
-		try {
-			transport.postMessage({type:"accept", id:message.id});
-		} catch (error) {
-			cancel(message.id);
-			call.reject(error);
-			return;
+		if (message.ack) {
+			try {
+				transport.postMessage({type:"accept", id:message.id});
+			} catch (error) {
+				cancel(message.id);
+				call.reject(error);
+				return;
+			}
 		}
 		call.resolve(message.value);
 	};
@@ -182,6 +184,68 @@ const bridgeScriptCore = `(() => {
 							reject(error);
 						}
 					});
+				} finally { release?.(); }
+			},
+			async callRaw(name, args = null, options = {}) {
+				if (closed) throw new Error("document closed");
+				if (typeof name !== "string" || !name) throw new TypeError("method must be a non-empty string");
+				const signal = options?.signal;
+				signal?.throwIfAborted();
+				if (pending.size + uploads.length >= maxPending) throw new Error("too many pending calls");
+				const data = packet(args);
+				let release;
+				if (data.parts) release = await reserve(data.size, signal);
+				try {
+					if (closed) throw new Error("document closed");
+					const id = String(++serial);
+					const headers = {"X-Guigo-Token":bridgeToken, "X-Guigo-Id":id, "X-Guigo-Name":encodeURIComponent(name), "X-Guigo-Raw":"1"};
+					let body;
+					if (data.parts) {
+						headers["X-Guigo-Length"] = String(data.size);
+						const blob = new Blob(data.parts);
+						body = transport.body ? await transport.body(blob) : blob;
+					} else {
+						headers["X-Guigo-Format"] = "json";
+						if (data.args !== null && data.args !== undefined) {
+							headers["Content-Type"] = "application/json";
+							body = JSON.stringify(data.args);
+						}
+					}
+					if (closed) throw new Error("document closed");
+					signal?.throwIfAborted();
+					const controller = new AbortController();
+					const abort = () => {
+						cancel(id);
+						controller.abort(signal.reason);
+					};
+					const cleanup = () => {
+						pending.delete(id);
+						signal?.removeEventListener("abort", abort);
+					};
+					pending.set(id, {cleanup, reject:reason => controller.abort(reason)});
+					signal?.addEventListener("abort", abort, {once:true});
+					try {
+						const response = await transport.fetch("/__guigo/call", {method:"POST", headers, body, signal:controller.signal});
+						cleanup();
+						if (!response.ok) {
+							let failure;
+							if (response.headers.get("X-Guigo-Error") === "1") {
+								try { failure = await response.json(); } catch {}
+							}
+							const error = new Error(failure?.error || "raw call failed");
+							error.name = failure?.errorName || "Error";
+							if (failure?.code) error.code = failure.code;
+							throw error;
+						}
+						return response;
+					} catch (error) {
+						const active = pending.has(id);
+						cleanup();
+						if (signal?.aborted) throw signal.reason;
+						if (closed) throw new Error("document closed");
+						if (active) cancel(id);
+						throw error;
+					}
 				} finally { release?.(); }
 			},
 			on(name, listener) {

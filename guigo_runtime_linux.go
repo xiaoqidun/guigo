@@ -19,13 +19,31 @@ package guigo
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
+	"syscall"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
+)
+
+// Linux三层按需动态库入口、加载状态与默认浏览器启动入口
+var (
+	glib               glibAPI
+	gtk                gtkAPI
+	webkit             webkitAPI
+	linuxLoadMu        sync.Mutex
+	glibLoaded         bool
+	gtkLoaded          bool
+	webkitLoaded       bool
+	webkitLoadedPath   string
+	linuxOpenOnce      sync.Once
+	linuxOpenErr       error
+	linuxLaunchURI     func(string, uintptr, **linuxError) int32
+	linuxOpenErrorFree func(*linuxError)
 )
 
 // linuxError 对应GLib错误结构的原生布局
@@ -52,47 +70,56 @@ type linuxRectangle struct {
 	X, Y, Width, Height int32
 }
 
+// linuxSigAction 对应Linux内核rt_sigaction系统调用的处理器布局
+type linuxSigAction struct {
+	handler  uintptr
+	flags    uintptr
+	restorer uintptr
+	mask     uint64
+}
+
 // glibAPI 保存事件循环、对象模型及GIO基础入口，不依赖GTK或WebKitGTK
 type glibAPI struct {
-	SignalDisconnect func(uintptr, uint64)                                               `symbol:"g_signal_handler_disconnect"`
-	Prgname          func(*byte)                                                         `symbol:"g_set_prgname"`
-	GetPrgname       func() *byte                                                        `symbol:"g_get_prgname"`
-	ValueInit        func(*nativeValue, uintptr) *nativeValue                            `symbol:"g_value_init"`
-	ValueBool        func(*nativeValue, int32)                                           `symbol:"g_value_set_boolean"`
-	ValueObject      func(*nativeValue, uintptr)                                         `symbol:"g_value_set_object"`
-	ValueBoxed       func(uintptr) uintptr                                               `symbol:"g_value_get_boxed"`
-	ValueUnset       func(*nativeValue)                                                  `symbol:"g_value_unset"`
-	SetProperty      func(uintptr, string, *nativeValue)                                 `symbol:"g_object_set_property"`
-	Idle             func(int32, uintptr, uintptr, uintptr) uint32                       `symbol:"g_idle_add_full"`
-	IOErrorQuark     func() uint32                                                       `symbol:"g_io_error_quark"`
-	UnixInput        func(int32, int32) uintptr                                          `symbol:"g_unix_input_stream_new"`
-	Connect          func(uintptr, string, uintptr, uintptr, uintptr, uint32) uint64     `symbol:"g_signal_connect_data"`
-	Ref              func(uintptr) uintptr                                               `symbol:"g_object_ref"`
-	Sink             func(uintptr) uintptr                                               `symbol:"g_object_ref_sink"`
-	Unref            func(uintptr)                                                       `symbol:"g_object_unref"`
-	ObjectNew        func(uintptr, uint32, **byte, *nativeValue) uintptr                 `symbol:"g_object_new_with_properties"`
-	Free             func(unsafe.Pointer)                                                `symbol:"g_free"`
-	ErrorFree        func(*linuxError)                                                   `symbol:"g_error_free"`
-	BytesNew         func(unsafe.Pointer, uintptr) uintptr                               `symbol:"g_bytes_new"`
-	BytesUnref       func(uintptr)                                                       `symbol:"g_bytes_unref"`
-	LoopNew          func(uintptr, int32) uintptr                                        `symbol:"g_main_loop_new"`
-	LoopRun          func(uintptr)                                                       `symbol:"g_main_loop_run"`
-	LoopQuit         func(uintptr)                                                       `symbol:"g_main_loop_quit"`
-	LoopUnref        func(uintptr)                                                       `symbol:"g_main_loop_unref"`
-	ContextIteration func(uintptr, int32) int32                                          `symbol:"g_main_context_iteration"`
-	Timeout          func(int32, uint32, uintptr, uintptr, uintptr) uint32               `symbol:"g_timeout_add_full"`
-	SourceRemove     func(uint32) int32                                                  `symbol:"g_source_remove"`
-	InputRead        func(uintptr, unsafe.Pointer, uintptr, uintptr, **linuxError) int64 `symbol:"g_input_stream_read"`
-	MemoryInput      func() uintptr                                                      `symbol:"g_memory_input_stream_new"`
-	FileNew          func(string) uintptr                                                `symbol:"g_file_new_for_path"`
-	FilePath         func(uintptr) *byte                                                 `symbol:"g_file_get_path"`
-	CancelNew        func() uintptr                                                      `symbol:"g_cancellable_new"`
-	Cancel           func(uintptr)                                                       `symbol:"g_cancellable_cancel"`
-	ListNew          func(uintptr) uintptr                                               `symbol:"g_list_store_new"`
-	ListAppend       func(uintptr, uintptr)                                              `symbol:"g_list_store_append"`
-	ListCount        func(uintptr) uint32                                                `symbol:"g_list_model_get_n_items"`
-	ListItem         func(uintptr, uint32) uintptr                                       `symbol:"g_list_model_get_item"`
-	ListFree         func(*linuxList)                                                    `symbol:"g_slist_free"`
+	SignalDisconnect     func(uintptr, uint64)                                               `symbol:"g_signal_handler_disconnect"`
+	Prgname              func(*byte)                                                         `symbol:"g_set_prgname"`
+	GetPrgname           func() *byte                                                        `symbol:"g_get_prgname"`
+	ValueInit            func(*nativeValue, uintptr) *nativeValue                            `symbol:"g_value_init"`
+	ValueBool            func(*nativeValue, int32)                                           `symbol:"g_value_set_boolean"`
+	ValueObject          func(*nativeValue, uintptr)                                         `symbol:"g_value_set_object"`
+	ValueBoxed           func(uintptr) uintptr                                               `symbol:"g_value_get_boxed"`
+	ValueUnset           func(*nativeValue)                                                  `symbol:"g_value_unset"`
+	SetProperty          func(uintptr, string, *nativeValue)                                 `symbol:"g_object_set_property"`
+	Idle                 func(int32, uintptr, uintptr, uintptr) uint32                       `symbol:"g_idle_add_full"`
+	IOErrorQuark         func() uint32                                                       `symbol:"g_io_error_quark"`
+	UnixInput            func(int32, int32) uintptr                                          `symbol:"g_unix_input_stream_new"`
+	Connect              func(uintptr, string, uintptr, uintptr, uintptr, uint32) uint64     `symbol:"g_signal_connect_data"`
+	Ref                  func(uintptr) uintptr                                               `symbol:"g_object_ref"`
+	Sink                 func(uintptr) uintptr                                               `symbol:"g_object_ref_sink"`
+	Unref                func(uintptr)                                                       `symbol:"g_object_unref"`
+	ObjectNew            func(uintptr, uint32, **byte, *nativeValue) uintptr                 `symbol:"g_object_new_with_properties"`
+	Free                 func(unsafe.Pointer)                                                `symbol:"g_free"`
+	ErrorFree            func(*linuxError)                                                   `symbol:"g_error_free"`
+	BytesNew             func(unsafe.Pointer, uintptr) uintptr                               `symbol:"g_bytes_new"`
+	BytesUnref           func(uintptr)                                                       `symbol:"g_bytes_unref"`
+	LoopNew              func(uintptr, int32) uintptr                                        `symbol:"g_main_loop_new"`
+	LoopRun              func(uintptr)                                                       `symbol:"g_main_loop_run"`
+	LoopQuit             func(uintptr)                                                       `symbol:"g_main_loop_quit"`
+	LoopUnref            func(uintptr)                                                       `symbol:"g_main_loop_unref"`
+	ContextIteration     func(uintptr, int32) int32                                          `symbol:"g_main_context_iteration"`
+	Timeout              func(int32, uint32, uintptr, uintptr, uintptr) uint32               `symbol:"g_timeout_add_full"`
+	SourceRemove         func(uint32) int32                                                  `symbol:"g_source_remove"`
+	InputRead            func(uintptr, unsafe.Pointer, uintptr, uintptr, **linuxError) int64 `symbol:"g_input_stream_read"`
+	MemoryInput          func() uintptr                                                      `symbol:"g_memory_input_stream_new"`
+	MemoryInputFromBytes func(uintptr) uintptr                                               `symbol:"g_memory_input_stream_new_from_bytes"`
+	FileNew              func(string) uintptr                                                `symbol:"g_file_new_for_path"`
+	FilePath             func(uintptr) *byte                                                 `symbol:"g_file_get_path"`
+	CancelNew            func() uintptr                                                      `symbol:"g_cancellable_new"`
+	Cancel               func(uintptr)                                                       `symbol:"g_cancellable_cancel"`
+	ListNew              func(uintptr) uintptr                                               `symbol:"g_list_store_new"`
+	ListAppend           func(uintptr, uintptr)                                              `symbol:"g_list_store_append"`
+	ListCount            func(uintptr) uint32                                                `symbol:"g_list_model_get_n_items"`
+	ListItem             func(uintptr, uint32) uintptr                                       `symbol:"g_list_model_get_item"`
+	ListFree             func(*linuxList)                                                    `symbol:"g_slist_free"`
 }
 
 // gtkAPI 保存GTK4原生对话框、窗口装饰及打印设置入口，按需加载且不依赖WebKitGTK
@@ -192,6 +219,7 @@ type webkitAPI struct {
 	PolicyErrorQuark  func() uint32                                                             `symbol:"webkit_policy_error_quark"`
 	PrintErrorQuark   func() uint32                                                             `symbol:"webkit_print_error_quark"`
 	ContextNew        func() uintptr                                                            `symbol:"webkit_web_context_new"`
+	SetCacheModel     func(uintptr, int32)                                                      `symbol:"webkit_web_context_set_cache_model" optional:"true"`
 	SessionNew        func(string, string) uintptr                                              `symbol:"webkit_network_session_new"`
 	ProxyNew          func(string, uintptr) uintptr                                             `symbol:"webkit_network_proxy_settings_new"`
 	ProxyFree         func(uintptr)                                                             `symbol:"webkit_network_proxy_settings_free"`
@@ -203,6 +231,8 @@ type webkitAPI struct {
 	AddScript         func(uintptr, uintptr)                                                    `symbol:"webkit_user_content_manager_add_script"`
 	ScriptUnref       func(uintptr)                                                             `symbol:"webkit_user_script_unref"`
 	FilterStoreNew    func(string) uintptr                                                      `symbol:"webkit_user_content_filter_store_new"`
+	FilterLoad        func(uintptr, string, uintptr, uintptr, uintptr)                          `symbol:"webkit_user_content_filter_store_load" optional:"true"`
+	FilterLoadFinish  func(uintptr, uintptr, **linuxError) uintptr                              `symbol:"webkit_user_content_filter_store_load_finish" optional:"true"`
 	FilterSave        func(uintptr, string, uintptr, uintptr, uintptr, uintptr)                 `symbol:"webkit_user_content_filter_store_save"`
 	FilterSaveFinish  func(uintptr, uintptr, **linuxError) uintptr                              `symbol:"webkit_user_content_filter_store_save_finish"`
 	FilterUnref       func(uintptr)                                                             `symbol:"webkit_user_content_filter_unref"`
@@ -229,6 +259,7 @@ type webkitAPI struct {
 	HeadersNew        func(int32) uintptr                                                       `symbol:"soup_message_headers_new"`
 	HeadersAppend     func(uintptr, string, string)                                             `symbol:"soup_message_headers_append"`
 	HeadersEach       func(uintptr, uintptr, uintptr)                                           `symbol:"soup_message_headers_foreach"`
+	HeadersGetOne     func(uintptr, string) *byte                                               `symbol:"soup_message_headers_get_one" optional:"true"`
 	NavigationAction  func(uintptr) uintptr                                                     `symbol:"webkit_navigation_policy_decision_get_navigation_action"`
 	ActionRequest     func(uintptr) uintptr                                                     `symbol:"webkit_navigation_action_get_request"`
 	ActionFrameName   func(uintptr) *byte                                                       `symbol:"webkit_navigation_action_get_frame_name"`
@@ -245,22 +276,6 @@ type webkitAPI struct {
 	HitEditable       func(uintptr) int32                                                       `symbol:"webkit_hit_test_result_context_is_editable"`
 	HitSelection      func(uintptr) int32                                                       `symbol:"webkit_hit_test_result_context_is_selection"`
 }
-
-// Linux三层按需动态库入口、加载状态与默认浏览器启动入口
-var (
-	glib               glibAPI
-	gtk                gtkAPI
-	webkit             webkitAPI
-	linuxLoadMu        sync.Mutex
-	glibLoaded         bool
-	gtkLoaded          bool
-	webkitLoaded       bool
-	webkitLoadedPath   string
-	linuxOpenOnce      sync.Once
-	linuxOpenErr       error
-	linuxLaunchURI     func(string, uintptr, **linuxError) int32
-	linuxOpenErrorFree func(*linuxError)
-)
 
 // linuxBool 将Go布尔值转换为GLib的gboolean整数
 // 入参: value 布尔值
@@ -411,6 +426,28 @@ func loadGTK() error {
 	return nil
 }
 
+// resetWebKitGCSignal 在未显式指定JSC_SIGNAL_FOR_GC且SIGUSR1非默认处理时重置为SIG_DFL避免WebKitGTK覆盖告警
+// 返回: linuxSigAction 原信号处理器, bool 是否已重置
+func resetWebKitGCSignal() (linuxSigAction, bool) {
+	if os.Getenv("JSC_SIGNAL_FOR_GC") != "" {
+		return linuxSigAction{}, false
+	}
+	var prev linuxSigAction
+	_, _, errno := syscall.RawSyscall6(syscall.SYS_RT_SIGACTION, uintptr(syscall.SIGUSR1), 0, uintptr(unsafe.Pointer(&prev)), 8, 0, 0)
+	if errno != 0 || prev.handler == 0 {
+		return prev, false
+	}
+	var dfl linuxSigAction
+	_, _, errno = syscall.RawSyscall6(syscall.SYS_RT_SIGACTION, uintptr(syscall.SIGUSR1), uintptr(unsafe.Pointer(&dfl)), uintptr(unsafe.Pointer(&prev)), 8, 0, 0)
+	return prev, errno == 0
+}
+
+// restoreWebKitGCSignal 在WebKitGTK加载失败时恢复原SIGUSR1信号处理器
+// 入参: prev 原信号处理器
+func restoreWebKitGCSignal(prev linuxSigAction) {
+	_, _, _ = syscall.RawSyscall6(syscall.SYS_RT_SIGACTION, uintptr(syscall.SIGUSR1), uintptr(unsafe.Pointer(&prev)), 0, 8, 0, 0)
+}
+
 // loadWebKit 按需加载WebKitGTK6渲染层，仅在创建WebView窗口时触发
 // 入参: path 显式指定的WebKitGTK动态库路径
 // 返回: error 动态库或路径冲突错误
@@ -431,12 +468,16 @@ func loadWebKit(path string) error {
 		}
 		return nil
 	}
+	prevSig, sigReset := resetWebKitGCSignal()
 	library := path
 	if library == "" {
 		library = "libwebkitgtk-6.0.so.4"
 	}
 	var api webkitAPI
 	if err := bindLinuxSymbols([]string{library, "libsoup-3.0.so.0", "libjavascriptcoregtk-6.0.so.1"}, purego.RTLD_NOW|purego.RTLD_GLOBAL, &api); err != nil {
+		if sigReset {
+			restoreWebKitGCSignal(prevSig)
+		}
 		return err
 	}
 	webkit = api

@@ -15,7 +15,9 @@
 package guigo
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"mime"
@@ -25,8 +27,12 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
+
+// maxMemStreamSize 限制纯内存原生流快路径处理的单响应字节上限
+const maxMemStreamSize = 16 << 20
 
 // unixEpochTime 标记用于过滤零值或Unix纪元修改时间的基准时间
 var unixEpochTime = time.Unix(0, 0)
@@ -49,6 +55,54 @@ type parsedOrigin struct {
 	host   string
 	port   string
 	valid  bool
+}
+
+// discardReadSeekCloser 包装只读字节切片流并在关闭时至多触发一次释放回调
+type discardReadSeekCloser struct {
+	*bytes.Reader
+	once    sync.Once
+	discard func()
+}
+
+// invokeFastResourceHandler 调用同步快路径资源处理器并隔离业务异常
+// 入参: fn 快路径处理器, method 请求方法, rawURL 完整请求地址, rangeHeader Range请求头, ifNoneMatch If-None-Match请求头
+// 返回: *Resource 资源响应, bool 是否命中, error 处理器异常
+func invokeFastResourceHandler(fn func(method, rawURL, rangeHeader, ifNoneMatch string) (*Resource, bool), method, rawURL, rangeHeader, ifNoneMatch string) (res *Resource, hit bool, err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			err = fmt.Errorf("resource handler panic: %v", v)
+		}
+	}()
+	res, hit = fn(method, rawURL, rangeHeader, ifNoneMatch)
+	return res, hit, nil
+}
+
+// isReservedLocalURL 零分配判断同源地址路径是否命中宿主保留前缀/__guigo/
+// 入参: origin 预解析宿主来源, raw 同源地址
+// 返回: bool 是否属于保留前缀
+func isReservedLocalURL(origin parsedOrigin, raw string) bool {
+	if len(origin.prefix) > 0 && len(raw) >= len(origin.prefix) && raw[:len(origin.prefix)] == origin.prefix {
+		rest := raw[len(origin.prefix):]
+		if len(rest) == 0 || rest[0] != '/' {
+			return false
+		}
+		if end := strings.IndexAny(rest, "?#"); end >= 0 {
+			rest = rest[:end]
+		}
+		if strings.IndexByte(rest, '%') < 0 && !strings.Contains(rest, "/.") && !strings.Contains(rest, "//") {
+			return rest == "/__guigo" || strings.HasPrefix(rest, "/__guigo/")
+		}
+		unescaped, err := url.PathUnescape(rest)
+		if err != nil {
+			return true
+		}
+		return isReservedPath(unescaped)
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return true
+	}
+	return isReservedPath(u.Path)
 }
 
 // statusAllowsBody 判断HTTP状态码是否允许携带响应体
@@ -365,29 +419,6 @@ func parseOrigin(raw string) parsedOrigin {
 	}
 }
 
-// match 判断目标地址是否与预解析来源同源，支持零分配前缀快路径与大小写端口归一化
-// 入参: raw 待比较地址
-// 返回: bool 是否同源
-func (o parsedOrigin) match(raw string) bool {
-	if !o.valid {
-		return false
-	}
-	if len(o.prefix) > 0 && len(raw) >= len(o.prefix) && raw[:len(o.prefix)] == o.prefix {
-		if len(raw) == len(o.prefix) {
-			return true
-		}
-		next := raw[len(o.prefix)]
-		if next == '/' || next == '?' || next == '#' {
-			return validURLTail(raw[len(o.prefix):])
-		}
-	}
-	target := parseOrigin(raw)
-	if !target.valid {
-		return false
-	}
-	return target.port == o.port && strings.EqualFold(target.scheme, o.scheme) && strings.EqualFold(target.host, o.host)
-}
-
 // externalURL 限制外部浏览器可接受的地址，过滤空白、引号及控制字符
 // 入参: raw 外部地址
 // 返回: bool 是否允许打开
@@ -427,4 +458,36 @@ func resourceAddress(origin, path string) string {
 		u.Path = "/" + u.Path
 	}
 	return u.String()
+}
+
+// match 判断目标地址是否与预解析来源同源，支持零分配前缀快路径与大小写端口归一化
+// 入参: raw 待比较地址
+// 返回: bool 是否同源
+func (o parsedOrigin) match(raw string) bool {
+	if !o.valid {
+		return false
+	}
+	if len(o.prefix) > 0 && len(raw) >= len(o.prefix) && raw[:len(o.prefix)] == o.prefix {
+		if len(raw) == len(o.prefix) {
+			return true
+		}
+		next := raw[len(o.prefix)]
+		if next == '/' || next == '?' || next == '#' {
+			return validURLTail(raw[len(o.prefix):])
+		}
+	}
+	target := parseOrigin(raw)
+	if !target.valid {
+		return false
+	}
+	return target.port == o.port && strings.EqualFold(target.scheme, o.scheme) && strings.EqualFold(target.host, o.host)
+}
+
+// Close 关闭字节流并释放底层缓冲
+// 返回: error 空错误
+func (d *discardReadSeekCloser) Close() error {
+	if d.discard != nil {
+		d.once.Do(func() { invokeDiscard(d.discard) })
+	}
+	return nil
 }
