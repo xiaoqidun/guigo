@@ -35,11 +35,29 @@ type titleBarButtonInfo struct {
 	Rects  [6]rect
 }
 
-// DWM与GDI延迟加载库及内容标题栏子窗口回调
+// DWM与GDI延迟加载库、预缓存过程入口及内容标题栏子窗口回调
 var (
-	dwmapi           = windows.NewLazySystemDLL("dwmapi.dll")
-	gdi32            = windows.NewLazySystemDLL("gdi32.dll")
-	titleBarCallback = syscall.NewCallback(titleBarChildProc)
+	dwmapi                         = windows.NewLazySystemDLL("dwmapi.dll")
+	gdi32                          = windows.NewLazySystemDLL("gdi32.dll")
+	procCreateRectRgn              = gdi32.NewProc("CreateRectRgn")
+	procCombineRgn                 = gdi32.NewProc("CombineRgn")
+	procDeleteObject               = gdi32.NewProc("DeleteObject")
+	procDwmIsCompositionEnabled    = dwmapi.NewProc("DwmIsCompositionEnabled")
+	procDwmSetWindowAttribute      = dwmapi.NewProc("DwmSetWindowAttribute")
+	procDwmDefWindowProc           = dwmapi.NewProc("DwmDefWindowProc")
+	procSetWindowRgn               = user32.NewProc("SetWindowRgn")
+	procGetSystemMetricsForDpi     = user32.NewProc("GetSystemMetricsForDpi")
+	procIsZoomed                   = user32.NewProc("IsZoomed")
+	procClientToScreen             = user32.NewProc("ClientToScreen")
+	procScreenToClient             = user32.NewProc("ScreenToClient")
+	procIsWindowVisible            = user32.NewProc("IsWindowVisible")
+	procGetForegroundWindow        = user32.NewProc("GetForegroundWindow")
+	procSetLayeredWindowAttributes = user32.NewProc("SetLayeredWindowAttributes")
+	procRedrawWindow               = user32.NewProc("RedrawWindow")
+	procGetSystemMenu              = user32.NewProc("GetSystemMenu")
+	procEnableMenuItem             = user32.NewProc("EnableMenuItem")
+	procTrackPopupMenuEx           = user32.NewProc("TrackPopupMenuEx")
+	titleBarCallback               = syscall.NewCallback(titleBarChildProc)
 )
 
 // titleBarColor 将已校验的RGB颜色转换为Win32的COLORREF
@@ -54,7 +72,7 @@ func titleBarColor(value string) uint32 {
 // 入参: r 物理像素矩形
 // 返回: uintptr 区域句柄, error 创建错误
 func titleBarRegion(r rect) (uintptr, error) {
-	region, _, err := gdi32.NewProc("CreateRectRgn").Call(uintptr(r.Left), uintptr(r.Top), uintptr(r.Right), uintptr(r.Bottom))
+	region, _, err := procCreateRectRgn.Call(uintptr(r.Left), uintptr(r.Top), uintptr(r.Right), uintptr(r.Bottom))
 	if region == 0 {
 		return 0, err
 	}
@@ -69,8 +87,8 @@ func combineTitleBarRegion(region uintptr, r rect, mode uintptr) error {
 	if err != nil {
 		return err
 	}
-	defer gdi32.NewProc("DeleteObject").Call(part)
-	ok, _, err := gdi32.NewProc("CombineRgn").Call(region, region, part, mode)
+	defer procDeleteObject.Call(part)
+	ok, _, err := procCombineRgn.Call(region, region, part, mode)
 	if ok == 0 {
 		return err
 	}
@@ -81,9 +99,9 @@ func combineTitleBarRegion(region uintptr, r rect, mode uintptr) error {
 // 入参: hwnd 自有窗口, region 区域句柄
 // 返回: error 应用错误
 func applyTitleBarRegion(hwnd, region uintptr) error {
-	ok, _, err := user32.NewProc("SetWindowRgn").Call(hwnd, region, 1)
+	ok, _, err := procSetWindowRgn.Call(hwnd, region, 1)
 	if ok == 0 {
-		gdi32.NewProc("DeleteObject").Call(region)
+		procDeleteObject.Call(region)
 		return err
 	}
 	return nil
@@ -118,17 +136,17 @@ func titleBarChildProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 	if n != nil && hwnd == n.dragWindow {
 		switch {
 		case msg == 0x84:
-			result, _, _ := user32.NewProc("SendMessageW").Call(n.hwnd, msg, wparam, lparam)
+			result, _, _ := procSendMessageW.Call(n.hwnd, msg, wparam, lparam)
 			return result
 		case msg >= 0xa0 && msg <= 0xad || msg == 0x7b:
-			result, _, _ := user32.NewProc("SendMessageW").Call(n.hwnd, msg, wparam, lparam)
+			result, _, _ := procSendMessageW.Call(n.hwnd, msg, wparam, lparam)
 			return result
 		case msg == 0x20:
-			result, _, _ := user32.NewProc("SendMessageW").Call(n.hwnd, msg, n.hwnd, lparam)
+			result, _, _ := procSendMessageW.Call(n.hwnd, msg, n.hwnd, lparam)
 			return result
 		}
 	}
-	result, _, _ := user32.NewProc("DefWindowProcW").Call(hwnd, msg, wparam, lparam)
+	result, _, _ := procDefWindowProcW.Call(hwnd, msg, wparam, lparam)
 	return result
 }
 
@@ -213,7 +231,7 @@ func (n *nativeWindow) setDragRegions(regions []Rect) error {
 // 入参: index 系统尺寸索引
 // 返回: int32 物理像素尺寸
 func (n *nativeWindow) titleBarMetric(index uintptr) int32 {
-	value, _, _ := user32.NewProc("GetSystemMetricsForDpi").Call(index, uintptr(n.dpi))
+	value, _, _ := procGetSystemMetricsForDpi.Call(index, uintptr(n.dpi))
 	return int32(value)
 }
 
@@ -226,7 +244,7 @@ func (n *nativeWindow) titleBarBorder() int32 {
 // titleBarOffset 返回最大化时移出屏幕的顶部边框高度
 // 返回: int32 内容区域的物理纵向偏移
 func (n *nativeWindow) titleBarOffset() int32 {
-	zoomed, _, _ := user32.NewProc("IsZoomed").Call(n.hwnd)
+	zoomed, _, _ := procIsZoomed.Call(n.hwnd)
 	if zoomed != 0 {
 		return n.titleBarBorder()
 	}
@@ -237,21 +255,21 @@ func (n *nativeWindow) titleBarOffset() int32 {
 // 返回: int32 标题栏高度, rect 系统按钮保留矩形
 func (n *nativeWindow) titleBarBounds() (int32, rect) {
 	var client rect
-	user32.NewProc("GetClientRect").Call(n.hwnd, uintptr(unsafe.Pointer(&client)))
+	procGetClientRect.Call(n.hwnd, uintptr(unsafe.Pointer(&client)))
 	offset := n.titleBarOffset()
 	client.Right = max(0, client.Right)
 	client.Bottom = max(0, client.Bottom-offset)
 	height := n.titleBarMetric(4) + n.titleBarBorder()
 	width := 3 * max(n.pixels(46), n.titleBarMetric(30))
 	origin := point{}
-	user32.NewProc("ClientToScreen").Call(n.hwnd, uintptr(unsafe.Pointer(&origin)))
+	procClientToScreen.Call(n.hwnd, uintptr(unsafe.Pointer(&origin)))
 	origin.Y += offset
-	visible, _, _ := user32.NewProc("IsWindowVisible").Call(n.hwnd)
-	iconic, _, _ := user32.NewProc("IsIconic").Call(n.hwnd)
+	visible, _, _ := procIsWindowVisible.Call(n.hwnd)
+	iconic, _, _ := procIsIconic.Call(n.hwnd)
 	if visible != 0 && iconic == 0 {
 		var buttons titleBarButtonInfo
 		buttons.Size = uint32(unsafe.Sizeof(buttons))
-		user32.NewProc("DefWindowProcW").Call(n.hwnd, 0x33f, 0, uintptr(unsafe.Pointer(&buttons)))
+		procDefWindowProcW.Call(n.hwnd, 0x33f, 0, uintptr(unsafe.Pointer(&buttons)))
 		left, bottom := client.Right, int32(0)
 		for _, index := range []int{2, 3, 4, 5} {
 			r := buttons.Rects[index]
@@ -271,8 +289,8 @@ func (n *nativeWindow) titleBarBounds() (int32, rect) {
 // currentTitleBarInfo 读取当前系统状态并换算逻辑尺寸
 // 返回: TitleBarInfo 标题栏信息
 func (n *nativeWindow) currentTitleBarInfo() TitleBarInfo {
-	foreground, _, _ := user32.NewProc("GetForegroundWindow").Call()
-	zoomed, _, _ := user32.NewProc("IsZoomed").Call(n.hwnd)
+	foreground, _, _ := procGetForegroundWindow.Call()
+	zoomed, _, _ := procIsZoomed.Call(n.hwnd)
 	info := TitleBarInfo{Active: foreground == n.hwnd, Maximized: zoomed != 0, Material: n.options.WindowMaterial}
 	if n.options.TitleBar == TitleBarContent {
 		info.Colors = n.options.TitleBarColors
@@ -292,7 +310,7 @@ func (n *nativeWindow) initializeTitleBar() error {
 		return nil
 	}
 	var composition int32
-	hr, _, _ := dwmapi.NewProc("DwmIsCompositionEnabled").Call(uintptr(unsafe.Pointer(&composition)))
+	hr, _, _ := procDwmIsCompositionEnabled.Call(uintptr(unsafe.Pointer(&composition)))
 	if err := hresult(hr); err != nil {
 		return err
 	}
@@ -311,22 +329,22 @@ func (n *nativeWindow) initializeTitleBar() error {
 	if err != nil {
 		return err
 	}
-	n.contentWindow, _, err = user32.NewProc("CreateWindowExW").Call(0, uintptr(unsafe.Pointer(className)), 0, 0x52000000, 0, 0, 1, 1, n.hwnd, 0, n.app.instanceHandle, 0)
+	n.contentWindow, _, err = procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(className)), 0, 0x52000000, 0, 0, 1, 1, n.hwnd, 0, n.app.instanceHandle, 0)
 	if n.contentWindow == 0 {
 		runtime.KeepAlive(className)
 		return err
 	}
-	n.dragWindow, _, err = user32.NewProc("CreateWindowExW").Call(0x08080000, uintptr(unsafe.Pointer(className)), 0, 0x54000000, 0, 0, 1, 1, n.hwnd, 0, n.app.instanceHandle, 0)
+	n.dragWindow, _, err = procCreateWindowExW.Call(0x08080000, uintptr(unsafe.Pointer(className)), 0, 0x54000000, 0, 0, 1, 1, n.hwnd, 0, n.app.instanceHandle, 0)
 	runtime.KeepAlive(className)
 	if n.dragWindow == 0 {
 		return err
 	}
 	n.app.dragWindows[n.dragWindow] = n
-	ok, _, err := user32.NewProc("SetLayeredWindowAttributes").Call(n.dragWindow, 0, 1, 2)
+	ok, _, err := procSetLayeredWindowAttributes.Call(n.dragWindow, 0, 1, 2)
 	if ok == 0 {
 		return err
 	}
-	ok, _, err = user32.NewProc("SetWindowPos").Call(n.hwnd, 0, 0, 0, 0, 0, 0x37)
+	ok, _, err = procSetWindowPos.Call(n.hwnd, 0, 0, 0, 0, 0, 0x37)
 	if ok == 0 {
 		return err
 	}
@@ -363,14 +381,14 @@ func (n *nativeWindow) applyTitleBarColors(focused bool) error {
 		id    uintptr
 		color uint32
 	}{{20, dark}, {35, background}, {36, foreground}} {
-		hr, _, _ := dwmapi.NewProc("DwmSetWindowAttribute").Call(n.hwnd, attribute.id, uintptr(unsafe.Pointer(&attribute.color)), unsafe.Sizeof(attribute.color))
+		hr, _, _ := procDwmSetWindowAttribute.Call(n.hwnd, attribute.id, uintptr(unsafe.Pointer(&attribute.color)), unsafe.Sizeof(attribute.color))
 		if uint32(hr) != 0x80070057 && uint32(hr) != 0x80004001 {
 			if err := hresult(hr); err != nil {
 				return err
 			}
 		}
 	}
-	user32.NewProc("RedrawWindow").Call(n.hwnd, 0, 0, 0x405)
+	procRedrawWindow.Call(n.hwnd, 0, 0, 0x405)
 	return nil
 }
 
@@ -382,12 +400,12 @@ func (n *nativeWindow) layoutTitleBar() error {
 	}
 	n.titleBarLayout = true
 	defer func() { n.titleBarLayout = false }()
-	iconic, _, _ := user32.NewProc("IsIconic").Call(n.hwnd)
+	iconic, _, _ := procIsIconic.Call(n.hwnd)
 	if iconic != 0 {
 		return nil
 	}
 	var bounds rect
-	user32.NewProc("GetClientRect").Call(n.hwnd, uintptr(unsafe.Pointer(&bounds)))
+	procGetClientRect.Call(n.hwnd, uintptr(unsafe.Pointer(&bounds)))
 	offset := n.titleBarOffset()
 	bounds.Right = max(0, bounds.Right)
 	bounds.Bottom = max(0, bounds.Bottom-offset)
@@ -400,7 +418,7 @@ func (n *nativeWindow) layoutTitleBar() error {
 		if hwnd == n.dragWindow {
 			flags = 0x10
 		}
-		ok, _, err := user32.NewProc("SetWindowPos").Call(hwnd, 0, 0, uintptr(offset), uintptr(bounds.Right), uintptr(bounds.Bottom), flags)
+		ok, _, err := procSetWindowPos.Call(hwnd, 0, 0, uintptr(offset), uintptr(bounds.Right), uintptr(bounds.Bottom), flags)
 		if ok == 0 {
 			return err
 		}
@@ -410,7 +428,7 @@ func (n *nativeWindow) layoutTitleBar() error {
 		return err
 	}
 	if err := combineTitleBarRegion(content, buttons, 4); err != nil {
-		gdi32.NewProc("DeleteObject").Call(content)
+		procDeleteObject.Call(content)
 		return err
 	}
 	if err := applyTitleBarRegion(n.contentWindow, content); err != nil {
@@ -426,10 +444,10 @@ func (n *nativeWindow) layoutDragRegions() error {
 		return nil
 	}
 	var bounds rect
-	user32.NewProc("GetClientRect").Call(n.contentWindow, uintptr(unsafe.Pointer(&bounds)))
+	procGetClientRect.Call(n.contentWindow, uintptr(unsafe.Pointer(&bounds)))
 	_, buttons := n.titleBarBounds()
 	top := rect{Right: bounds.Right}
-	zoomed, _, _ := user32.NewProc("IsZoomed").Call(n.hwnd)
+	zoomed, _, _ := procIsZoomed.Call(n.hwnd)
 	if zoomed == 0 && !n.options.FixedSize {
 		top.Bottom = min(bounds.Bottom, n.titleBarBorder())
 	}
@@ -439,12 +457,12 @@ func (n *nativeWindow) layoutDragRegions() error {
 	}
 	for _, r := range n.dragRegions {
 		if err := combineTitleBarRegion(drag, dragRegionPixels(r, bounds, n.dpi), 2); err != nil {
-			gdi32.NewProc("DeleteObject").Call(drag)
+			procDeleteObject.Call(drag)
 			return err
 		}
 	}
 	if err := combineTitleBarRegion(drag, buttons, 4); err != nil {
-		gdi32.NewProc("DeleteObject").Call(drag)
+		procDeleteObject.Call(drag)
 		return err
 	}
 	return applyTitleBarRegion(n.dragWindow, drag)
@@ -456,7 +474,7 @@ func (n *nativeWindow) layoutDragRegions() error {
 func (n *nativeWindow) titleBarButtonHit(p point) uintptr {
 	var info titleBarButtonInfo
 	info.Size = uint32(unsafe.Sizeof(info))
-	user32.NewProc("DefWindowProcW").Call(n.hwnd, 0x33f, 0, uintptr(unsafe.Pointer(&info)))
+	procDefWindowProcW.Call(n.hwnd, 0x33f, 0, uintptr(unsafe.Pointer(&info)))
 	for _, button := range []struct {
 		index int
 		hit   uintptr
@@ -532,24 +550,24 @@ func (n *nativeWindow) titleBarProc(hwnd, msg, wparam, lparam uintptr) (uintptr,
 	if msg == 0x83 && lparam != 0 {
 		r := *(**rect)(unsafe.Pointer(&lparam))
 		top := r.Top
-		user32.NewProc("DefWindowProcW").Call(hwnd, msg, wparam, lparam)
+		procDefWindowProcW.Call(hwnd, msg, wparam, lparam)
 		r.Top = top
 		return 0, true
 	}
 	var result uintptr
-	handled, _, _ := dwmapi.NewProc("DwmDefWindowProc").Call(hwnd, msg, wparam, lparam, uintptr(unsafe.Pointer(&result)))
+	handled, _, _ := procDwmDefWindowProc.Call(hwnd, msg, wparam, lparam, uintptr(unsafe.Pointer(&result)))
 	if handled != 0 {
 		return result, true
 	}
 	if msg == 0x84 {
 		screen := point{X: int32(int16(lparam)), Y: int32(int16(lparam >> 16))}
 		p := screen
-		user32.NewProc("ScreenToClient").Call(hwnd, uintptr(unsafe.Pointer(&p)))
+		procScreenToClient.Call(hwnd, uintptr(unsafe.Pointer(&p)))
 		p.Y -= n.titleBarOffset()
 		var client rect
-		user32.NewProc("GetClientRect").Call(n.contentWindow, uintptr(unsafe.Pointer(&client)))
+		procGetClientRect.Call(n.contentWindow, uintptr(unsafe.Pointer(&client)))
 		if p.X >= 0 && p.X < client.Right && p.Y >= 0 && p.Y < client.Bottom {
-			zoomed, _, _ := user32.NewProc("IsZoomed").Call(hwnd)
+			zoomed, _, _ := procIsZoomed.Call(hwnd)
 			if zoomed == 0 && !n.options.FixedSize && p.Y < n.titleBarBorder() {
 				if p.X < n.titleBarBorder() {
 					return 13, true
@@ -581,12 +599,12 @@ func (n *nativeWindow) showTitleBarMenu(position uintptr) {
 	if n.closed.Load() || n.app.quitting || n.ctx.Err() != nil || n.app.activeTrayMenu != nil {
 		return
 	}
-	menu, _, _ := user32.NewProc("GetSystemMenu").Call(n.hwnd, 0)
+	menu, _, _ := procGetSystemMenu.Call(n.hwnd, 0)
 	if menu == 0 {
 		return
 	}
-	zoomed, _, _ := user32.NewProc("IsZoomed").Call(n.hwnd)
-	iconic, _, _ := user32.NewProc("IsIconic").Call(n.hwnd)
+	zoomed, _, _ := procIsZoomed.Call(n.hwnd)
+	iconic, _, _ := procIsIconic.Call(n.hwnd)
 	for _, item := range []struct {
 		command uintptr
 		enabled bool
@@ -601,16 +619,16 @@ func (n *nativeWindow) showTitleBarMenu(position uintptr) {
 		if !item.enabled {
 			flags = 1
 		}
-		user32.NewProc("EnableMenuItem").Call(menu, item.command, flags)
+		procEnableMenuItem.Call(menu, item.command, flags)
 	}
 	n.app.modalActive++
 	defer n.app.leaveModal()
 	x, y := int32(int16(position)), int32(int16(position>>16))
-	user32.NewProc("SetForegroundWindow").Call(n.hwnd)
-	command, _, _ := user32.NewProc("TrackPopupMenuEx").Call(menu, 0x102, uintptr(x), uintptr(y), n.hwnd, 0)
-	user32.NewProc("PostMessageW").Call(n.hwnd, 0, 0, 0)
+	procSetForegroundWindow.Call(n.hwnd)
+	command, _, _ := procTrackPopupMenuEx.Call(menu, 0x102, uintptr(x), uintptr(y), n.hwnd, 0)
+	procPostMessageW.Call(n.hwnd, 0, 0, 0)
 	if command != 0 && !n.closed.Load() && !n.app.quitting {
-		user32.NewProc("SendMessageW").Call(n.hwnd, 0x112, command, position)
+		procSendMessageW.Call(n.hwnd, 0x112, command, position)
 	}
 }
 
@@ -618,7 +636,7 @@ func (n *nativeWindow) showTitleBarMenu(position uintptr) {
 func (n *nativeWindow) scheduleTitleBarChange() {
 	if n.hwnd != 0 && n.titleBarReady && !n.titleBarPending {
 		n.titleBarPending = true
-		ok, _, _ := user32.NewProc("PostMessageW").Call(n.hwnd, 0x8003, 0, 0)
+		ok, _, _ := procPostMessageW.Call(n.hwnd, 0x8003, 0, 0)
 		if ok == 0 {
 			n.titleBarPending = false
 		}

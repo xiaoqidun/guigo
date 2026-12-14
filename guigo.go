@@ -16,6 +16,7 @@
 package guigo
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -29,8 +30,13 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 )
 
+// maxPooledJSONBuffer 限制JSON编码池保留的单个缓冲区容量上限
+const maxPooledJSONBuffer = 4 << 20
+
+// 窗口标题栏显示模式常量
 const (
 	// TitleBarSystem 使用系统标题栏，为默认值
 	TitleBarSystem TitleBarMode = "system"
@@ -38,6 +44,7 @@ const (
 	TitleBarContent TitleBarMode = "content"
 )
 
+// 窗口背景材质常量
 const (
 	// WindowSolid 使用纯色窗口材质，为默认值
 	WindowSolid WindowMaterial = "solid"
@@ -45,6 +52,32 @@ const (
 	WindowMicaAlt WindowMaterial = "micaAlt"
 	// WindowAcrylic 使用亚克力窗口材质
 	WindowAcrylic WindowMaterial = "acrylic"
+)
+
+// 宿主公开错误值与池化JSON编码缓冲
+var (
+	// ErrUnsupportedPlatform 表示当前平台没有可用宿主实现
+	ErrUnsupportedPlatform = errors.New("unsupported platform")
+	// ErrCanceled 表示用户取消操作
+	ErrCanceled = errors.New("canceled")
+	// ErrClosed 表示应用、窗口、托盘或实例已经关闭
+	ErrClosed = errors.New("closed")
+	// ErrAlreadyRunning 表示当前进程已有活动应用循环
+	ErrAlreadyRunning = errors.New("another Run is active")
+	// ErrDialogBusy 表示当前宿主已有活动文件对话框
+	ErrDialogBusy = errors.New("another dialog is active")
+	// ErrRuntimeUnavailable 表示系统原生浏览器或窗口运行时不可用
+	ErrRuntimeUnavailable = errors.New("native runtime unavailable")
+	// jsonBufferPool 复用关闭HTML转义的JSON编码缓冲
+	jsonBufferPool = sync.Pool{
+		New: func() any {
+			jb := &jsonBuffer{}
+			jb.buf.Grow(4096)
+			jb.enc = json.NewEncoder(&jb.buf)
+			jb.enc.SetEscapeHTML(false)
+			return jb
+		},
+	}
 )
 
 // HandlerFunc 异步处理页面通过window.guigo.call(name, args, {signal})发起的调用
@@ -206,20 +239,11 @@ type envelope struct {
 	Code      string `json:"code,omitempty"`
 }
 
-var (
-	// ErrUnsupportedPlatform 表示当前平台没有可用宿主实现
-	ErrUnsupportedPlatform = errors.New("unsupported platform")
-	// ErrCanceled 表示用户取消操作
-	ErrCanceled = errors.New("canceled")
-	// ErrClosed 表示应用、窗口、托盘或实例已经关闭
-	ErrClosed = errors.New("closed")
-	// ErrAlreadyRunning 表示当前进程已有活动应用循环
-	ErrAlreadyRunning = errors.New("another Run is active")
-	// ErrDialogBusy 表示当前宿主已有活动文件对话框
-	ErrDialogBusy = errors.New("another dialog is active")
-	// ErrRuntimeUnavailable 表示系统原生浏览器或窗口运行时不可用
-	ErrRuntimeUnavailable = errors.New("native runtime unavailable")
-)
+// jsonBuffer 绑定池化字节缓冲与关闭HTML转义的JSON编码器
+type jsonBuffer struct {
+	buf bytes.Buffer
+	enc *json.Encoder
+}
 
 // SupportsWindowMaterial 查询当前平台是否提供指定窗口材质，空值视为WindowSolid
 // 入参: material 窗口材质
@@ -489,25 +513,75 @@ func dispatch(ctx context.Context, bindings map[string]HandlerFunc, call envelop
 	return
 }
 
-// marshalReply 编码调用结果并保留编码错误的响应标识
+// acquireJSONBuffer 从缓冲池取出已复位的JSON编码缓冲与编码器
+// 返回: *jsonBuffer 池化编码缓冲
+func acquireJSONBuffer() *jsonBuffer {
+	jb := jsonBufferPool.Get().(*jsonBuffer)
+	jb.buf.Reset()
+	return jb
+}
+
+// releaseJSONBuffer 将不超过容量上限的JSON编码缓冲归还缓冲池
+// 入参: jb 池化编码缓冲
+func releaseJSONBuffer(jb *jsonBuffer) {
+	if jb == nil || jb.buf.Cap() > maxPooledJSONBuffer {
+		return
+	}
+	jb.buf.Reset()
+	jsonBufferPool.Put(jb)
+}
+
+// marshalJSONBuffer 以不转义HTML的方式将值编码到池化缓冲区并去除末尾换行
+// 入参: value 待编码值
+// 返回: *jsonBuffer 池化编码缓冲, []byte 编码切片, error 编码错误
+func marshalJSONBuffer(value any) (*jsonBuffer, []byte, error) {
+	jb := acquireJSONBuffer()
+	if err := jb.enc.Encode(value); err != nil {
+		releaseJSONBuffer(jb)
+		return nil, nil, err
+	}
+	raw := jb.buf.Bytes()
+	if len(raw) > 0 && raw[len(raw)-1] == '\n' {
+		raw = raw[:len(raw)-1]
+	}
+	return jb, raw, nil
+}
+
+// marshalReplyBuffer 将调用结果编码到池化缓冲区并保留编码错误的响应标识
 // 入参: reply 调用结果
-// 返回: []byte 响应数据
-func marshalReply(reply envelope) (data []byte) {
+// 返回: *jsonBuffer 池化编码缓冲, []byte 响应切片
+func marshalReplyBuffer(reply envelope) (jb *jsonBuffer, data []byte) {
 	defer func() {
 		if recover() != nil {
+			releaseJSONBuffer(jb)
 			reply.Value = nil
 			reply.Error = "result is not JSON encodable"
-			data, _ = json.Marshal(reply)
+			jb, data, _ = marshalJSONBuffer(reply)
 		}
 	}()
-	data, err := json.Marshal(reply)
+	var err error
+	jb, data, err = marshalJSONBuffer(reply)
 	if err == nil {
-		return data
+		return jb, data
 	}
 	reply.Value = nil
 	reply.Error = "result is not JSON encodable"
-	data, _ = json.Marshal(reply)
-	return data
+	jb, data, _ = marshalJSONBuffer(reply)
+	return jb, data
+}
+
+// marshalReply 编码调用结果并保留编码错误的响应标识
+// 入参: reply 调用结果
+// 返回: []byte 响应数据
+func marshalReply(reply envelope) []byte {
+	buf, raw := marshalReplyBuffer(reply)
+	if buf == nil {
+		return nil
+	}
+	out := make([]byte, len(raw))
+	copy(out, raw)
+	releaseJSONBuffer(buf)
+	return out
 }
 
 // validateAppID 检查应用标识及目录字符限制
@@ -629,7 +703,7 @@ func validateWindow(o *WindowOptions) error {
 	o.Width, o.Height = clampWindowSize(*o, o.Width, o.Height)
 	if o.Handler == nil {
 		if o.FS != nil {
-			o.Handler = fileHandler{http.FileServerFS(o.FS)}
+			o.Handler = fileHandler{Handler: http.FileServerFS(o.FS), fsys: o.FS}
 		} else {
 			o.Handler = http.NotFoundHandler()
 		}
@@ -683,10 +757,11 @@ func (w *Window) Emit(name string, value any) error {
 	if name == "" {
 		return errors.New("empty event name")
 	}
-	b, err := json.Marshal(envelope{Type: "event", Name: name, Value: value})
+	buf, b, err := marshalJSONBuffer(envelope{Type: "event", Name: name, Value: value})
 	if err != nil {
 		return err
 	}
+	defer releaseJSONBuffer(buf)
 	return w.native.emit(b)
 }
 

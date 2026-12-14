@@ -1053,17 +1053,25 @@ func linuxMessage(manager, value, data uintptr) {
 	case "call":
 		call, err := calls.add(message)
 		if err != nil {
-			n.evaluate(n.receiveScript(marshalReply(envelope{Type: "reply", ID: message.ID, Error: err.Error()})))
+			buf, raw := marshalReplyBuffer(envelope{Type: "reply", ID: message.ID, Error: err.Error()})
+			script := n.receiveScript(raw)
+			releaseJSONBuffer(buf)
+			n.evaluate(script)
 			return
 		}
 		if message.Binary {
-			n.evaluate(n.receiveScript(marshalReply(envelope{Type: "upload", ID: message.ID})))
+			buf, raw := marshalReplyBuffer(envelope{Type: "upload", ID: message.ID})
+			script := n.receiveScript(raw)
+			releaseJSONBuffer(buf)
+			n.evaluate(script)
 			return
 		}
 		generation := n.generation
 		go func() {
 			reply := calls.run(call, n.options.Bindings, nil, 0)
-			script := n.receiveScript(marshalReply(reply))
+			buf, raw := marshalReplyBuffer(reply)
+			script := n.receiveScript(raw)
+			releaseJSONBuffer(buf)
 			if err := n.enqueue(func() {
 				if !n.isClosed() && generation == n.generation && n.pageCtx.Err() == nil {
 					n.evaluate(script)

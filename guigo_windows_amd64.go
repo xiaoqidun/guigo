@@ -30,6 +30,7 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -39,8 +40,82 @@ import (
 const (
 	resourceOrigin      = "https://guigo.localhost"
 	maxPendingEvents    = 1024
+	maxPooledWideCap    = 2 << 20
 	printerPropsTimerID = 0x5001
 	closeProbeTimeout   = 500 * time.Millisecond
+)
+
+// Win32与COM延迟加载库、预缓存过程入口、当前应用宿主状态及原生回调入口
+var (
+	user32                            = windows.NewLazySystemDLL("user32.dll")
+	ole32                             = windows.NewLazySystemDLL("ole32.dll")
+	shell32                           = windows.NewLazySystemDLL("shell32.dll")
+	kernel32                          = windows.NewLazySystemDLL("kernel32.dll")
+	procGetMessageW                   = user32.NewProc("GetMessageW")
+	procPeekMessageW                  = user32.NewProc("PeekMessageW")
+	procTranslateMessage              = user32.NewProc("TranslateMessage")
+	procDispatchMessageW              = user32.NewProc("DispatchMessageW")
+	procDefWindowProcW                = user32.NewProc("DefWindowProcW")
+	procPostMessageW                  = user32.NewProc("PostMessageW")
+	procSendMessageW                  = user32.NewProc("SendMessageW")
+	procPostQuitMessage               = user32.NewProc("PostQuitMessage")
+	procMsgWaitForMultipleObjects     = user32.NewProc("MsgWaitForMultipleObjects")
+	procRegisterClassExW              = user32.NewProc("RegisterClassExW")
+	procUnregisterClassW              = user32.NewProc("UnregisterClassW")
+	procCreateWindowExW               = user32.NewProc("CreateWindowExW")
+	procDestroyWindow                 = user32.NewProc("DestroyWindow")
+	procLoadCursorW                   = user32.NewProc("LoadCursorW")
+	procGetClientRect                 = user32.NewProc("GetClientRect")
+	procGetWindowRect                 = user32.NewProc("GetWindowRect")
+	procFillRect                      = user32.NewProc("FillRect")
+	procSetWindowPos                  = user32.NewProc("SetWindowPos")
+	procSetWindowTextW                = user32.NewProc("SetWindowTextW")
+	procShowWindow                    = user32.NewProc("ShowWindow")
+	procIsIconic                      = user32.NewProc("IsIconic")
+	procSetForegroundWindow           = user32.NewProc("SetForegroundWindow")
+	procEndMenu                       = user32.NewProc("EndMenu")
+	procMonitorFromWindow             = user32.NewProc("MonitorFromWindow")
+	procGetMonitorInfoW               = user32.NewProc("GetMonitorInfoW")
+	procSetThreadDpiAwarenessContext  = user32.NewProc("SetThreadDpiAwarenessContext")
+	procGetDpiForSystem               = user32.NewProc("GetDpiForSystem")
+	procGetDpiForWindow               = user32.NewProc("GetDpiForWindow")
+	procAdjustWindowRectExForDpi      = user32.NewProc("AdjustWindowRectExForDpi")
+	procCoInitializeEx                = ole32.NewProc("CoInitializeEx")
+	procCoUninitialize                = ole32.NewProc("CoUninitialize")
+	procCoTaskMemFree                 = ole32.NewProc("CoTaskMemFree")
+	procCoCreateFreeThreadedMarshaler = ole32.NewProc("CoCreateFreeThreadedMarshaler")
+	procGetCurrentThreadId            = kernel32.NewProc("GetCurrentThreadId")
+	procGetModuleHandleW              = kernel32.NewProc("GetModuleHandleW")
+	procOpenProcess                   = kernel32.NewProc("OpenProcess")
+	procCloseHandle                   = kernel32.NewProc("CloseHandle")
+	procDragAcceptFiles               = shell32.NewProc("DragAcceptFiles")
+	procDragQueryFileW                = shell32.NewProc("DragQueryFileW")
+	procDragFinish                    = shell32.NewProc("DragFinish")
+	procShellExecuteW                 = shell32.NewProc("ShellExecuteW")
+	procSHGetPropertyStoreForWindow   = shell32.NewProc("SHGetPropertyStoreForWindow")
+	procGetStockObject                = gdi32.NewProc("GetStockObject")
+	procDwmGetWindowAttribute         = dwmapi.NewProc("DwmGetWindowAttribute")
+	wideBufferPool                    = sync.Pool{
+		New: func() any {
+			return &wideBuffer{data: make([]uint16, 0, 4096)}
+		},
+	}
+	activeApp     atomic.Pointer[nativeApp]
+	hostCallback  = syscall.NewCallback(hostWindowProc)
+	wndCallback   = syscall.NewCallback(windowProc)
+	callbackTable = [4]uintptr{
+		syscall.NewCallback(callbackQuery),
+		syscall.NewCallback(callbackAdd),
+		syscall.NewCallback(callbackRelease),
+		syscall.NewCallback(callbackInvoke),
+	}
+	scalarCallbackTable = [4]uintptr{
+		syscall.NewCallback(callbackQuery),
+		syscall.NewCallback(callbackAdd),
+		syscall.NewCallback(callbackRelease),
+		syscall.NewCallback(scalarCallbackInvoke),
+	}
+	callbackRoots sync.Map
 )
 
 // rect 保存Win32客户区矩形
@@ -144,6 +219,8 @@ type nativeApp struct {
 	titleClassAtom            uintptr
 	mu                        sync.Mutex
 	queue                     []queuedCall
+	queuePosted               bool
+	postMessage               func(uintptr, uintptr) error
 	topQueue                  []func()
 	windows                   map[uintptr]*nativeWindow
 	dragWindows               map[uintptr]*nativeWindow
@@ -160,9 +237,10 @@ type nativeApp struct {
 	dialogActive              atomic.Bool
 	modalActive               int
 	quitAfterModal            bool
-	pumpingExit               bool
+	pumpingExit               int
 	lastSystemDark            bool
 	envs                      map[windowsEnvKey]*windowsEnv
+	mta                       *mtaPool
 	readyWG                   sync.WaitGroup
 	closeWG                   sync.WaitGroup
 	onCloseReady              atomic.Bool
@@ -235,52 +313,99 @@ type queuedCall struct {
 	discard func()
 }
 
-// Win32与COM延迟加载库、当前应用宿主状态及原生回调入口
-var (
-	user32        = windows.NewLazySystemDLL("user32.dll")
-	ole32         = windows.NewLazySystemDLL("ole32.dll")
-	shell32       = windows.NewLazySystemDLL("shell32.dll")
-	kernel32      = windows.NewLazySystemDLL("kernel32.dll")
-	activeApp     atomic.Pointer[nativeApp]
-	hostCallback  = syscall.NewCallback(hostWindowProc)
-	wndCallback   = syscall.NewCallback(windowProc)
-	callbackTable = [4]uintptr{
-		syscall.NewCallback(callbackQuery),
-		syscall.NewCallback(callbackAdd),
-		syscall.NewCallback(callbackRelease),
-		syscall.NewCallback(callbackInvoke),
+// wideBuffer 保存可池化复用的以零结尾UTF16编码缓冲
+type wideBuffer struct {
+	data []uint16
+}
+
+// appendWide 过滤空字符并将UTF8字符串编码为以零结尾的UTF16切片追加至目标缓冲
+// 入参: dst 目标缓冲, s 输入字符串
+// 返回: []uint16 以零结尾的UTF16切片
+func appendWide(dst []uint16, s string) []uint16 {
+	if strings.IndexByte(s, 0) >= 0 {
+		s = strings.ReplaceAll(s, "\x00", "")
 	}
-	scalarCallbackTable = [4]uintptr{
-		syscall.NewCallback(callbackQuery),
-		syscall.NewCallback(callbackAdd),
-		syscall.NewCallback(callbackRelease),
-		syscall.NewCallback(scalarCallbackInvoke),
+	start := len(dst)
+	need := start + len(s) + 1
+	if cap(dst) < need {
+		grown := make([]uint16, start, need)
+		copy(grown, dst)
+		dst = grown
 	}
-	callbackRoots sync.Map
-)
+	out := dst[:need]
+	n := start
+	for i := 0; i < len(s); {
+		for i+8 <= len(s) {
+			c0, c1, c2, c3 := s[i], s[i+1], s[i+2], s[i+3]
+			c4, c5, c6, c7 := s[i+4], s[i+5], s[i+6], s[i+7]
+			if (c0|c1|c2|c3|c4|c5|c6|c7)&0x80 != 0 {
+				break
+			}
+			dst8 := out[n : n+8]
+			dst8[0] = uint16(c0)
+			dst8[1] = uint16(c1)
+			dst8[2] = uint16(c2)
+			dst8[3] = uint16(c3)
+			dst8[4] = uint16(c4)
+			dst8[5] = uint16(c5)
+			dst8[6] = uint16(c6)
+			dst8[7] = uint16(c7)
+			n += 8
+			i += 8
+		}
+		if i >= len(s) {
+			break
+		}
+		if c := s[i]; c < 0x80 {
+			out[n] = uint16(c)
+			n++
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r <= 0xffff {
+			out[n] = uint16(r)
+			n++
+		} else {
+			r1, r2 := utf16.EncodeRune(r)
+			out[n] = uint16(r1)
+			out[n+1] = uint16(r2)
+			n += 2
+		}
+		i += size
+	}
+	out[n] = 0
+	return out[:n+1]
+}
+
+// acquireWideBytes 从缓冲池取得缓冲并将字节切片编码为以零结尾的UTF16
+// 入参: b 字节切片
+// 返回: *wideBuffer 池化UTF16缓冲
+func acquireWideBytes(b []byte) *wideBuffer {
+	buf := wideBufferPool.Get().(*wideBuffer)
+	if len(b) == 0 {
+		buf.data = append(buf.data[:0], 0)
+		return buf
+	}
+	buf.data = appendWide(buf.data[:0], unsafe.String(&b[0], len(b)))
+	return buf
+}
+
+// releaseWideBuffer 将不超过容量上限的UTF16缓冲归还缓冲池
+// 入参: buf 池化UTF16缓冲
+func releaseWideBuffer(buf *wideBuffer) {
+	if buf == nil || cap(buf.data) > maxPooledWideCap {
+		return
+	}
+	buf.data = buf.data[:0]
+	wideBufferPool.Put(buf)
+}
 
 // wideSlice 过滤空字符并将字符串编码为以零结尾的UTF16切片
 // 入参: s 字符串
 // 返回: []uint16 以零结尾的UTF16切片
 func wideSlice(s string) []uint16 {
-	if strings.IndexByte(s, 0) >= 0 {
-		s = strings.ReplaceAll(s, "\x00", "")
-	}
-	a := make([]uint16, 0, len(s)+1)
-	for _, r := range s {
-		a = utf16.AppendRune(a, r)
-	}
-	return append(a, 0)
-}
-
-// wideBytes 过滤空字节并将字节切片编码为以零结尾的UTF16切片
-// 入参: b 字节切片
-// 返回: []uint16 以零结尾的UTF16切片
-func wideBytes(b []byte) []uint16 {
-	if len(b) == 0 {
-		return []uint16{0}
-	}
-	return wideSlice(unsafe.String(&b[0], len(b)))
+	return appendWide(nil, s)
 }
 
 // wide 过滤空字符并将字符串编码为UTF16指针
@@ -290,14 +415,61 @@ func wide(s string) *uint16 {
 	return &wideSlice(s)[0]
 }
 
-// com 调用COM虚函数
+// com 调用COM虚函数，15个以内参数使用栈上定长数组避免堆分配
 // 入参: object 接口对象, index 方法索引, args 方法参数
 // 返回: uintptr 调用结果
 //
 //go:uintptrescapes
 func com(object *comObject, index int, args ...uintptr) uintptr {
 	fn := *(*uintptr)(unsafe.Add(unsafe.Pointer(object.table), uintptr(index)*unsafe.Sizeof(uintptr(0))))
-	r, _, _ := syscall.SyscallN(fn, append([]uintptr{uintptr(unsafe.Pointer(object))}, args...)...)
+	if len(args) < 16 {
+		var argv [16]uintptr
+		argv[0] = uintptr(unsafe.Pointer(object))
+		copy(argv[1:], args)
+		r, _, _ := syscall.SyscallN(fn, argv[:len(args)+1]...)
+		runtime.KeepAlive(object)
+		return r
+	}
+	argv := make([]uintptr, len(args)+1)
+	argv[0] = uintptr(unsafe.Pointer(object))
+	copy(argv[1:], args)
+	r, _, _ := syscall.SyscallN(fn, argv...)
+	runtime.KeepAlive(object)
+	return r
+}
+
+// com1 调用单参数COM虚函数，避免变参切片在调用点逃逸分配
+// 入参: object 接口对象, index 方法索引, a1 第一参数
+// 返回: uintptr 调用结果
+//
+//go:uintptrescapes
+func com1(object *comObject, index int, a1 uintptr) uintptr {
+	fn := *(*uintptr)(unsafe.Add(unsafe.Pointer(object.table), uintptr(index)*unsafe.Sizeof(uintptr(0))))
+	r, _, _ := syscall.SyscallN(fn, uintptr(unsafe.Pointer(object)), a1)
+	runtime.KeepAlive(object)
+	return r
+}
+
+// com2 调用双参数COM虚函数，避免变参切片在调用点逃逸分配
+// 入参: object 接口对象, index 方法索引, a1 第一参数, a2 第二参数
+// 返回: uintptr 调用结果
+//
+//go:uintptrescapes
+func com2(object *comObject, index int, a1, a2 uintptr) uintptr {
+	fn := *(*uintptr)(unsafe.Add(unsafe.Pointer(object.table), uintptr(index)*unsafe.Sizeof(uintptr(0))))
+	r, _, _ := syscall.SyscallN(fn, uintptr(unsafe.Pointer(object)), a1, a2)
+	runtime.KeepAlive(object)
+	return r
+}
+
+// com3 调用三参数COM虚函数，避免变参切片在调用点逃逸分配
+// 入参: object 接口对象, index 方法索引, a1 第一参数, a2 第二参数, a3 第三参数
+// 返回: uintptr 调用结果
+//
+//go:uintptrescapes
+func com3(object *comObject, index int, a1, a2, a3 uintptr) uintptr {
+	fn := *(*uintptr)(unsafe.Add(unsafe.Pointer(object.table), uintptr(index)*unsafe.Sizeof(uintptr(0))))
+	r, _, _ := syscall.SyscallN(fn, uintptr(unsafe.Pointer(object)), a1, a2, a3)
 	runtime.KeepAlive(object)
 	return r
 }
@@ -325,13 +497,13 @@ func release(p *comObject) {
 // 返回: string 字符串, error 调用错误
 func comString(object *comObject, index int) (string, error) {
 	var p *uint16
-	if err := hresult(com(object, index, uintptr(unsafe.Pointer(&p)))); err != nil {
+	if err := hresult(com1(object, index, uintptr(unsafe.Pointer(&p)))); err != nil {
 		return "", err
 	}
 	if p == nil {
 		return "", nil
 	}
-	defer ole32.NewProc("CoTaskMemFree").Call(uintptr(unsafe.Pointer(p)))
+	defer procCoTaskMemFree.Call(uintptr(unsafe.Pointer(p)))
 	return windows.UTF16PtrToString(p), nil
 }
 
@@ -543,6 +715,7 @@ func runApp(parent context.Context, o AppOptions) error {
 		windows:        make(map[uintptr]*nativeWindow),
 		dragWindows:    make(map[uintptr]*nativeWindow),
 		envs:           make(map[windowsEnvKey]*windowsEnv),
+		mta:            newDefaultMTAPool(),
 		lastSystemDark: systemDark(),
 	}
 	if !activeApp.CompareAndSwap(nil, a) {
@@ -564,27 +737,27 @@ func runApp(parent context.Context, o AppOptions) error {
 	a.iconData = iconBytes
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	tid, _, _ := kernel32.NewProc("GetCurrentThreadId").Call()
+	tid, _, _ := procGetCurrentThreadId.Call()
 	a.threadID = uint32(tid)
 	defer func() {
 		var msg message
 		for {
-			ok, _, _ := user32.NewProc("PeekMessageW").Call(uintptr(unsafe.Pointer(&msg)), 0, 0x12, 0x12, 1)
+			ok, _, _ := procPeekMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0x12, 0x12, 1)
 			if ok == 0 {
 				break
 			}
 		}
 	}()
-	if proc := user32.NewProc("SetThreadDpiAwarenessContext"); proc.Find() == nil {
-		old, _, err := proc.Call(^uintptr(3))
+	if procSetThreadDpiAwarenessContext.Find() == nil {
+		old, _, err := procSetThreadDpiAwarenessContext.Call(^uintptr(3))
 		if old == 0 {
 			return fmt.Errorf("set DPI awareness: %w", err)
 		}
-		defer proc.Call(old)
+		defer procSetThreadDpiAwarenessContext.Call(old)
 	}
 	a.dpi = 96
-	if proc := user32.NewProc("GetDpiForSystem"); proc.Find() == nil {
-		dpi, _, _ := proc.Call()
+	if procGetDpiForSystem.Find() == nil {
+		dpi, _, _ := procGetDpiForSystem.Call()
 		if dpi != 0 {
 			a.dpi = uint32(dpi)
 		}
@@ -595,29 +768,30 @@ func runApp(parent context.Context, o AppOptions) error {
 		a.readyWG.Wait()
 		a.closeWG.Wait()
 	}()
-	hr, _, _ := ole32.NewProc("CoInitializeEx").Call(0, 2)
+	hr, _, _ := procCoInitializeEx.Call(0, 2)
 	if err := hresult(hr); err != nil {
 		return err
 	}
 	defer func() {
+		a.mta.close()
 		releaseRuntimes()
-		ole32.NewProc("CoUninitialize").Call()
+		procCoUninitialize.Call()
 	}()
 	if err := parent.Err(); err != nil {
 		return err
 	}
-	a.instanceHandle, _, _ = kernel32.NewProc("GetModuleHandleW").Call(0)
+	a.instanceHandle, _, _ = procGetModuleHandleW.Call(0)
 	hostClassName := wide("GUIGo.App.Host")
 	hostClass := windowClass{Proc: hostCallback, Instance: a.instanceHandle, Name: hostClassName}
 	hostClass.Size = uint32(unsafe.Sizeof(hostClass))
-	hostAtom, _, e := user32.NewProc("RegisterClassExW").Call(uintptr(unsafe.Pointer(&hostClass)))
+	hostAtom, _, e := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&hostClass)))
 	if hostAtom == 0 && e != syscall.Errno(1410) {
 		return e
 	}
 	if hostAtom != 0 {
-		defer func() { user32.NewProc("UnregisterClassW").Call(hostAtom, a.instanceHandle) }()
+		defer func() { procUnregisterClassW.Call(hostAtom, a.instanceHandle) }()
 	}
-	a.hostHWND, _, e = user32.NewProc("CreateWindowExW").Call(0, uintptr(unsafe.Pointer(hostClassName)), 0, 0, 0, 0, 0, 0, 0, 0, a.instanceHandle, 0)
+	a.hostHWND, _, e = procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(hostClassName)), 0, 0, 0, 0, 0, 0, 0, 0, a.instanceHandle, 0)
 	runtime.KeepAlive(hostClassName)
 	if a.hostHWND == 0 {
 		return e
@@ -635,6 +809,7 @@ func runApp(parent context.Context, o AppOptions) error {
 		close(a.done)
 		queue := a.queue
 		a.queue = nil
+		a.queuePosted = false
 		a.topQueue = nil
 		var live []*nativeWindow
 		for _, w := range a.windows {
@@ -659,15 +834,15 @@ func runApp(parent context.Context, o AppOptions) error {
 			}
 		}
 		a.envs = nil
-		user32.NewProc("DestroyWindow").Call(a.hostHWND)
+		procDestroyWindow.Call(a.hostHWND)
 		if a.titleClassAtom != 0 {
-			user32.NewProc("UnregisterClassW").Call(a.titleClassAtom, a.instanceHandle)
+			procUnregisterClassW.Call(a.titleClassAtom, a.instanceHandle)
 		}
 		if a.contentClassAtom != 0 {
-			user32.NewProc("UnregisterClassW").Call(a.contentClassAtom, a.instanceHandle)
+			procUnregisterClassW.Call(a.contentClassAtom, a.instanceHandle)
 		}
 		if a.windowClassAtom != 0 {
-			user32.NewProc("UnregisterClassW").Call(a.windowClassAtom, a.instanceHandle)
+			procUnregisterClassW.Call(a.windowClassAtom, a.instanceHandle)
 		}
 	}()
 	stopCancel := context.AfterFunc(a.ctx, func() { _ = a.enqueue(a.postQuit) })
@@ -694,7 +869,7 @@ func runApp(parent context.Context, o AppOptions) error {
 	var msg message
 	for {
 		a.drainTop()
-		r, _, err := user32.NewProc("GetMessageW").Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
+		r, _, err := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
 		if int32(r) == -1 {
 			return err
 		}
@@ -704,8 +879,8 @@ func runApp(parent context.Context, o AppOptions) error {
 		if msg.Message == 0x8002 {
 			continue
 		}
-		user32.NewProc("TranslateMessage").Call(uintptr(unsafe.Pointer(&msg)))
-		user32.NewProc("DispatchMessageW").Call(uintptr(unsafe.Pointer(&msg)))
+		procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
+		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
 	}
 	if a.err != nil {
 		return a.err
@@ -730,12 +905,13 @@ func hostWindowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 			return 0
 		}
 		if msg == 0x8001 {
-			if a.pumpingExit {
+			if a.pumpingExit > 0 {
 				return 0
 			}
 			a.mu.Lock()
 			q := a.queue
 			a.queue = nil
+			a.queuePosted = false
 			a.mu.Unlock()
 			for _, fn := range q {
 				if !a.closed {
@@ -747,7 +923,7 @@ func hostWindowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 			return 0
 		}
 	}
-	r, _, _ := user32.NewProc("DefWindowProcW").Call(hwnd, msg, wparam, lparam)
+	r, _, _ := procDefWindowProcW.Call(hwnd, msg, wparam, lparam)
 	return r
 }
 
@@ -758,11 +934,11 @@ func (a *nativeApp) ensureWindowClass(content bool) (*uint16, error) {
 	if content {
 		name := wide("GUIGo.Native.Window.Content")
 		if a.contentClassAtom == 0 {
-			cursor, _, _ := user32.NewProc("LoadCursorW").Call(0, 32512)
-			background, _, _ := gdi32.NewProc("GetStockObject").Call(4)
+			cursor, _, _ := procLoadCursorW.Call(0, 32512)
+			background, _, _ := procGetStockObject.Call(4)
 			class := windowClass{Style: 8, Proc: wndCallback, Instance: a.instanceHandle, Cursor: cursor, Background: background, Name: name}
 			class.Size = uint32(unsafe.Sizeof(class))
-			atom, _, err := user32.NewProc("RegisterClassExW").Call(uintptr(unsafe.Pointer(&class)))
+			atom, _, err := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&class)))
 			if atom == 0 && err != syscall.Errno(1410) {
 				return nil, err
 			}
@@ -772,10 +948,10 @@ func (a *nativeApp) ensureWindowClass(content bool) (*uint16, error) {
 	}
 	name := wide("GUIGo.Native.Window")
 	if a.windowClassAtom == 0 {
-		cursor, _, _ := user32.NewProc("LoadCursorW").Call(0, 32512)
+		cursor, _, _ := procLoadCursorW.Call(0, 32512)
 		class := windowClass{Style: 8, Proc: wndCallback, Instance: a.instanceHandle, Cursor: cursor, Name: name}
 		class.Size = uint32(unsafe.Sizeof(class))
-		atom, _, err := user32.NewProc("RegisterClassExW").Call(uintptr(unsafe.Pointer(&class)))
+		atom, _, err := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&class)))
 		if atom == 0 && err != syscall.Errno(1410) {
 			return nil, err
 		}
@@ -789,11 +965,11 @@ func (a *nativeApp) ensureWindowClass(content bool) (*uint16, error) {
 func (a *nativeApp) ensureTitleClass() (*uint16, error) {
 	name := wide("GUIGo.Native.Content")
 	if a.titleClassAtom == 0 {
-		cursor, _, _ := user32.NewProc("LoadCursorW").Call(0, 32512)
-		background, _, _ := gdi32.NewProc("GetStockObject").Call(5)
+		cursor, _, _ := procLoadCursorW.Call(0, 32512)
+		background, _, _ := procGetStockObject.Call(5)
 		class := windowClass{Style: 8, Proc: titleBarCallback, Instance: a.instanceHandle, Cursor: cursor, Background: background, Name: name}
 		class.Size = uint32(unsafe.Sizeof(class))
-		atom, _, err := user32.NewProc("RegisterClassExW").Call(uintptr(unsafe.Pointer(&class)))
+		atom, _, err := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&class)))
 		if atom == 0 && err != syscall.Errno(1410) {
 			return nil, err
 		}
@@ -904,26 +1080,19 @@ func (a *nativeApp) releaseEnv(entry *windowsEnv, browserPID uint32) {
 	delete(a.envs, entry.key)
 	var browser uintptr
 	if browserPID != 0 {
-		browser, _, _ = kernel32.NewProc("OpenProcess").Call(0x100000, 0, uintptr(browserPID))
+		browser, _, _ = procOpenProcess.Call(0x100000, 0, uintptr(browserPID))
 	}
 	if entry.env != nil {
 		release(entry.env)
 		entry.env = nil
 	}
 	if browser != 0 {
-		a.pumpingExit = true
+		a.pumpingExit++
 		waitBrowserExit(browser)
-		a.pumpingExit = false
-		kernel32.NewProc("CloseHandle").Call(browser)
-		a.mu.Lock()
-		pending := len(a.queue) > 0 && !a.closed
-		pendingTop := len(a.topQueue) > 0 && !a.closed
-		a.mu.Unlock()
-		if pending {
-			user32.NewProc("PostMessageW").Call(a.hostHWND, 0x8001, 0, 0)
-		}
-		if pendingTop {
-			user32.NewProc("PostMessageW").Call(a.hostHWND, 0x8002, 0, 0)
+		a.pumpingExit--
+		procCloseHandle.Call(browser)
+		if a.pumpingExit == 0 {
+			a.resumeQueueAfterExit()
 		}
 	}
 	if len(a.envs) == 0 {
@@ -1080,7 +1249,7 @@ func (n *nativeWindow) start(ctx context.Context) error {
 		return err
 	}
 	var e error
-	n.hwnd, _, e = user32.NewProc("CreateWindowExW").Call(0, uintptr(unsafe.Pointer(className)), uintptr(unsafe.Pointer(wide(n.options.Title))), style, 0x80000000, 0x80000000, uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), 0, 0, n.app.instanceHandle, 0)
+	n.hwnd, _, e = procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(className)), uintptr(unsafe.Pointer(wide(n.options.Title))), style, 0x80000000, 0x80000000, uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), 0, 0, n.app.instanceHandle, 0)
 	runtime.KeepAlive(className)
 	if n.hwnd == 0 {
 		return e
@@ -1115,7 +1284,7 @@ func (n *nativeWindow) start(ctx context.Context) error {
 		return err
 	}
 	if n.options.OnDrop != nil {
-		shell32.NewProc("DragAcceptFiles").Call(n.hwnd, 1)
+		procDragAcceptFiles.Call(n.hwnd, 1)
 	}
 	n.initializing = true
 	n.app.acquireEnv(n.options.LibraryPath, n.options.UserDataDir, func(envEntry *windowsEnv, err error) {
@@ -1252,7 +1421,7 @@ func (n *nativeWindow) destroy() {
 		if n.app.options.AppID != "" {
 			_ = n.setAppID("")
 		}
-		user32.NewProc("DestroyWindow").Call(n.hwnd)
+		procDestroyWindow.Call(n.hwnd)
 		n.hwnd = 0
 		n.contentWindow = 0
 		n.dragWindow = 0
@@ -1297,7 +1466,7 @@ func waitBrowserExit(process uintptr) {
 	var quitCode uintptr
 	defer func() {
 		if sawQuit {
-			user32.NewProc("PostQuitMessage").Call(quitCode)
+			procPostQuitMessage.Call(quitCode)
 		}
 	}()
 	deadline := time.Now().Add(5 * time.Second)
@@ -1310,13 +1479,13 @@ func waitBrowserExit(process uintptr) {
 		if timeout == 0 {
 			timeout = 1
 		}
-		status, _, _ := user32.NewProc("MsgWaitForMultipleObjects").Call(1, uintptr(unsafe.Pointer(&process)), 0, uintptr(timeout), 0x4ff)
+		status, _, _ := procMsgWaitForMultipleObjects.Call(1, uintptr(unsafe.Pointer(&process)), 0, uintptr(timeout), 0x4ff)
 		if status == 0 || status == 0x102 || status == 0xffffffff {
 			return
 		}
 		var msg message
 		for {
-			ok, _, _ := user32.NewProc("PeekMessageW").Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0, 1)
+			ok, _, _ := procPeekMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0, 1)
 			if ok == 0 {
 				break
 			}
@@ -1324,8 +1493,8 @@ func waitBrowserExit(process uintptr) {
 				sawQuit = true
 				quitCode = msg.WParam
 			} else {
-				user32.NewProc("TranslateMessage").Call(uintptr(unsafe.Pointer(&msg)))
-				user32.NewProc("DispatchMessageW").Call(uintptr(unsafe.Pointer(&msg)))
+				procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
+				procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
 			}
 		}
 	}
@@ -1358,9 +1527,9 @@ func windowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 		case 0x14:
 			if n.options.WindowMaterial != WindowSolid {
 				var bounds rect
-				user32.NewProc("GetClientRect").Call(hwnd, uintptr(unsafe.Pointer(&bounds)))
-				brush, _, _ := gdi32.NewProc("GetStockObject").Call(4)
-				user32.NewProc("FillRect").Call(wparam, uintptr(unsafe.Pointer(&bounds)), brush)
+				procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&bounds)))
+				brush, _, _ := procGetStockObject.Call(4)
+				procFillRect.Call(wparam, uintptr(unsafe.Pointer(&bounds)), brush)
 				return 1
 			}
 		case 5:
@@ -1389,7 +1558,7 @@ func windowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 			}
 			if lparam != 0 {
 				r := *(**rect)(unsafe.Pointer(&lparam))
-				user32.NewProc("SetWindowPos").Call(hwnd, 0, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), 0x14)
+				procSetWindowPos.Call(hwnd, 0, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), 0x14)
 			}
 			if err := n.updateIcons(); err != nil {
 				n.reportError(err)
@@ -1435,24 +1604,24 @@ func windowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 			}
 			return 0
 		case 0x233:
-			count, _, _ := shell32.NewProc("DragQueryFileW").Call(wparam, 0xffffffff, 0, 0)
+			count, _, _ := procDragQueryFileW.Call(wparam, 0xffffffff, 0, 0)
 			if count == 0 || n.options.OnDrop == nil {
-				shell32.NewProc("DragFinish").Call(wparam)
+				procDragFinish.Call(wparam)
 				return 0
 			}
 			paths := make([]string, 0, count)
 			for i := uintptr(0); i < count; i++ {
-				size, _, _ := shell32.NewProc("DragQueryFileW").Call(wparam, i, 0, 0)
+				size, _, _ := procDragQueryFileW.Call(wparam, i, 0, 0)
 				if size == 0 {
 					continue
 				}
 				b := make([]uint16, size+1)
-				shell32.NewProc("DragQueryFileW").Call(wparam, i, uintptr(unsafe.Pointer(&b[0])), size+1)
+				procDragQueryFileW.Call(wparam, i, uintptr(unsafe.Pointer(&b[0])), size+1)
 				if path := syscall.UTF16ToString(b); path != "" {
 					paths = append(paths, path)
 				}
 			}
-			shell32.NewProc("DragFinish").Call(wparam)
+			procDragFinish.Call(wparam)
 			if len(paths) > 0 {
 				go func() {
 					defer func() {
@@ -1466,7 +1635,7 @@ func windowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 			return 0
 		}
 	}
-	r, _, _ := user32.NewProc("DefWindowProcW").Call(hwnd, msg, wparam, lparam)
+	r, _, _ := procDefWindowProcW.Call(hwnd, msg, wparam, lparam)
 	return r
 }
 
@@ -1474,7 +1643,7 @@ func windowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 // 入参: raw 外部地址
 // 返回: error 打开错误
 func openURL(raw string) error {
-	result, _, _ := shell32.NewProc("ShellExecuteW").Call(0, uintptr(unsafe.Pointer(wide("open"))), uintptr(unsafe.Pointer(wide(raw))), 0, 0, 1)
+	result, _, _ := procShellExecuteW.Call(0, uintptr(unsafe.Pointer(wide("open"))), uintptr(unsafe.Pointer(wide(raw))), 0, 0, 1)
 	if result <= 32 {
 		return fmt.Errorf("open external URL failed (%d)", result)
 	}
@@ -1495,13 +1664,13 @@ func (n *nativeWindow) callback(iid string, fn func(uintptr, *comObject) uintptr
 func (n *nativeWindow) activate() error {
 	return n.enqueue(func() {
 		n.hidden = false
-		iconic, _, _ := user32.NewProc("IsIconic").Call(n.hwnd)
+		iconic, _, _ := procIsIconic.Call(n.hwnd)
 		if iconic != 0 {
-			user32.NewProc("ShowWindow").Call(n.hwnd, 9)
-			user32.NewProc("SetForegroundWindow").Call(n.hwnd)
+			procShowWindow.Call(n.hwnd, 9)
+			procSetForegroundWindow.Call(n.hwnd)
 		} else if n.shown || n.ready {
 			n.show()
-			user32.NewProc("SetForegroundWindow").Call(n.hwnd)
+			procSetForegroundWindow.Call(n.hwnd)
 		}
 	})
 }
@@ -1513,7 +1682,7 @@ func (n *nativeWindow) show() {
 		show = 3
 	}
 	n.shown = true
-	user32.NewProc("ShowWindow").Call(n.hwnd, show)
+	procShowWindow.Call(n.hwnd, show)
 }
 
 // hide 隐藏窗口并保留首次加载前的显隐意图
@@ -1521,7 +1690,7 @@ func (n *nativeWindow) show() {
 func (n *nativeWindow) hide() error {
 	return n.enqueue(func() {
 		n.hidden = true
-		user32.NewProc("ShowWindow").Call(n.hwnd, 0)
+		procShowWindow.Call(n.hwnd, 0)
 	})
 }
 
@@ -1531,7 +1700,7 @@ func (n *nativeWindow) hide() error {
 func (n *nativeWindow) setAppID(appID string) error {
 	iid := guid("{886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99}")
 	var store *comObject
-	hr, _, _ := shell32.NewProc("SHGetPropertyStoreForWindow").Call(n.hwnd, uintptr(unsafe.Pointer(&iid)), uintptr(unsafe.Pointer(&store)))
+	hr, _, _ := procSHGetPropertyStoreForWindow.Call(n.hwnd, uintptr(unsafe.Pointer(&iid)), uintptr(unsafe.Pointer(&store)))
 	if err := hresult(hr); err != nil {
 		return err
 	}
@@ -1591,7 +1760,7 @@ func (a *nativeApp) invokeTop(ctx context.Context, fn func() error) error {
 		}
 		result <- fn()
 	})
-	ok, _, err := user32.NewProc("PostMessageW").Call(a.hostHWND, 0x8002, 0, 0)
+	ok, _, err := procPostMessageW.Call(a.hostHWND, 0x8002, 0, 0)
 	if ok == 0 {
 		a.topQueue = a.topQueue[:len(a.topQueue)-1]
 		a.mu.Unlock()
@@ -1638,7 +1807,7 @@ func (a *nativeApp) leaveModal() {
 	a.modalActive--
 	if a.modalActive == 0 && a.quitAfterModal {
 		a.quitAfterModal = false
-		user32.NewProc("PostQuitMessage").Call(0)
+		procPostQuitMessage.Call(0)
 	}
 }
 
@@ -1651,7 +1820,7 @@ func (a *nativeApp) postQuit() {
 	if a.activeTrayMenu != nil {
 		a.activeTrayMenu.endMenu()
 	}
-	user32.NewProc("EndMenu").Call()
+	procEndMenu.Call()
 	if a.activeDialog != nil {
 		closeFileDialog(a.activeDialog)
 	}
@@ -1669,7 +1838,7 @@ func (a *nativeApp) postQuit() {
 		a.quitAfterModal = true
 		return
 	}
-	user32.NewProc("PostQuitMessage").Call(0)
+	procPostQuitMessage.Call(0)
 }
 
 // fail 在STA主线程保存首个致命错误并退出消息循环
@@ -1727,6 +1896,57 @@ func (n *nativeWindow) reportError(err error) {
 	n.app.reportError(err)
 }
 
+// postWakeMessage 向应用隐藏宿主窗口投递唤醒消息
+// 入参: msg Win32消息标识
+// 返回: error 投递错误
+func (a *nativeApp) postWakeMessage(msg uintptr) error {
+	if a.postMessage != nil {
+		return a.postMessage(a.hostHWND, msg)
+	}
+	r, _, err := procPostMessageW.Call(a.hostHWND, msg, 0, 0)
+	if r == 0 {
+		if err == nil || err == syscall.Errno(0) {
+			return errors.New("PostMessageW failed")
+		}
+		return err
+	}
+	return nil
+}
+
+// resumeQueueAfterExit 在等待浏览器退出结束后持锁恢复待执行队列唤醒，连续投递失败时排空并通知取消清理
+func (a *nativeApp) resumeQueueAfterExit() {
+	var drop []queuedCall
+	a.mu.Lock()
+	pendingTop := len(a.topQueue) > 0 && !a.closed
+	if len(a.queue) > 0 && !a.closed {
+		posted := false
+		for range 3 {
+			if a.postWakeMessage(0x8001) == nil {
+				posted = true
+				break
+			}
+		}
+		if posted {
+			a.queuePosted = true
+		} else {
+			drop = a.queue
+			a.queue = nil
+			a.queuePosted = false
+		}
+	} else {
+		a.queuePosted = false
+	}
+	a.mu.Unlock()
+	for _, call := range drop {
+		if call.discard != nil {
+			call.discard()
+		}
+	}
+	if pendingTop {
+		_ = a.postWakeMessage(0x8002)
+	}
+}
+
 // enqueue 将操作投递到应用STA线程
 // 入参: fn 待执行操作
 // 返回: error 投递错误
@@ -1734,22 +1954,37 @@ func (a *nativeApp) enqueue(fn func()) error {
 	return a.enqueueCleanup(fn, nil)
 }
 
-// enqueueCleanup 将带有取消清理的操作投递到应用STA线程
+// enqueueCleanup 将带有取消清理的操作投递到应用STA线程并合并冗余唤醒消息
 // 入参: fn 待执行操作, discard 取消清理操作
 // 返回: error 投递错误
 func (a *nativeApp) enqueueCleanup(fn, discard func()) error {
+	var drop []queuedCall
+	var postErr error
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.closed {
+		a.mu.Unlock()
 		return ErrClosed
 	}
 	a.queue = append(a.queue, queuedCall{run: fn, discard: discard})
-	r, _, err := user32.NewProc("PostMessageW").Call(a.hostHWND, 0x8001, 0, 0)
-	if r == 0 {
-		a.queue = a.queue[:len(a.queue)-1]
-		return err
+	if !a.queuePosted {
+		if err := a.postWakeMessage(0x8001); err != nil {
+			a.queue = a.queue[:len(a.queue)-1]
+			if len(a.queue) > 0 {
+				drop = a.queue
+				a.queue = nil
+			}
+			postErr = err
+		} else {
+			a.queuePosted = true
+		}
 	}
-	return nil
+	a.mu.Unlock()
+	for _, call := range drop {
+		if call.discard != nil {
+			call.discard()
+		}
+	}
+	return postErr
 }
 
 // invoke 等待应用STA线程执行操作完成或被关闭流程丢弃
@@ -1802,16 +2037,27 @@ func (n *nativeWindow) invoke(fn func() error) error {
 // close 异步请求关闭窗口
 // 返回: error 请求错误
 func (n *nativeWindow) close() error {
-	return n.enqueue(func() { user32.NewProc("PostMessageW").Call(n.hwnd, 0x10, 0, 0) })
+	return n.enqueue(func() { procPostMessageW.Call(n.hwnd, 0x10, 0, 0) })
 }
 
 // postWebMessage 在STA线程向WebView投递已编码的UTF16 JSON消息
 // 入参: msg 以零结尾的UTF16消息切片
 // 返回: error COM调用错误
 func (n *nativeWindow) postWebMessage(msg []uint16) error {
-	hr := com(n.webview, 32, uintptr(unsafe.Pointer(&msg[0])))
+	hr := com1(n.webview, 32, uintptr(unsafe.Pointer(&msg[0])))
 	runtime.KeepAlive(msg)
 	return hresult(hr)
+}
+
+// postReply 使用池化JSON与UTF16缓冲在STA线程直接投递单条信封消息
+// 入参: reply 消息信封
+// 返回: error COM调用错误
+func (n *nativeWindow) postReply(reply envelope) error {
+	buf, raw := marshalReplyBuffer(reply)
+	msgBuf := acquireWideBytes(raw)
+	releaseJSONBuffer(buf)
+	defer releaseWideBuffer(msgBuf)
+	return n.postWebMessage(msgBuf.data)
 }
 
 // emit 投递JSON消息
@@ -1821,7 +2067,8 @@ func (n *nativeWindow) emit(raw []byte) error {
 	if n.isClosed() {
 		return ErrClosed
 	}
-	msgUTF16 := wideBytes(raw)
+	msgBuf := acquireWideBytes(raw)
+	defer releaseWideBuffer(msgBuf)
 	return n.invoke(func() error {
 		if n.webview == nil {
 			return errors.New("webview not ready")
@@ -1830,10 +2077,12 @@ func (n *nativeWindow) emit(raw []byte) error {
 			if len(n.pendingEvents) >= maxPendingEvents {
 				return errors.New("too many pending events")
 			}
-			n.pendingEvents = append(n.pendingEvents, msgUTF16)
+			copied := make([]uint16, len(msgBuf.data))
+			copy(copied, msgBuf.data)
+			n.pendingEvents = append(n.pendingEvents, copied)
 			return nil
 		}
-		return n.postWebMessage(msgUTF16)
+		return n.postWebMessage(msgBuf.data)
 	})
 }
 
@@ -1846,7 +2095,7 @@ func (n *nativeWindow) setTitle(title string) error {
 	}
 	titleUTF16 := wideSlice(title)
 	return n.invoke(func() error {
-		r, _, e := user32.NewProc("SetWindowTextW").Call(n.hwnd, uintptr(unsafe.Pointer(&titleUTF16[0])))
+		r, _, e := procSetWindowTextW.Call(n.hwnd, uintptr(unsafe.Pointer(&titleUTF16[0])))
 		runtime.KeepAlive(titleUTF16)
 		if r == 0 {
 			return e
@@ -1869,16 +2118,15 @@ func (n *nativeWindow) setSize(w, h int) error {
 func (n *nativeWindow) initializeDPI() error {
 	var monitor uintptr
 	if n.options.Center {
-		monitor, _, _ = user32.NewProc("MonitorFromWindow").Call(n.hwnd, 2)
+		monitor, _, _ = procMonitorFromWindow.Call(n.hwnd, 2)
 		if monitor == 0 {
 			return errors.New("cannot determine window monitor")
 		}
 	}
-	proc := user32.NewProc("GetDpiForWindow")
-	if err := proc.Find(); err != nil {
+	if err := procGetDpiForWindow.Find(); err != nil {
 		return err
 	}
-	dpi, _, _ := proc.Call(n.hwnd)
+	dpi, _, _ := procGetDpiForWindow.Call(n.hwnd)
 	if dpi == 0 {
 		return errors.New("cannot determine window DPI")
 	}
@@ -1897,17 +2145,17 @@ func (n *nativeWindow) initializeDPI() error {
 // 返回: error 定位错误
 func (n *nativeWindow) center(monitor uintptr) error {
 	info := monitorInfo{Size: uint32(unsafe.Sizeof(monitorInfo{}))}
-	ok, _, err := user32.NewProc("GetMonitorInfoW").Call(monitor, uintptr(unsafe.Pointer(&info)))
+	ok, _, err := procGetMonitorInfoW.Call(monitor, uintptr(unsafe.Pointer(&info)))
 	if ok == 0 {
 		return err
 	}
 	var bounds rect
-	ok, _, err = user32.NewProc("GetWindowRect").Call(n.hwnd, uintptr(unsafe.Pointer(&bounds)))
+	ok, _, err = procGetWindowRect.Call(n.hwnd, uintptr(unsafe.Pointer(&bounds)))
 	if ok == 0 {
 		return err
 	}
 	var frame rect
-	hr, _, _ := dwmapi.NewProc("DwmGetWindowAttribute").Call(n.hwnd, 9, uintptr(unsafe.Pointer(&frame)), unsafe.Sizeof(frame))
+	hr, _, _ := procDwmGetWindowAttribute.Call(n.hwnd, 9, uintptr(unsafe.Pointer(&frame)), unsafe.Sizeof(frame))
 	if hresult(hr) != nil || frame.Right <= frame.Left || frame.Bottom <= frame.Top {
 		frame = bounds
 	}
@@ -1920,7 +2168,7 @@ func (n *nativeWindow) center(monitor uintptr) error {
 	position := centerPosition(frame, info.Work)
 	position.X -= border.Left
 	position.Y -= border.Top
-	ok, _, err = user32.NewProc("SetWindowPos").Call(n.hwnd, 0, uintptr(position.X), uintptr(position.Y), uintptr(bounds.Right-bounds.Left), uintptr(bounds.Bottom-bounds.Top), 0x14)
+	ok, _, err = procSetWindowPos.Call(n.hwnd, 0, uintptr(position.X), uintptr(position.Y), uintptr(bounds.Right-bounds.Left), uintptr(bounds.Bottom-bounds.Top), 0x14)
 	if ok == 0 {
 		return err
 	}
@@ -1938,7 +2186,7 @@ func (n *nativeWindow) setClientSize(w, h int) error {
 	}
 	previousWidth, previousHeight := n.options.Width, n.options.Height
 	n.options.Width, n.options.Height = width, height
-	ok, _, e := user32.NewProc("SetWindowPos").Call(n.hwnd, 0, 0, 0, uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), 0x16)
+	ok, _, e := procSetWindowPos.Call(n.hwnd, 0, 0, 0, uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), 0x16)
 	if ok == 0 {
 		n.options.Width, n.options.Height = previousWidth, previousHeight
 		return e
@@ -1959,7 +2207,7 @@ func (n *nativeWindow) resize() {
 		if n.contentWindow != 0 {
 			hwnd = n.contentWindow
 		}
-		user32.NewProc("GetClientRect").Call(hwnd, uintptr(unsafe.Pointer(&r)))
+		procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&r)))
 		com(n.controller, 6, uintptr(unsafe.Pointer(&r)))
 	}
 	n.scheduleTitleBarChange()
@@ -2116,28 +2364,35 @@ func (n *nativeWindow) setup(createCtx context.Context) error {
 		}
 		call, err := calls.add(message)
 		if err != nil {
-			_ = n.postWebMessage(wideBytes(marshalReply(envelope{ID: message.ID, Type: "reply", Error: err.Error()})))
+			_ = n.postReply(envelope{ID: message.ID, Type: "reply", Error: err.Error()})
 			return 0
 		}
 		if message.Binary {
-			if n.postWebMessage(wideBytes(marshalReply(envelope{ID: message.ID, Type: "upload"}))) != nil {
+			if n.postReply(envelope{ID: message.ID, Type: "upload"}) != nil {
 				calls.remove(message.ID)
 			}
 			return 0
 		}
 		go func() {
 			reply := calls.run(call, n.options.Bindings, nil, 0)
-			msgUTF16 := wideBytes(marshalReply(reply))
-			err := n.enqueue(func() {
+			buf, raw := marshalReplyBuffer(reply)
+			msgBuf := acquireWideBytes(raw)
+			releaseJSONBuffer(buf)
+			err := n.enqueueCleanup(func() {
+				defer releaseWideBuffer(msgBuf)
 				if !n.closed.Load() && n.webview != nil && generation == n.generation {
-					if n.postWebMessage(msgUTF16) != nil {
+					if n.postWebMessage(msgBuf.data) != nil {
 						calls.remove(message.ID)
 					}
 				} else {
 					calls.remove(message.ID)
 				}
+			}, func() {
+				releaseWideBuffer(msgBuf)
+				calls.remove(message.ID)
 			})
 			if err != nil {
+				releaseWideBuffer(msgBuf)
 				calls.remove(message.ID)
 			}
 		}()
@@ -2489,11 +2744,10 @@ func (n *nativeWindow) requestClose() {
 // 返回: error 计算错误
 func (n *nativeWindow) adjustRect(r *rect) error {
 	top := r.Top
-	proc := user32.NewProc("AdjustWindowRectExForDpi")
-	if err := proc.Find(); err != nil {
+	if err := procAdjustWindowRectExForDpi.Find(); err != nil {
 		return err
 	}
-	ok, _, err := proc.Call(uintptr(unsafe.Pointer(r)), n.style(), 0, 0, uintptr(n.dpi))
+	ok, _, err := procAdjustWindowRectExForDpi.Call(uintptr(unsafe.Pointer(r)), n.style(), 0, 0, uintptr(n.dpi))
 	if ok == 0 {
 		return err
 	}

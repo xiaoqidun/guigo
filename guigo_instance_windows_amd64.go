@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -64,13 +65,14 @@ func tokenIsHighIntegrity(token windows.Token) bool {
 	if label.Label.Sid == nil {
 		return false
 	}
-	count := label.Label.Sid.SubAuthorityCount()
-	if count == 0 {
+	sidText := label.Label.Sid.String()
+	runtime.KeepAlive(words)
+	idx := strings.LastIndexByte(sidText, '-')
+	if idx < 0 || idx+1 >= len(sidText) {
 		return false
 	}
-	high := label.Label.Sid.SubAuthority(uint32(count-1)) >= 0x3000
-	runtime.KeepAlive(words)
-	return high
+	rid, err := strconv.ParseUint(sidText[idx+1:], 10, 32)
+	return err == nil && rid >= 0x3000
 }
 
 // instanceSecurityDescriptor 构造仅允许当前用户访问的安全描述符，高完整性进程附加高完整性标签

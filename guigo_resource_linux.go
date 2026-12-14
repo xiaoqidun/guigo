@@ -33,6 +33,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// linuxHeaderTarget 保存GTK线程同步遍历请求头时的目标头映射
+var linuxHeaderTarget http.Header
+
 // linuxInput 持有原生请求流及取消标识
 type linuxInput struct {
 	mu     sync.Mutex
@@ -46,23 +49,25 @@ type linuxInput struct {
 type linuxWriter struct {
 	window  *nativeWindow
 	request uintptr
+	method  string
 	ctx     context.Context
 	header  http.Header
 	status  int
+	noBody  bool
 	pipe    *os.File
 	err     error
 	stop    func() bool
 }
-
-// linuxHeaderTarget 保存GTK线程同步遍历请求头时的目标头映射
-var linuxHeaderTarget http.Header
 
 // writeLinuxBinaryReply 写入二进制调用响应，写入失败时立即完成调用并触发Discard清理未交付资源
 // 入参: w 响应写入器, calls 调用队列, call 当前调用, reply 调用结果
 func writeLinuxBinaryReply(w http.ResponseWriter, calls *callQueue, call *pendingCall, reply envelope) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	if _, err := w.Write(marshalReply(reply)); err != nil {
+	buf, data := marshalReplyBuffer(reply)
+	_, err := w.Write(data)
+	releaseJSONBuffer(buf)
+	if err != nil && call != nil {
 		calls.finish(call)
 	}
 }
@@ -145,6 +150,8 @@ func linuxResource(request, data uintptr) {
 	if !linuxNavigationRequest(req, uri, n.navigating, navigatingURI) && n.pageCtx != nil {
 		req = req.WithContext(n.pageCtx)
 	}
+	reqCtx, reqCancel := context.WithCancel(req.Context())
+	req = req.WithContext(reqCtx)
 	body := webkit.RequestBody(request)
 	if body != 0 {
 		input := &linuxInput{stream: body, cancel: glib.CancelNew()}
@@ -159,10 +166,11 @@ func linuxResource(request, data uintptr) {
 	n.resources[request] = true
 	calls := n.calls
 	go func() {
+		defer reqCancel()
 		if req.Body != nil {
 			defer req.Body.Close()
 		}
-		w := &linuxWriter{window: n, request: request, ctx: req.Context(), header: make(http.Header)}
+		w := &linuxWriter{window: n, request: request, method: req.Method, ctx: req.Context(), header: make(http.Header)}
 		defer func() {
 			if v := recover(); v != nil {
 				w.err = fmt.Errorf("resource handler panic: %v", v)
@@ -200,20 +208,18 @@ func linuxResource(request, data uintptr) {
 				http.Error(w, "Call closed", 410)
 				return
 			}
-			call := calls.take(req.URL.Query().Get("id"))
-			if call == nil {
-				http.Error(w, "Call closed", 410)
+			call, size, status, replyErr := resolveBinaryCall(calls, req)
+			if replyErr != nil {
+				writeLinuxBinaryReply(w, calls, nil, *replyErr)
+				return
+			}
+			if status != 0 {
+				http.Error(w, http.StatusText(status), status)
 				return
 			}
 			if input, ok := req.Body.(*linuxInput); ok {
 				stop := context.AfterFunc(call.ctx, input.cancelRead)
 				defer stop()
-			}
-			size, err := strconv.ParseInt(req.Header.Get("X-Guigo-Length"), 10, 64)
-			if err != nil || size < 4 || size > maxBinaryCallSize || req.Body == nil {
-				calls.finish(call)
-				http.Error(w, "Invalid binary size", 400)
-				return
 			}
 			reply := calls.run(call, n.options.Bindings, req.Body, size)
 			writeLinuxBinaryReply(w, calls, call, reply)
@@ -234,15 +240,19 @@ func linuxResource(request, data uintptr) {
 				return
 			}
 			if resource != nil {
-				if resource.Body == nil {
-					status := resource.StatusCode
-					if status == http.StatusNoContent || status == http.StatusNotModified {
-						if resource.Header != nil {
-							w.header = resource.Header.Clone()
-						}
-						w.WriteHeader(status)
-						return
+				status := resource.StatusCode
+				if status == 0 {
+					status = http.StatusOK
+				}
+				if !statusAllowsBody(status) {
+					if resource.Header != nil {
+						w.header = resource.Header.Clone()
 					}
+					w.header.Del("Content-Length")
+					w.WriteHeader(status)
+					return
+				}
+				if resource.Body == nil {
 					w.err = errors.New("missing resource body")
 					http.Error(w, "Missing resource body", 500)
 					return
@@ -264,10 +274,6 @@ func linuxResource(request, data uintptr) {
 				}
 				if w.header.Get("Content-Length") == "" {
 					w.header.Set("Content-Length", strconv.FormatInt(size, 10))
-				}
-				status := resource.StatusCode
-				if status == 0 {
-					status = 200
 				}
 				w.WriteHeader(status)
 				if req.Method != http.MethodHead {
@@ -343,16 +349,82 @@ func (r *linuxInput) cancelRead() {
 // 返回: http.Header 响应头
 func (w *linuxWriter) Header() http.Header { return w.header }
 
+// ServeStream 直接流式发送可寻址只读流并负责关闭流
+// 入参: status 响应状态码, stream 可寻址只读流
+// 返回: error 定位或传输错误
+func (w *linuxWriter) ServeStream(status int, stream io.ReadSeekCloser) error {
+	if w.status != 0 {
+		if stream != nil {
+			_ = stream.Close()
+		}
+		return errors.New("response already started")
+	}
+	if status == 0 {
+		status = http.StatusOK
+	}
+	if !statusAllowsBody(status) {
+		if stream != nil {
+			_ = stream.Close()
+		}
+		w.header.Del("Content-Length")
+		w.WriteHeader(status)
+		return nil
+	}
+	if stream == nil {
+		return errors.New("missing resource body")
+	}
+	defer stream.Close()
+	size, err := stream.Seek(0, io.SeekEnd)
+	if err == nil {
+		_, err = stream.Seek(0, io.SeekStart)
+	}
+	if err != nil || size < 0 {
+		if err == nil {
+			err = errors.New("invalid resource stream")
+		}
+		return err
+	}
+	if w.header.Get("Content-Length") == "" {
+		w.header.Set("Content-Length", strconv.FormatInt(size, 10))
+	}
+	w.WriteHeader(status)
+	if w.method != http.MethodHead {
+		_, err = io.Copy(w, stream)
+		if err != nil {
+			w.err = err
+		}
+		return err
+	}
+	return nil
+}
+
 // WriteHeader 创建带FD_CLOEXEC标记的管道并发布原生响应
 // 入参: status HTTP状态码
 func (w *linuxWriter) WriteHeader(status int) {
 	if w.status != 0 {
 		return
 	}
+	rawStatus := status
 	if status < 200 || status > 599 {
 		status = 500
 	}
 	w.status = status
+	if !statusAllowsBody(rawStatus) {
+		w.noBody = true
+		headers := w.header.Clone()
+		headers.Del("Content-Length")
+		if w.window != nil {
+			stream := glib.MemoryInput()
+			if err := w.window.enqueueCleanup(func() {
+				defer glib.Unref(stream)
+				w.window.respondStream(w.request, stream, -1, status, headers)
+			}, func() { glib.Unref(stream) }); err != nil {
+				glib.Unref(stream)
+				w.err = err
+			}
+		}
+		return
+	}
 	reader, writer, err := os.Pipe()
 	if err != nil {
 		w.err = err
@@ -403,6 +475,9 @@ func (w *linuxWriter) Write(data []byte) (int, error) {
 			w.header.Set("Content-Type", http.DetectContentType(data))
 		}
 		w.WriteHeader(200)
+	}
+	if w.noBody {
+		return 0, http.ErrBodyNotAllowed
 	}
 	if w.err != nil {
 		return 0, w.err

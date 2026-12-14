@@ -30,14 +30,15 @@ import (
 	"unsafe"
 )
 
-// 临时响应文件的独占访问权限、关闭自动删除标志与内存缓冲阈值
+// 临时响应文件的独占访问权限、关闭自动删除标志、内存缓冲阈值及MTA工作池参数
 const (
 	temporaryFileAccess      = syscall.GENERIC_READ | syscall.GENERIC_WRITE | 0x10000
 	temporaryFileFlags       = 0x100 | 0x04000000
 	responseSpoolMemoryLimit = 1 << 20
+	mtaWorkerQueueSize       = 32
 )
 
-// 原生IStream根表、虚函数表、标准COM接口标识与常驻MTA调度状态
+// 原生IStream根表、虚函数表、标准COM接口标识与MTA任务结果Channel池
 var (
 	streamRoots         sync.Map
 	streamTable         [14]uintptr
@@ -46,14 +47,39 @@ var (
 	iidStream           = syscall.GUID{Data1: 0x0000000C, Data2: 0x0000, Data3: 0x0000, Data4: [8]byte{0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}}
 	iidSequentialStream = syscall.GUID{Data1: 0x0C733A30, Data2: 0x2A1C, Data3: 0x11CE, Data4: [8]byte{0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D}}
 	iidAgileObject      = syscall.GUID{Data1: 0x94EA2B94, Data2: 0xE9CC, Data3: 0x49E0, Data4: [8]byte{0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90}}
-	mtaMu               sync.Mutex
-	mtaQueue            chan mtaTask
+	mtaDonePool         = sync.Pool{
+		New: func() any {
+			return make(chan error, 1)
+		},
+	}
 )
 
-// mtaTask 保存待常驻MTA线程执行的操作与结果Channel
+// mtaTask 保存待MTA工作池执行的操作或FTM构造参数与结果Channel
 type mtaTask struct {
-	fn   func() error
-	done chan error
+	fn     func() error
+	ftmObj uintptr
+	ftmOut **comObject
+	done   chan error
+}
+
+// mtaWorker 保存单个MTA线程独占队列并通过填充隔离缓存行
+type mtaWorker struct {
+	tasks chan mtaTask
+	_     [56]byte
+}
+
+// mtaPool 管理有界并发MTA工作线程池，采用按线程分片队列消除锁竞争与队头阻塞
+type mtaPool struct {
+	mu         sync.Mutex
+	sendMu     sync.RWMutex
+	workers    []mtaWorker
+	stop       chan struct{}
+	maxWorkers int
+	ready      atomic.Bool
+	closing    atomic.Bool
+	closed     bool
+	next       atomic.Uint64
+	wg         sync.WaitGroup
 }
 
 // temporaryDirectory 管理当前窗口的临时文件目录
@@ -71,15 +97,18 @@ type temporaryFile struct {
 
 // responseSpool 为生产者和原生流提供内存优先、超限溢出临时文件的共享存储
 type responseSpool struct {
-	mu        sync.Mutex
-	directory *temporaryDirectory
-	memory    []byte
-	file      io.ReadSeekCloser
-	size      int64
-	complete  bool
-	err       error
-	refs      int
-	stop      func() bool
+	mu         sync.Mutex
+	directory  *temporaryDirectory
+	pool       *mtaPool
+	memory     []byte
+	file       io.ReadSeekCloser
+	size       int64
+	complete   bool
+	err        error
+	refs       int
+	streamRefs int
+	cancel     context.CancelFunc
+	stop       func() bool
 }
 
 // nativeStream 实现可跨线程读取和克隆的只读IStream
@@ -128,65 +157,198 @@ func init() {
 	}
 }
 
-// runOnMTA 在进程常驻MTA线程执行操作并隔离异常，遇到被污染的STA线程时销毁重试
-// 入参: fn 待执行操作
-// 返回: error 初始化或执行错误
-func runOnMTA(fn func() error) error {
-	mtaMu.Lock()
-	queue := mtaQueue
-	if queue == nil {
-		var lastErr error
-		for range 8 {
-			ready := make(chan uintptr, 1)
-			candidate := make(chan mtaTask)
-			go func() {
-				runtime.LockOSThread()
-				hr, _, _ := ole32.NewProc("CoInitializeEx").Call(0, 0)
+// newDefaultMTAPool 创建按默认并发度配置的有界MTA工作线程池
+// 返回: *mtaPool MTA工作池
+func newDefaultMTAPool() *mtaPool {
+	return newMTAPool(min(max(4, runtime.GOMAXPROCS(0)), 8))
+}
+
+// newMTAPool 创建按需启动的有界并发MTA工作线程池
+// 入参: maxWorkers 最大并发工作线程数
+// 返回: *mtaPool MTA工作池
+func newMTAPool(maxWorkers int) *mtaPool {
+	if maxWorkers < 1 {
+		maxWorkers = 1
+	}
+	return &mtaPool{
+		stop:       make(chan struct{}),
+		maxWorkers: maxWorkers,
+	}
+}
+
+// startWorker 启动单个锁定MTA的OS工作线程，遇到被污染的STA线程时销毁重试
+// 返回: chan mtaTask 工作线程任务队列, error 初始化错误
+func (p *mtaPool) startWorker() (chan mtaTask, error) {
+	var lastErr error
+	for range 8 {
+		ready := make(chan uintptr, 1)
+		queue := make(chan mtaTask, mtaWorkerQueueSize)
+		p.wg.Add(1)
+		go func() {
+			runtime.LockOSThread()
+			hr, _, _ := procCoInitializeEx.Call(0, 0)
+			if hresult(hr) != nil {
+				p.wg.Done()
 				ready <- hr
-				if hresult(hr) != nil {
-					return
-				}
-				for task := range candidate {
-					var err error
-					func() {
-						defer func() {
-							if v := recover(); v != nil {
-								err = fmt.Errorf("MTA task panic: %v", v)
-							}
-						}()
-						err = task.fn()
-					}()
-					task.done <- err
-				}
+				return
+			}
+			ready <- hr
+			defer func() {
+				procCoUninitialize.Call()
+				runtime.UnlockOSThread()
+				p.wg.Done()
 			}()
-			hr := <-ready
-			err := hresult(hr)
-			if err == nil {
-				queue = candidate
-				mtaQueue = candidate
-				break
-			}
-			lastErr = err
-			if uint32(hr) != 0x80010106 {
-				break
-			}
+			p.workerLoop(queue)
+		}()
+		hr := <-ready
+		err := hresult(hr)
+		if err == nil {
+			return queue, nil
 		}
-		if queue == nil {
-			mtaMu.Unlock()
-			return lastErr
+		lastErr = err
+		if uint32(hr) != 0x80010106 {
+			break
 		}
 	}
-	mtaMu.Unlock()
-	done := make(chan error, 1)
-	queue <- mtaTask{fn: fn, done: done}
-	return <-done
+	return nil, lastErr
+}
+
+// ensureReady 首次使用时初始化分片MTA工作线程池
+// 返回: error 全部工作线程初始化失败时返回错误
+func (p *mtaPool) ensureReady() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return ErrClosed
+	}
+	if p.ready.Load() {
+		return nil
+	}
+	workers := make([]mtaWorker, 0, p.maxWorkers)
+	var lastErr error
+	for range p.maxWorkers {
+		queue, err := p.startWorker()
+		if err != nil {
+			lastErr = err
+			if len(workers) == 0 {
+				return lastErr
+			}
+			break
+		}
+		workers = append(workers, mtaWorker{tasks: queue})
+	}
+	p.sendMu.Lock()
+	p.workers = workers
+	p.ready.Store(true)
+	p.sendMu.Unlock()
+	return nil
+}
+
+// workerLoop 在锁定MTA线程上持续排空并处理专属分片队列中的全部任务
+// 入参: queue 工作线程独占任务队列
+func (p *mtaPool) workerLoop(queue chan mtaTask) {
+	for task := range queue {
+		p.exec(task)
+	}
+}
+
+// exec 在MTA线程执行单次任务并隔离异常
+// 入参: task 待执行任务
+func (p *mtaPool) exec(task mtaTask) {
+	var err error
+	func() {
+		defer func() {
+			if v := recover(); v != nil {
+				err = fmt.Errorf("MTA task panic: %v", v)
+			}
+		}()
+		if task.fn != nil {
+			err = task.fn()
+		} else {
+			hr, _, _ := procCoCreateFreeThreadedMarshaler.Call(task.ftmObj, uintptr(unsafe.Pointer(task.ftmOut)))
+			err = hresult(hr)
+		}
+	}()
+	task.done <- err
+}
+
+// submit 在状态锁保护下将任务投递到分片MTA工作线程，一旦入队必然等待执行完成
+// 入参: task 待执行任务
+// 返回: error 初始化或执行错误
+func (p *mtaPool) submit(task mtaTask) error {
+	for {
+		if p.closing.Load() {
+			return ErrClosed
+		}
+		if !p.ready.Load() {
+			if err := p.ensureReady(); err != nil {
+				return err
+			}
+		}
+		p.sendMu.RLock()
+		if p.closing.Load() {
+			p.sendMu.RUnlock()
+			return ErrClosed
+		}
+		workers := p.workers
+		stop := p.stop
+		if len(workers) == 0 {
+			p.sendMu.RUnlock()
+			continue
+		}
+		idx := p.next.Add(1) % uint64(len(workers))
+		queue := workers[idx].tasks
+		done := mtaDonePool.Get().(chan error)
+		task.done = done
+		select {
+		case queue <- task:
+			p.sendMu.RUnlock()
+			err := <-done
+			mtaDonePool.Put(done)
+			return err
+		case <-stop:
+			p.sendMu.RUnlock()
+			mtaDonePool.Put(done)
+			return ErrClosed
+		}
+	}
+}
+
+// createFTM 在MTA工作池以零闭包方式创建自由线程封送器
+// 入参: obj 外部COM对象指针, out 封送器输出地址
+// 返回: error 创建错误
+func (p *mtaPool) createFTM(obj uintptr, out **comObject) error {
+	return p.submit(mtaTask{ftmObj: obj, ftmOut: out})
+}
+
+// close 停止接收新任务，等待全部已入队任务完成并释放所有MTA工作线程
+func (p *mtaPool) close() {
+	p.mu.Lock()
+	already := p.closed
+	if !already {
+		p.closed = true
+		p.closing.Store(true)
+		close(p.stop)
+	}
+	p.mu.Unlock()
+	if !already {
+		p.sendMu.Lock()
+		workers := p.workers
+		p.workers = nil
+		p.ready.Store(false)
+		p.sendMu.Unlock()
+		for _, w := range workers {
+			close(w.tasks)
+		}
+	}
+	p.wg.Wait()
 }
 
 // newResponseSpool 创建内存优先并在超限时溢出到临时文件的响应存储
-// 入参: ctx 运行上下文, directory 临时目录
+// 入参: ctx 运行上下文, directory 临时目录, pool 所属MTA工作池
 // 返回: *responseSpool 响应存储
-func newResponseSpool(ctx context.Context, directory *temporaryDirectory) *responseSpool {
-	s := &responseSpool{directory: directory, refs: 1}
+func newResponseSpool(ctx context.Context, directory *temporaryDirectory, pool *mtaPool) *responseSpool {
+	s := &responseSpool{directory: directory, pool: pool, refs: 1}
 	s.stop = context.AfterFunc(ctx, func() { s.finish(ctx.Err()) })
 	return s
 }
@@ -232,7 +394,7 @@ func streamQuery(self uintptr, iid *syscall.GUID, out *uintptr) (result uintptr)
 			streamRelease(self)
 			return 0x80004002
 		}
-		hr := com(marshal, 0, uintptr(unsafe.Pointer(iid)), uintptr(unsafe.Pointer(out)))
+		hr := com2(marshal, 0, uintptr(unsafe.Pointer(iid)), uintptr(unsafe.Pointer(out)))
 		streamRelease(self)
 		return hr
 	}
@@ -277,7 +439,7 @@ func streamRelease(self uintptr) (result uintptr) {
 		if _, loaded := streamRoots.LoadAndDelete(self); loaded {
 			release(stream.marshal)
 			stream.marshal = nil
-			stream.spool.drop()
+			stream.spool.dropStream()
 			stream.pin.Unpin()
 		}
 		return 0
@@ -651,21 +813,27 @@ func (s *responseSpool) finish(err error) {
 	}
 }
 
-// drop 释放生产者或流引用并回收底层存储
+// drop 释放生产者引用并在总引用归零时回收底层存储与取消函数
 func (s *responseSpool) drop() {
 	s.mu.Lock()
 	s.refs--
 	release := s.refs == 0
 	var stop func() bool
 	var file io.ReadSeekCloser
+	var cancel context.CancelFunc
 	if release {
 		stop = s.stop
 		s.stop = nil
 		file = s.file
 		s.file = nil
 		s.memory = nil
+		cancel = s.cancel
+		s.cancel = nil
 	}
 	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	if release {
 		if stop != nil {
 			stop()
@@ -676,23 +844,61 @@ func (s *responseSpool) drop() {
 	}
 }
 
-// native 在常驻MTA线程创建支持跨线程封送的COM只读流
+// dropStream 释放原生流引用，在所有读取端释放时自动取消关联请求上下文并回收存储
+func (s *responseSpool) dropStream() {
+	s.mu.Lock()
+	s.streamRefs--
+	var cancel context.CancelFunc
+	if s.streamRefs == 0 {
+		cancel = s.cancel
+		s.cancel = nil
+	}
+	s.refs--
+	release := s.refs == 0
+	var stop func() bool
+	var file io.ReadSeekCloser
+	if release {
+		stop = s.stop
+		s.stop = nil
+		file = s.file
+		s.file = nil
+		s.memory = nil
+		if cancel == nil {
+			cancel = s.cancel
+			s.cancel = nil
+		}
+	}
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if release {
+		if stop != nil {
+			stop()
+		}
+		if file != nil {
+			_ = file.Close()
+		}
+	}
+}
+
+// native 在并发MTA工作池创建支持跨线程封送的COM只读流
 // 入参: offset 初始偏移
 // 返回: *comObject 原生流, error 创建错误
 func (s *responseSpool) native(offset int64) (*comObject, error) {
+	if s.pool == nil {
+		return nil, ErrClosed
+	}
 	s.mu.Lock()
 	s.refs++
+	s.streamRefs++
 	s.mu.Unlock()
 	stream := &nativeStream{table: &streamTable, spool: s, offset: offset}
 	stream.refs.Store(1)
 	stream.pin.Pin(stream)
 	p := uintptr(unsafe.Pointer(stream))
 	streamRoots.Store(p, stream)
-	err := runOnMTA(func() error {
-		hr, _, _ := ole32.NewProc("CoCreateFreeThreadedMarshaler").Call(p, uintptr(unsafe.Pointer(&stream.marshal)))
-		return hresult(hr)
-	})
-	if err != nil {
+	if err := s.pool.createFTM(p, &stream.marshal); err != nil {
 		streamRelease(p)
 		return nil, err
 	}

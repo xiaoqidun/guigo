@@ -20,22 +20,31 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
+	"net/url"
 	"runtime"
 	"strconv"
 	"sync"
 )
 
-// maxBinaryCallSize 限制单次二进制调用总字节数上限，防止异常请求耗尽内存
-const maxBinaryCallSize int64 = 128 << 20
+// 二进制调用体积上限、单块读取尺寸与提前取消ID缓冲容量
+const (
+	maxBinaryCallSize   int64 = 128 << 20
+	binaryCallChunkSize       = 1 << 20
+	maxPreCanceledIDs         = 1024
+)
 
 // callQueue 管理当前页面的调用及执行上限
 type callQueue struct {
-	mu         sync.Mutex
-	ctx        context.Context
-	items      map[string]*pendingCall
-	slots      chan struct{}
-	maxPending int
-	direct     map[string]struct{}
+	mu           sync.Mutex
+	ctx          context.Context
+	items        map[string]*pendingCall
+	canceled     map[string]int
+	canceledRing []string
+	canceledPos  int
+	slots        chan struct{}
+	maxPending   int
+	direct       map[string]struct{}
 }
 
 // pendingCall 保存调用参数和取消状态
@@ -148,7 +157,7 @@ func readBinaryCall(ctx context.Context, body io.Reader, size int64) (any, error
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			end := min(offset+(256<<10), len(data))
+			end := min(offset+binaryCallChunkSize, len(data))
 			if _, err := io.ReadFull(body, data[offset:end]); err != nil {
 				return nil, err
 			}
@@ -218,6 +227,89 @@ func (q *callQueue) add(message envelope) (*pendingCall, error) {
 	return call, nil
 }
 
+// startBinary 单步登记并启动直传二进制调用，兼容提前到达的取消信号
+// 入参: id 请求标识, name 调用方法名
+// 返回: *pendingCall 已启动调用, error 登记或取消错误
+func (q *callQueue) startBinary(id, name string) (*pendingCall, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if err := q.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if id == "" || name == "" || q.items[id] != nil {
+		return nil, errors.New("invalid call")
+	}
+	if idx, canceled := q.canceled[id]; canceled {
+		delete(q.canceled, id)
+		if idx >= 0 && idx < len(q.canceledRing) && q.canceledRing[idx] == id {
+			q.canceledRing[idx] = ""
+		}
+		return nil, context.Canceled
+	}
+	if len(q.items) >= q.maxPending {
+		return nil, errors.New("too many pending calls")
+	}
+	ctx, cancel := context.WithCancel(context.WithValue(q.ctx, pageContextKey{}, q.ctx))
+	call := &pendingCall{
+		ctx:     ctx,
+		cancel:  cancel,
+		message: envelope{ID: id, Type: "call", Name: name, Binary: true},
+		started: true,
+	}
+	q.items[id] = call
+	return call, nil
+}
+
+// resolveBinaryCall 解析单步直传或两步握手的二进制调用请求并提取合法长度
+// 入参: calls 页面调用队列, r HTTP请求
+// 返回: *pendingCall 待执行调用, int64 请求体长度, int 异常HTTP状态码, *envelope 协议级错误响应
+func resolveBinaryCall(calls *callQueue, r *http.Request) (*pendingCall, int64, int, *envelope) {
+	rawName := r.Header.Get("X-Guigo-Name")
+	var call *pendingCall
+	if rawName != "" {
+		name, err := url.PathUnescape(rawName)
+		id := r.Header.Get("X-Guigo-Id")
+		if id == "" {
+			id = r.URL.Query().Get("id")
+		}
+		if err != nil || name == "" || id == "" {
+			return nil, 0, http.StatusBadRequest, nil
+		}
+		call, err = calls.startBinary(id, name)
+		if err != nil {
+			reply := envelope{ID: id, Type: "reply", Error: err.Error()}
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				reply.ErrorName = "AbortError"
+				reply.Code = "canceled"
+			}
+			return nil, 0, http.StatusOK, &reply
+		}
+	} else {
+		call = calls.take(r.URL.Query().Get("id"))
+		if call == nil {
+			return nil, 0, http.StatusGone, nil
+		}
+	}
+	if r.Body == nil {
+		calls.finish(call)
+		return nil, 0, http.StatusBadRequest, nil
+	}
+	size := r.ContentLength
+	if rawLength := r.Header.Get("X-Guigo-Length"); rawLength != "" {
+		parsed, err := strconv.ParseInt(rawLength, 10, 64)
+		if err != nil {
+			calls.finish(call)
+			return nil, 0, http.StatusBadRequest, nil
+		}
+		size = parsed
+	}
+	if size < 4 || size > maxBinaryCallSize {
+		calls.finish(call)
+		return nil, 0, http.StatusBadRequest, nil
+	}
+	return call, size, 0, nil
+}
+
 // take 取得尚未开始的二进制调用
 // 入参: id 请求标识
 // 返回: *pendingCall 待执行调用
@@ -232,7 +324,7 @@ func (q *callQueue) take(id string) *pendingCall {
 	return call
 }
 
-// remove 取消调用并移除未执行请求
+// remove 取消调用并移除未执行请求，尚未登记的标识记入有界提前取消集
 // 入参: id 请求标识
 func (q *callQueue) remove(id string) {
 	q.mu.Lock()
@@ -242,7 +334,31 @@ func (q *callQueue) remove(id string) {
 		if !call.started {
 			delete(q.items, id)
 		}
+		return
 	}
+	if id == "" {
+		return
+	}
+	if q.canceled == nil {
+		q.canceled = make(map[string]int, 16)
+		q.canceledRing = make([]string, 0, maxPreCanceledIDs)
+	}
+	if _, exists := q.canceled[id]; exists {
+		return
+	}
+	var slot int
+	if len(q.canceledRing) < maxPreCanceledIDs {
+		slot = len(q.canceledRing)
+		q.canceledRing = append(q.canceledRing, id)
+	} else {
+		slot = q.canceledPos
+		if evicted := q.canceledRing[slot]; evicted != "" {
+			delete(q.canceled, evicted)
+		}
+		q.canceledRing[slot] = id
+		q.canceledPos = (q.canceledPos + 1) % maxPreCanceledIDs
+	}
+	q.canceled[id] = slot
 }
 
 // accept 确认页面已接收结果并移交资源所有权
@@ -300,7 +416,15 @@ func (q *callQueue) run(call *pendingCall, bindings map[string]HandlerFunc, body
 	if body != nil {
 		args, err := readBinaryCall(call.ctx, body, size)
 		if err != nil {
-			return envelope{ID: call.message.ID, Type: "reply", Error: err.Error()}
+			if ctxErr := call.ctx.Err(); ctxErr != nil {
+				return envelope{ID: call.message.ID, Type: "reply", Error: ctxErr.Error(), ErrorName: "AbortError", Code: "canceled"}
+			}
+			reply := envelope{ID: call.message.ID, Type: "reply", Error: err.Error()}
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				reply.ErrorName = "AbortError"
+				reply.Code = "canceled"
+			}
+			return reply
 		}
 		call.message.Args = args
 	}

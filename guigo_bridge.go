@@ -101,19 +101,21 @@ const bridgeScriptCore = `(() => {
 		if (!call) return;
 		pending.delete(message.id);
 		call.cleanup();
-		try {
-			transport.postMessage({type:message.error ? "cancel" : "accept", id:message.id});
-		} catch (error) {
-			cancel(message.id);
-			call.reject(error);
-			return;
-		}
 		if (message.error) {
 			const error = new Error(message.error);
 			error.name = message.errorName || "Error";
 			if (message.code) error.code = message.code;
 			call.reject(error);
-		} else call.resolve(message.value);
+			return;
+		}
+		try {
+			transport.postMessage({type:"accept", id:message.id});
+		} catch (error) {
+			cancel(message.id);
+			call.reject(error);
+			return;
+		}
+		call.resolve(message.value);
 	};
 	transport.addEventListener("message", event => {
 		const message = event.data;
@@ -147,19 +149,21 @@ const bridgeScriptCore = `(() => {
 					return await new Promise((resolve, reject) => {
 						const id = String(++serial);
 						const abort = () => {
-							cancel(id);
 							const call = pending.get(id);
+							if (!call) return;
+							cancel(id);
 							pending.delete(id);
-							call?.cleanup();
+							call.cleanup();
 							reject(signal.reason);
 						};
 						const cleanup = () => signal?.removeEventListener("abort", abort);
 						const upload = async () => {
 							try {
-								const response = await transport.fetch("/__guigo/call?id=" + id, {method:"POST", body:transport.body ? await transport.body(body) : body, signal, headers:{"X-Guigo-Length":String(data.size), "X-Guigo-Token":bridgeToken}});
+								const response = await transport.fetch("/__guigo/call", {method:"POST", body:transport.body ? await transport.body(body) : body, signal, headers:{"X-Guigo-Length":String(data.size), "X-Guigo-Token":bridgeToken, "X-Guigo-Id":id, "X-Guigo-Name":encodeURIComponent(name)}});
 								if (!response.ok) throw new Error("binary call failed");
 								settle(await response.json());
 							} catch (error) {
+								if (!pending.has(id)) return;
 								cancel(id);
 								pending.delete(id);
 								cleanup();
@@ -169,8 +173,9 @@ const bridgeScriptCore = `(() => {
 						pending.set(id, {resolve, reject, cleanup, upload});
 						signal?.addEventListener("abort", abort, {once:true});
 						if (signal?.aborted) { abort(); return; }
+						if (body) { upload(); return; }
 						try {
-							transport.postMessage({type:"call", id, name, args:data.args, binary:!!body});
+							transport.postMessage({type:"call", id, name, args:data.args});
 						} catch (error) {
 							pending.delete(id);
 							cleanup();
@@ -214,6 +219,9 @@ const bridgeScriptCore = `(() => {
 	}
 })();`
 
+// parsedResourceOrigin 预解析当前平台的宿主来源以加速高频同源判定
+var parsedResourceOrigin = parseOrigin(resourceOrigin)
+
 // bridgeScript 拼接平台适配语句、挂起调用上限与共用调用桥主体
 // 入参: maxPending 挂起调用上限, lines 外层初始化语句
 // 返回: string 完整文档初始化脚本
@@ -240,7 +248,7 @@ func bridgeScriptQuoted(token string) string {
 // 入参: raw 资源地址
 // 返回: bool 是否属于宿主来源
 func localURL(raw string) bool {
-	return localResource(resourceOrigin, raw)
+	return parsedResourceOrigin.match(raw)
 }
 
 // resourceURL 构造宿主资源地址
