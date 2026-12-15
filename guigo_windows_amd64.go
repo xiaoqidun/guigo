@@ -283,6 +283,11 @@ type nativeWindow struct {
 	lastZoomed          bool
 	lastVisible         bool
 	titleBarCacheValid  bool
+	appliedClientRect   rect
+	appliedDPI          uint32
+	appliedZoomed       bool
+	appliedVisible      bool
+	titleBarApplied     bool
 	cachedTitleHeight   int32
 	cachedTitleBorder   int32
 	cachedTitleOffset   int32

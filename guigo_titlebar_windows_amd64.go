@@ -180,9 +180,10 @@ func (n *nativeWindow) storeTitleBarSnapshot(info TitleBarInfo) {
 	n.titleBarMu.Unlock()
 }
 
-// invalidateTitleBarCache 失效标题栏几何与按钮矩形缓存
+// invalidateTitleBarCache 失效标题栏几何测量与已应用窗口布局缓存
 func (n *nativeWindow) invalidateTitleBarCache() {
 	n.titleBarCacheValid = false
+	n.titleBarApplied = false
 	n.cachedButtonsExact = false
 }
 
@@ -488,11 +489,14 @@ func (n *nativeWindow) layoutTitleBar() error {
 	visibleVal, _, _ := procIsWindowVisible.Call(n.hwnd)
 	zoomed := zoomedVal != 0
 	visible := visibleVal != 0
-	if n.titleBarCacheValid && n.lastClientRect == client && n.lastDPI == n.dpi && n.lastZoomed == zoomed && n.lastVisible == visible {
+	if n.titleBarApplied && n.appliedClientRect == client && n.appliedDPI == n.dpi && n.appliedZoomed == zoomed && n.appliedVisible == visible {
 		return nil
 	}
-	height, border, offset, buttons, buttonRects, exact := n.computeTitleBarMetrics(client, zoomed, visible, false)
-	n.applyTitleBarMetricsSnapshot(client, zoomed, visible, height, border, offset, buttons, buttonRects, exact)
+	if !n.titleBarCacheValid || n.lastClientRect != client || n.lastDPI != n.dpi || n.lastZoomed != zoomed || n.lastVisible != visible {
+		height, border, offset, buttons, buttonRects, exact := n.computeTitleBarMetrics(client, zoomed, visible, false)
+		n.applyTitleBarMetricsSnapshot(client, zoomed, visible, height, border, offset, buttons, buttonRects, exact)
+	}
+	border, offset, buttons := n.cachedTitleBorder, n.cachedTitleOffset, n.cachedButtonsRect
 	bounds := rect{Right: max(0, client.Right), Bottom: max(0, client.Bottom-offset)}
 	if err := n.extendWindowFrameWith(offset, border); err != nil {
 		return err
@@ -518,7 +522,15 @@ func (n *nativeWindow) layoutTitleBar() error {
 	if err := applyTitleBarRegion(n.contentWindow, content); err != nil {
 		return err
 	}
-	return n.layoutDragRegionsWith(bounds, buttons, zoomed, border)
+	if err := n.layoutDragRegionsWith(bounds, buttons, zoomed, border); err != nil {
+		return err
+	}
+	n.appliedClientRect = client
+	n.appliedDPI = n.dpi
+	n.appliedZoomed = zoomed
+	n.appliedVisible = visible
+	n.titleBarApplied = true
+	return nil
 }
 
 // layoutDragRegions 更新命中层区域，优先复用当前标题栏几何快照
@@ -577,7 +589,7 @@ func (n *nativeWindow) titleBarProc(hwnd, msg, wparam, lparam uintptr) (uintptr,
 	if msg == 0x1a || msg == 0x31a {
 		n.app.checkSystemTheme()
 	}
-	if msg == 0x1a || msg == 0x31a || msg == 0x31e {
+	if msg == 0x18 || msg == 0x1a || msg == 0x31a || msg == 0x31e {
 		n.invalidateTitleBarCache()
 	}
 	if msg == 6 || msg == 0x18 || msg == 0x31a || msg == 0x1a || msg == 0x31e {
