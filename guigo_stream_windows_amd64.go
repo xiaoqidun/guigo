@@ -30,17 +30,23 @@ import (
 	"unsafe"
 )
 
-// 临时响应文件的独占访问权限、关闭自动删除标志、内存缓冲阈值及MTA工作池参数
+// 临时响应文件的独占访问权限、关闭自动删除标志、内存缓冲阈值、MTA工作池参数及原子流槽位规模
 const (
 	temporaryFileAccess      = syscall.GENERIC_READ | syscall.GENERIC_WRITE | 0x10000
 	temporaryFileFlags       = 0x100 | 0x04000000
 	responseSpoolMemoryLimit = 1 << 20
 	mtaWorkerQueueSize       = 32
+	streamBucketCount        = 256
+	streamBucketMask         = streamBucketCount - 1
+	streamBucketWays         = 8
 )
 
-// 原生IStream根表、虚函数表、标准COM接口标识与MTA任务结果Channel池
+// 原生IStream分段原子槽位表、溢出表、虚函数表、标准COM接口标识与MTA任务结果Channel池
 var (
-	streamRoots         sync.Map
+	streamBuckets       [streamBucketCount]streamBucket
+	streamOverflowMu    sync.RWMutex
+	streamOverflow      = make(map[uintptr]*nativeStream)
+	streamOverflowCount atomic.Int32
 	streamTable         [14]uintptr
 	iidUnknown          = syscall.GUID{Data1: 0x00000000, Data2: 0x0000, Data3: 0x0000, Data4: [8]byte{0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}}
 	iidMarshal          = syscall.GUID{Data1: 0x00000003, Data2: 0x0000, Data3: 0x0000, Data4: [8]byte{0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}}
@@ -53,6 +59,11 @@ var (
 		},
 	}
 )
+
+// streamBucket 保存单个缓存行对齐的八路原生流原子指针桶
+type streamBucket struct {
+	slots [streamBucketWays]atomic.Pointer[nativeStream]
+}
 
 // mtaTask 保存待MTA工作池执行的操作或FTM构造参数与结果Channel
 type mtaTask struct {
@@ -119,6 +130,8 @@ type responseSpool struct {
 type nativeStream struct {
 	table   *[14]uintptr
 	refs    atomic.Int32
+	bucket  uint16
+	way     int8
 	mu      sync.Mutex
 	offset  int64
 	partIdx int
@@ -191,15 +204,68 @@ func newResponseSpool(ctx context.Context, directory *temporaryDirectory, pool *
 	return s
 }
 
-// lookupStream 从活动根表安全检索原生流对象
+// streamBucketIndex 计算原生流地址所属原子槽位桶索引
+// 入参: self 原生流地址
+// 返回: uintptr 桶索引
+func streamBucketIndex(self uintptr) uintptr {
+	return (((self >> 4) * 0x9e3779b97f4a7c15) >> 56) & streamBucketMask
+}
+
+// registerStream 将已固定的原生流无锁登记到分段原子槽位表，单桶满时回退溢出表
+// 入参: self 原生流地址, stream 原生流对象
+func registerStream(self uintptr, stream *nativeStream) {
+	idx := streamBucketIndex(self)
+	bucket := &streamBuckets[idx]
+	stream.bucket = uint16(idx)
+	for way := range streamBucketWays {
+		stream.way = int8(way)
+		if bucket.slots[way].CompareAndSwap(nil, stream) {
+			return
+		}
+	}
+	stream.way = -1
+	streamOverflowMu.Lock()
+	streamOverflow[self] = stream
+	streamOverflowCount.Add(1)
+	streamOverflowMu.Unlock()
+}
+
+// unregisterStream 从原子槽位表或溢出表原子摘除原生流并返回是否首次摘除
+// 入参: self 原生流地址, stream 原生流对象
+// 返回: bool 是否首次摘除
+func unregisterStream(self uintptr, stream *nativeStream) bool {
+	if stream.way >= 0 {
+		return streamBuckets[stream.bucket].slots[stream.way].CompareAndSwap(stream, nil)
+	}
+	streamOverflowMu.Lock()
+	cur, ok := streamOverflow[self]
+	if ok && cur == stream {
+		delete(streamOverflow, self)
+		streamOverflowCount.Add(-1)
+		streamOverflowMu.Unlock()
+		return true
+	}
+	streamOverflowMu.Unlock()
+	return false
+}
+
+// lookupStream 从分段原子槽位表无锁检索原生流对象，溢出表非空时回退查询
 // 入参: self 原生流地址
 // 返回: *nativeStream 流对象, bool 是否存在
 func lookupStream(self uintptr) (*nativeStream, bool) {
-	value, ok := streamRoots.Load(self)
-	if !ok {
+	bucket := &streamBuckets[streamBucketIndex(self)]
+	for way := range streamBucketWays {
+		if stream := bucket.slots[way].Load(); stream != nil && uintptr(unsafe.Pointer(stream)) == self {
+			return stream, true
+		}
+	}
+	if streamOverflowCount.Load() == 0 {
 		return nil, false
 	}
-	return value.(*nativeStream), true
+	streamOverflowMu.RLock()
+	stream, ok := streamOverflow[self]
+	streamOverflowMu.RUnlock()
+	return stream, ok
 }
 
 // releaseDirect 直接递减已知原生流对象的引用计数并在归零时解除固定与回收底层存储
@@ -211,7 +277,7 @@ func releaseDirect(self uintptr, stream *nativeStream) uintptr {
 		return 0
 	}
 	if refs == 0 {
-		if _, loaded := streamRoots.LoadAndDelete(self); loaded {
+		if unregisterStream(self, stream) {
 			release(stream.marshal)
 			stream.marshal = nil
 			stream.spool.dropStream()
@@ -263,12 +329,7 @@ func streamQuery(self uintptr, iid *syscall.GUID, out *uintptr) (result uintptr)
 // streamAddRef 增加原生流引用
 // 入参: self 原生流地址
 // 返回: uintptr 引用计数
-func streamAddRef(self uintptr) (result uintptr) {
-	defer func() {
-		if recover() != nil {
-			result = 0
-		}
-	}()
+func streamAddRef(self uintptr) uintptr {
 	stream, ok := lookupStream(self)
 	if !ok {
 		return 0
@@ -279,12 +340,7 @@ func streamAddRef(self uintptr) (result uintptr) {
 // streamRelease 释放原生流引用并在归零命中时解除对象固定
 // 入参: self 原生流地址
 // 返回: uintptr 引用计数
-func streamRelease(self uintptr) (result uintptr) {
-	defer func() {
-		if recover() != nil {
-			result = 0
-		}
-	}()
+func streamRelease(self uintptr) uintptr {
 	stream, ok := lookupStream(self)
 	if !ok {
 		return 0
@@ -292,110 +348,15 @@ func streamRelease(self uintptr) (result uintptr) {
 	return releaseDirect(self, stream)
 }
 
-// streamRead 读取最多指定字节的完整响应内容，只读或已完成存储免锁零拷贝读取
-// 入参: self 原生流地址, buffer 输出缓冲区, count 读取上限, read 已读字节数输出
+// streamReadFile 读取底层非内存流并隔离外部ReadSeekCloser或ReaderAt异常
+// 入参: stream 原生流对象, s 响应存储, file 底层文件流, size 已知长度, sErr 存储错误, buffer 输出缓冲区, count 读取上限, read 已读字节数输出
 // 返回: uintptr HRESULT结果
-func streamRead(self uintptr, buffer *byte, count uint32, read *uint32) (result uintptr) {
+func streamReadFile(stream *nativeStream, s *responseSpool, file io.ReadSeekCloser, size int64, sErr error, buffer *byte, count uint32, read *uint32) (result uintptr) {
 	defer func() {
 		if recover() != nil {
 			result = 0x80004005
 		}
 	}()
-	if read != nil {
-		*read = 0
-	}
-	if count == 0 {
-		return 0
-	}
-	if buffer == nil {
-		return 0x80030009
-	}
-	stream, ok := lookupStream(self)
-	if !ok || addRefPositive(&stream.refs) == 0 {
-		return 0x80004005
-	}
-	defer releaseDirect(self, stream)
-	stream.mu.Lock()
-	defer stream.mu.Unlock()
-	s := stream.spool
-	var size int64
-	var sErr error
-	var mem []byte
-	var parts [][]byte
-	var file io.ReadSeekCloser
-	if s.immutable || s.done.Load() {
-		size, sErr, mem, parts, file = s.size, s.err, s.memory, s.parts, s.file
-	} else {
-		s.mu.Lock()
-		size, sErr, mem, parts, file = s.size, s.err, s.memory, s.parts, s.file
-		s.mu.Unlock()
-	}
-	if len(parts) > 0 {
-		if stream.offset >= size {
-			if sErr != nil {
-				return 0x8003001e
-			}
-			return 1
-		}
-		length := min(int64(count), size-stream.offset)
-		if stream.partIdx < 0 {
-			rem := stream.offset
-			idx := 0
-			for idx < len(parts) && rem >= int64(len(parts[idx])) {
-				rem -= int64(len(parts[idx]))
-				idx++
-			}
-			stream.partIdx = idx
-			stream.partOff = rem
-		}
-		dst := unsafe.Slice(buffer, int(length))
-		written := 0
-		for written < len(dst) && stream.partIdx < len(parts) {
-			part := parts[stream.partIdx]
-			if stream.partOff >= int64(len(part)) {
-				stream.partIdx++
-				stream.partOff = 0
-				continue
-			}
-			copied := copy(dst[written:], part[stream.partOff:])
-			written += copied
-			stream.partOff += int64(copied)
-			if stream.partOff >= int64(len(part)) {
-				stream.partIdx++
-				stream.partOff = 0
-			}
-		}
-		stream.offset += int64(written)
-		if read != nil {
-			*read = uint32(written)
-		}
-		if uint32(written) < count {
-			return 1
-		}
-		return 0
-	}
-	if file == nil {
-		if stream.offset >= size {
-			if sErr != nil {
-				return 0x8003001e
-			}
-			return 1
-		}
-		end := min(stream.offset+min(int64(count), size-stream.offset), int64(len(mem)))
-		if stream.offset >= end {
-			return 1
-		}
-		dst := unsafe.Slice(buffer, int(end-stream.offset))
-		n := copy(dst, mem[stream.offset:end])
-		stream.offset += int64(n)
-		if read != nil {
-			*read = uint32(n)
-		}
-		if uint32(n) < count {
-			return 1
-		}
-		return 0
-	}
 	if readerAt, ok := file.(io.ReaderAt); ok {
 		if stream.offset >= size {
 			if sErr != nil {
@@ -428,11 +389,11 @@ func streamRead(self uintptr, buffer *byte, count uint32, read *uint32) (result 
 	}
 	available := s.size - stream.offset
 	length := min(int64(count), available)
-	bytes := unsafe.Slice(buffer, int(length))
+	dst := unsafe.Slice(buffer, int(length))
 	if _, err := s.file.Seek(stream.offset, io.SeekStart); err != nil {
 		return 0x80030019
 	}
-	n, err := io.ReadFull(s.file, bytes)
+	n, err := io.ReadFull(s.file, dst)
 	stream.offset += int64(n)
 	if read != nil {
 		*read = uint32(n)
@@ -446,23 +407,124 @@ func streamRead(self uintptr, buffer *byte, count uint32, read *uint32) (result 
 	return 0
 }
 
-// streamSeek 设置独立流位置
-// 入参: self 原生流地址, offset 偏移量, origin 起始位置, position 最终位置输出
+// streamRead 读取最多指定字节的完整响应内容，热路径零Defer免锁零拷贝读取只读内存与多段切片
+// 入参: self 原生流地址, buffer 输出缓冲区, count 读取上限, read 已读字节数输出
 // 返回: uintptr HRESULT结果
-func streamSeek(self uintptr, offset int64, origin uint32, position *uint64) (result uintptr) {
-	defer func() {
-		if recover() != nil {
-			result = 0x80004005
-		}
-	}()
+func streamRead(self uintptr, buffer *byte, count uint32, read *uint32) uintptr {
+	if read != nil {
+		*read = 0
+	}
+	if count == 0 {
+		return 0
+	}
+	if buffer == nil {
+		return 0x80030009
+	}
 	stream, ok := lookupStream(self)
 	if !ok || addRefPositive(&stream.refs) == 0 {
 		return 0x80004005
 	}
-	defer releaseDirect(self, stream)
 	stream.mu.Lock()
-	defer stream.mu.Unlock()
+	s := stream.spool
+	var size int64
+	var sErr error
+	var mem []byte
+	var parts [][]byte
+	var file io.ReadSeekCloser
+	if s.immutable || s.done.Load() {
+		size, sErr, mem, parts, file = s.size, s.err, s.memory, s.parts, s.file
+	} else {
+		s.mu.Lock()
+		size, sErr, mem, parts, file = s.size, s.err, s.memory, s.parts, s.file
+		s.mu.Unlock()
+	}
+	var hr uintptr
+	if len(parts) > 0 {
+		if stream.offset >= size {
+			if sErr != nil {
+				hr = 0x8003001e
+			} else {
+				hr = 1
+			}
+		} else {
+			length := min(int64(count), size-stream.offset)
+			if stream.partIdx < 0 {
+				rem := stream.offset
+				idx := 0
+				for idx < len(parts) && rem >= int64(len(parts[idx])) {
+					rem -= int64(len(parts[idx]))
+					idx++
+				}
+				stream.partIdx = idx
+				stream.partOff = rem
+			}
+			dst := unsafe.Slice(buffer, int(length))
+			written := 0
+			for written < len(dst) && stream.partIdx < len(parts) {
+				part := parts[stream.partIdx]
+				if stream.partOff >= int64(len(part)) {
+					stream.partIdx++
+					stream.partOff = 0
+					continue
+				}
+				copied := copy(dst[written:], part[stream.partOff:])
+				written += copied
+				stream.partOff += int64(copied)
+				if stream.partOff >= int64(len(part)) {
+					stream.partIdx++
+					stream.partOff = 0
+				}
+			}
+			stream.offset += int64(written)
+			if read != nil {
+				*read = uint32(written)
+			}
+			if uint32(written) < count {
+				hr = 1
+			}
+		}
+	} else if file == nil {
+		if stream.offset >= size {
+			if sErr != nil {
+				hr = 0x8003001e
+			} else {
+				hr = 1
+			}
+		} else {
+			end := min(stream.offset+min(int64(count), size-stream.offset), int64(len(mem)))
+			if stream.offset >= end {
+				hr = 1
+			} else {
+				dst := unsafe.Slice(buffer, int(end-stream.offset))
+				n := copy(dst, mem[stream.offset:end])
+				stream.offset += int64(n)
+				if read != nil {
+					*read = uint32(n)
+				}
+				if uint32(n) < count {
+					hr = 1
+				}
+			}
+		}
+	} else {
+		hr = streamReadFile(stream, s, file, size, sErr, buffer, count, read)
+	}
+	stream.mu.Unlock()
+	releaseDirect(self, stream)
+	return hr
+}
+
+// streamSeek 设置独立流位置
+// 入参: self 原生流地址, offset 偏移量, origin 起始位置, position 最终位置输出
+// 返回: uintptr HRESULT结果
+func streamSeek(self uintptr, offset int64, origin uint32, position *uint64) uintptr {
+	stream, ok := lookupStream(self)
+	if !ok || addRefPositive(&stream.refs) == 0 {
+		return 0x80004005
+	}
+	stream.mu.Lock()
 	next := offset
+	var hr uintptr
 	switch origin {
 	case 0:
 	case 1:
@@ -477,29 +539,29 @@ func streamSeek(self uintptr, offset int64, origin uint32, position *uint64) (re
 			s.mu.Unlock()
 		}
 	default:
-		return 0x80030001
+		hr = 0x80030001
 	}
-	if next < 0 {
-		return 0x80030001
+	if hr == 0 {
+		if next < 0 {
+			hr = 0x80030001
+		} else {
+			stream.offset = next
+			stream.partIdx = -1
+			stream.partOff = 0
+			if position != nil {
+				*position = uint64(next)
+			}
+		}
 	}
-	stream.offset = next
-	stream.partIdx = -1
-	stream.partOff = 0
-	if position != nil {
-		*position = uint64(next)
-	}
-	return 0
+	stream.mu.Unlock()
+	releaseDirect(self, stream)
+	return hr
 }
 
 // streamGetStat 返回当前流类型及已知长度
 // 入参: self 原生流地址, out 状态输出, flags 查询标记
 // 返回: uintptr HRESULT结果
-func streamGetStat(self uintptr, out *streamStat, flags uint32) (result uintptr) {
-	defer func() {
-		if recover() != nil {
-			result = 0x80004005
-		}
-	}()
+func streamGetStat(self uintptr, out *streamStat, flags uint32) uintptr {
 	if out == nil {
 		return 0x80030009
 	}
@@ -507,7 +569,6 @@ func streamGetStat(self uintptr, out *streamStat, flags uint32) (result uintptr)
 	if !ok || addRefPositive(&stream.refs) == 0 {
 		return 0x80004005
 	}
-	defer releaseDirect(self, stream)
 	s := stream.spool
 	var size int64
 	if s.immutable || s.done.Load() {
@@ -518,6 +579,7 @@ func streamGetStat(self uintptr, out *streamStat, flags uint32) (result uintptr)
 		s.mu.Unlock()
 	}
 	*out = streamStat{Type: 2, Size: uint64(size)}
+	releaseDirect(self, stream)
 	return 0
 }
 
@@ -986,7 +1048,7 @@ func (s *responseSpool) native(offset int64) (*comObject, error) {
 	stream.refs.Store(1)
 	stream.pin.Pin(stream)
 	p := uintptr(unsafe.Pointer(stream))
-	streamRoots.Store(p, stream)
+	registerStream(p, stream)
 	if err := s.pool.createFTM(p, &stream.marshal); err != nil {
 		releaseDirect(p, stream)
 		return nil, err

@@ -256,18 +256,18 @@ const bridgeScriptCore = `(() => {
 					const controller = new AbortController();
 					let awaitingHead = true;
 					const unbind = () => signal?.removeEventListener("abort", abort);
-					const cleanup = () => {
+					const dispose = () => {
 						awaitingHead = false;
 						pending.delete(id);
 						unbind();
 					};
 					const abort = () => {
 						const sendCancel = awaitingHead;
-						cleanup();
+						dispose();
 						if (sendCancel) cancel(id);
 						controller.abort(signal.reason);
 					};
-					pending.set(id, {cleanup, reject:reason => { cancel(id); controller.abort(reason); }});
+					pending.set(id, {cleanup:dispose, reject:reason => { cancel(id); controller.abort(reason); }});
 					signal?.addEventListener("abort", abort, {once:true});
 					try {
 						const response = await transport.fetch("/__guigo/call", {method:"POST", headers, body, signal:controller.signal});
@@ -276,7 +276,7 @@ const bridgeScriptCore = `(() => {
 							if (response.headers.get("X-Guigo-Error") === "1") {
 								try { failure = await response.json(); } catch {}
 							}
-							cleanup();
+							dispose();
 							const error = new Error(failure?.error || "raw call failed");
 							error.name = failure?.errorName || "Error";
 							if (failure?.code) error.code = failure.code;
@@ -288,35 +288,168 @@ const bridgeScriptCore = `(() => {
 						}
 						awaitingHead = false;
 						pending.delete(id);
-						if (!response.body || response.status === 204 || response.status === 205 || response.status === 304) {
-							unbind();
+						if (!signal) return response;
+						if (response.status === 204 || response.status === 205 || response.status === 304) {
+							dispose();
 							return response;
 						}
-						const reader = response.body.getReader();
-						const stream = new ReadableStream({
-							async pull(ctrl) {
-								try {
-									const chunk = await reader.read();
-									if (chunk.done) {
-										unbind();
-										ctrl.close();
-									} else {
-										ctrl.enqueue(chunk.value);
-									}
-								} catch (err) {
-									unbind();
-									ctrl.error(err);
-								}
-							},
-							async cancel(reason) {
-								unbind();
-								try { await reader.cancel(reason); } catch {}
+						const bodyDesc = Object.getOwnPropertyDescriptor(Response.prototype, "body");
+						const bodyGetter = bodyDesc && typeof bodyDesc.get === "function" ? bodyDesc.get : null;
+						let refs = 1;
+						const makeCleanup = () => {
+							let settled = false;
+							return () => {
+								if (settled) return;
+								settled = true;
+								if (--refs === 0) dispose();
+							};
+						};
+						const trackStream = (stream, done) => {
+							if (!stream) {
+								done();
+								return stream;
 							}
-						});
-						return new Response(stream, {status:response.status, statusText:response.statusText, headers:response.headers});
+							const getReader = stream.getReader;
+							if (typeof getReader === "function") {
+								stream.getReader = function(...callArgs) {
+									const reader = getReader.apply(this, callArgs);
+									let released = false;
+									const releaseLock = reader.releaseLock;
+									if (typeof releaseLock === "function") {
+										reader.releaseLock = function(...lockArgs) {
+											released = true;
+											return releaseLock.apply(this, lockArgs);
+										};
+									}
+									Promise.resolve(reader.closed).finally(() => {
+										if (!released) done();
+									});
+									return reader;
+								};
+							}
+							const cancelStream = stream.cancel;
+							if (typeof cancelStream === "function") {
+								stream.cancel = function(...callArgs) {
+									try {
+										return Promise.resolve(cancelStream.apply(this, callArgs)).finally(done);
+									} catch (err) {
+										done();
+										throw err;
+									}
+								};
+							}
+							const pipeTo = stream.pipeTo;
+							if (typeof pipeTo === "function") {
+								stream.pipeTo = function(...callArgs) {
+									try {
+										return Promise.resolve(pipeTo.apply(this, callArgs)).finally(done);
+									} catch (err) {
+										done();
+										throw err;
+									}
+								};
+							}
+							const pipeThrough = stream.pipeThrough;
+							if (typeof pipeThrough === "function") {
+								stream.pipeThrough = function(...callArgs) {
+									return trackStream(pipeThrough.apply(this, callArgs), done);
+								};
+							}
+							const tee = stream.tee;
+							if (typeof tee === "function") {
+								stream.tee = function(...callArgs) {
+									const branches = tee.apply(this, callArgs);
+									const d0 = makeCleanup();
+									const d1 = makeCleanup();
+									refs += 2;
+									done();
+									return [trackStream(branches[0], d0), trackStream(branches[1], d1)];
+								};
+							}
+							const wrapIter = iter => {
+								if (!iter || typeof iter.next !== "function") return iter;
+								const next = iter.next;
+								iter.next = function(...iterArgs) {
+									return Promise.resolve(next.apply(this, iterArgs)).then(res => {
+										if (res?.done) done();
+										return res;
+									}, err => {
+										done();
+										throw err;
+									});
+								};
+								for (const key of ["return", "throw"]) {
+									const fn = iter[key];
+									if (typeof fn === "function") {
+										iter[key] = function(...iterArgs) {
+											try {
+												return Promise.resolve(fn.apply(this, iterArgs)).finally(done);
+											} catch (err) {
+												done();
+												throw err;
+											}
+										};
+									}
+								}
+								return iter;
+							};
+							const values = stream.values;
+							if (typeof values === "function") {
+								stream.values = function(...callArgs) {
+									return wrapIter(values.apply(this, callArgs));
+								};
+							}
+							const asyncIter = stream[Symbol.asyncIterator];
+							if (typeof asyncIter === "function") {
+								stream[Symbol.asyncIterator] = function(...callArgs) {
+									return wrapIter(asyncIter.apply(this, callArgs));
+								};
+							}
+							return stream;
+						};
+						const attachResponse = target => {
+							const cleanup = makeCleanup();
+							let tracked;
+							let trackedReady = false;
+							for (const method of ["arrayBuffer", "text", "json", "blob", "bytes"]) {
+								const fn = target[method];
+								if (typeof fn !== "function") continue;
+								target[method] = (...callArgs) => {
+									if (target.bodyUsed || (trackedReady && tracked?.locked)) return fn.apply(target, callArgs);
+									try {
+										return Promise.resolve(fn.apply(target, callArgs)).finally(cleanup);
+									} catch (err) {
+										cleanup();
+										throw err;
+									}
+								};
+							}
+							const cloneFn = target.clone;
+							if (typeof cloneFn === "function") {
+								target.clone = (...callArgs) => {
+									const cloned = cloneFn.apply(target, callArgs);
+									refs++;
+									return attachResponse(cloned);
+								};
+							}
+							if (bodyGetter) {
+								Object.defineProperty(target, "body", {
+									configurable: true,
+									get() {
+										if (!trackedReady) {
+											trackedReady = true;
+											tracked = trackStream(bodyGetter.call(target), cleanup);
+										}
+										return tracked;
+									}
+								});
+							}
+							return target;
+						};
+						return attachResponse(response);
 					} catch (error) {
 						const sendCancel = awaitingHead;
-						cleanup();
+						dispose();
 						if (signal?.aborted) throw signal.reason;
 						if (closed) throw new Error("document closed");
 						if (sendCancel) cancel(id);

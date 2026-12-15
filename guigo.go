@@ -166,48 +166,51 @@ type AppOptions struct {
 // WindowOptions 定义单个WebView窗口的几何、外观、内容资源及生命周期回调，路径前缀/__guigo/由宿主保留
 // UserDataDir与LibraryPath为空时沿用AppOptions配置，若均为空则按AppID使用默认数据目录
 // TitleBarColors非零时需启用TitleBarContent并提供全部四种颜色；WindowMaterial非纯色需系统支持，否则返回ErrUnsupportedPlatform
+// BackgroundColor使用CSS十六进制颜色(#RGB/#RGBA/#RRGGBB/#RRGGBBAA)预设原生背景色以消除冷启动闪白
 // Icon与IconPath互斥且为空时沿用应用默认图标；Hidden为真时首屏加载完成后保持隐藏，可用Activate恢复
 // Width/Height零值默认1024x768，Min/Max零值不限，FixedSize生效时忽略Maximized
 // Handler非空时忽略FS；FastResourceHandler在原生UI线程同步调用，不可阻塞或重入窗口方法，命中纯内存或无体响应时免后台调度直出，未命中时依次回退ResourceHandler、Handler或FS
-// MaxConcurrentCalls限制页面调用并发上限，非正值默认max(32,GOMAXPROCS*2)；DirectCalls指定不占并发槽的轻量调用名
+// MaxFastMemoryStreamBytes限制纯内存原生流直出阈值，零值默认4MiB；MaxConcurrentCalls限制页面调用并发上限，非正值默认max(32,GOMAXPROCS*2)；DirectCalls指定不占并发槽的轻量调用名
 // DevTools为假时按桌面应用关闭开发者工具、浏览器状态条、滑动导航、浏览器快捷键并仅保留编辑区右键菜单
 // OnNotify异步保序处理页面通过window.guigo.notify(name, args)发出的单向无回包通知
 // OnProcessFailed在浏览器或渲染进程异常终止导致窗口销毁前触发，允许宿主记录或提示后再销毁窗口
 type WindowOptions struct {
-	Title               string
-	TitleBar            TitleBarMode
-	TitleBarColors      TitleBarColors
-	WindowMaterial      WindowMaterial
-	Icon                []byte
-	IconPath            string
-	Width               int
-	Height              int
-	MinWidth            int
-	MinHeight           int
-	MaxWidth            int
-	MaxHeight           int
-	FixedSize           bool
-	Center              bool
-	Maximized           bool
-	Hidden              bool
-	DevTools            bool
-	UserDataDir         string
-	LibraryPath         string
-	EntryPath           string
-	FS                  fs.FS
-	Handler             http.Handler
-	FastResourceHandler func(method, rawURL, rangeHeader, ifNoneMatch string) (*Resource, bool)
-	ResourceHandler     func(*http.Request) (*Resource, error)
-	Bindings            map[string]HandlerFunc
-	MaxConcurrentCalls  int
-	DirectCalls         []string
-	OnNotify            func(ctx context.Context, name string, value any)
-	OnTitleBarChanged   func(TitleBarInfo)
-	OnClosing           func(context.Context) bool
-	OnClose             func()
-	OnDrop              func([]string)
-	OnProcessFailed     func(error)
-	OnError             func(error)
+	Title                    string
+	TitleBar                 TitleBarMode
+	TitleBarColors           TitleBarColors
+	WindowMaterial           WindowMaterial
+	BackgroundColor          string
+	Icon                     []byte
+	IconPath                 string
+	Width                    int
+	Height                   int
+	MinWidth                 int
+	MinHeight                int
+	MaxWidth                 int
+	MaxHeight                int
+	FixedSize                bool
+	Center                   bool
+	Maximized                bool
+	Hidden                   bool
+	DevTools                 bool
+	UserDataDir              string
+	LibraryPath              string
+	EntryPath                string
+	FS                       fs.FS
+	Handler                  http.Handler
+	FastResourceHandler      func(method, rawURL, rangeHeader, ifNoneMatch string) (*Resource, bool)
+	ResourceHandler          func(*http.Request) (*Resource, error)
+	Bindings                 map[string]HandlerFunc
+	MaxFastMemoryStreamBytes int
+	MaxConcurrentCalls       int
+	DirectCalls              []string
+	OnNotify                 func(ctx context.Context, name string, value any)
+	OnTitleBarChanged        func(TitleBarInfo)
+	OnClosing                func(context.Context) bool
+	OnClose                  func()
+	OnDrop                   func([]string)
+	OnProcessFailed          func(error)
+	OnError                  func(error)
 }
 
 // Resource 提供已就绪的响应内容，Bytes与Parts优先于Body走纯内存快路径且调用方保证只读不可变，零关闭开销
@@ -307,6 +310,14 @@ type contextMenuEntry struct {
 	separator bool
 }
 
+// rgbaColor 保存已解析的RGBA颜色通道值
+type rgbaColor struct {
+	r uint8
+	g uint8
+	b uint8
+	a uint8
+}
+
 // SupportsWindowMaterial 查询当前平台是否提供指定窗口材质，空值视为WindowSolid
 // 入参: material 窗口材质
 // 返回: bool 是否支持
@@ -366,6 +377,85 @@ func Run(ctx context.Context, options AppOptions) error {
 		return err
 	}
 	return runApp(ctx, options)
+}
+
+// hexNibble 解码单个ASCII十六进制字符为四位数值
+// 入参: c ASCII字节
+// 返回: uint8 数值, bool 是否为合法十六进制字符
+func hexNibble(c byte) (uint8, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+// parseHexColor 解析通用CSS十六进制颜色(#RGB/#RGBA/#RRGGBB/#RRGGBBAA)
+// 入参: value CSS十六进制颜色文本
+// 返回: rgbaColor RGBA分量, bool 是否解析成功
+func parseHexColor(value string) (rgbaColor, bool) {
+	if len(value) == 0 || value[0] != '#' {
+		return rgbaColor{}, false
+	}
+	hexPart := value[1:]
+	switch len(hexPart) {
+	case 3, 4:
+		r, okR := hexNibble(hexPart[0])
+		g, okG := hexNibble(hexPart[1])
+		b, okB := hexNibble(hexPart[2])
+		if !okR || !okG || !okB {
+			return rgbaColor{}, false
+		}
+		a := uint8(0xff)
+		if len(hexPart) == 4 {
+			an, okA := hexNibble(hexPart[3])
+			if !okA {
+				return rgbaColor{}, false
+			}
+			a = an<<4 | an
+		}
+		return rgbaColor{r: r<<4 | r, g: g<<4 | g, b: b<<4 | b, a: a}, true
+	case 6, 8:
+		r1, ok1 := hexNibble(hexPart[0])
+		r2, ok2 := hexNibble(hexPart[1])
+		g1, ok3 := hexNibble(hexPart[2])
+		g2, ok4 := hexNibble(hexPart[3])
+		b1, ok5 := hexNibble(hexPart[4])
+		b2, ok6 := hexNibble(hexPart[5])
+		if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 {
+			return rgbaColor{}, false
+		}
+		a := uint8(0xff)
+		if len(hexPart) == 8 {
+			a1, ok7 := hexNibble(hexPart[6])
+			a2, ok8 := hexNibble(hexPart[7])
+			if !ok7 || !ok8 {
+				return rgbaColor{}, false
+			}
+			a = a1<<4 | a2
+		}
+		return rgbaColor{r: r1<<4 | r2, g: g1<<4 | g2, b: b1<<4 | b2, a: a}, true
+	default:
+		return rgbaColor{}, false
+	}
+}
+
+// validateBackgroundColor 校验窗口预设底色是否为合法CSS十六进制颜色或空值
+// 入参: value 窗口背景色文本
+// 返回: error 配色错误
+func validateBackgroundColor(value string) error {
+	if value == "" {
+		return nil
+	}
+	if _, ok := parseHexColor(value); !ok {
+		return errors.New("background color must use CSS hex format")
+	}
+	return nil
 }
 
 // validateTitleBarColors 校验内容标题栏的完整配色或系统默认值
@@ -662,6 +752,12 @@ func validateWindow(o *WindowOptions) error {
 		if err := validateTitleBarColors(o.TitleBarColors); err != nil {
 			return err
 		}
+	}
+	if err := validateBackgroundColor(o.BackgroundColor); err != nil {
+		return err
+	}
+	if o.MaxFastMemoryStreamBytes < 0 {
+		return errors.New("invalid fast memory stream limit")
 	}
 	for _, value := range []string{o.Title, o.IconPath, o.EntryPath, o.LibraryPath, o.UserDataDir} {
 		if strings.ContainsRune(value, 0) {

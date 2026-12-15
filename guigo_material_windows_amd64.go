@@ -91,16 +91,37 @@ func (n *nativeWindow) applyWindowMaterial() error {
 	return n.applyTitleBarColors(n.currentTitleBarInfo().Active)
 }
 
-// initializeWindowMaterial 在非纯色模式下初始化窗口材质与WebView透明底色
+// windowsBackgroundColor 将已校验的CSS十六进制底色编码为COREWEBVIEW2_COLOR寄存器值
+// 入参: raw CSS十六进制颜色，空值返回纯白
+// 返回: uintptr WebView2背景色值
+func windowsBackgroundColor(raw string) uintptr {
+	if raw == "" {
+		return 0xffffffff
+	}
+	c, ok := parseHexColor(raw)
+	if !ok {
+		return 0xffffffff
+	}
+	a := uint8(0xff)
+	if c.a == 0 {
+		a = 0
+	}
+	return uintptr(a) | uintptr(c.r)<<8 | uintptr(c.g)<<16 | uintptr(c.b)<<24
+}
+
+// initializeWindowMaterial 在非纯色模式下初始化窗口材质与透明底色，纯色模式按需预设WebView背景色
 // 返回: error WebView接口或背景设置错误
 func (n *nativeWindow) initializeWindowMaterial() error {
 	if n.options.WindowMaterial == WindowSolid {
+		if n.options.BackgroundColor != "" {
+			return n.applyWindowBackground()
+		}
 		return nil
 	}
 	return n.applyWindowMaterial()
 }
 
-// applyWindowBackground 根据当前材质设置WebView底色
+// applyWindowBackground 根据当前材质与预设底色设置WebView默认背景色
 // 返回: error WebView接口或背景设置错误
 func (n *nativeWindow) applyWindowBackground() error {
 	iid := guid("{C979903E-D4CA-4228-92EB-47EE3FA96EAB}")
@@ -111,9 +132,9 @@ func (n *nativeWindow) applyWindowBackground() error {
 	defer release(controller)
 	color := uintptr(0)
 	if n.options.WindowMaterial == WindowSolid {
-		color = 0xffffffff
+		color = windowsBackgroundColor(n.options.BackgroundColor)
 	}
-	return hresult(com(controller, 27, color))
+	return hresult(com1(controller, 27, color))
 }
 
 // extendWindowFrame 将系统材质延伸到客户区，纯色模式恢复原有标题栏范围

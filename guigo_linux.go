@@ -165,7 +165,6 @@ type nativeWindow struct {
 	receiveToken                               string
 	receivePrefix                              string
 	startupTimer                               uint32
-	filterDone                                 bool
 	entryLoaded                                bool
 	navigating                                 bool
 	navigatingURI                              string
@@ -1120,7 +1119,7 @@ func (a *nativeApp) acquireSession(dir string) (*linuxWebSession, error) {
 	}
 	webContext := webkit.ContextNew()
 	if webkit.SetCacheModel != nil {
-		webkit.SetCacheModel(webContext, 0)
+		webkit.SetCacheModel(webContext, 2)
 	}
 	session := webkit.SessionNew(filepath.Join(dir, "data"), filepath.Join(dir, "cache"))
 	if proxy := webkit.ProxyNew("http://127.0.0.1:0", 0); proxy != 0 {
@@ -1496,7 +1495,7 @@ func (s *linuxWebSession) saveExternalFilter() {
 	glib.BytesUnref(bytesObj)
 }
 
-// finishFilter 保存会话级共享过滤器并通知全部等待中的窗口完成安装与首次加载
+// finishFilter 保存会话级共享过滤器并无缝挂接到所有等待中的活动窗口
 // 入参: filter 已就绪的过滤器对象, err 非取消失败错误
 func (s *linuxWebSession) finishFilter(filter uintptr, err error) {
 	s.filterLoading = false
@@ -1521,13 +1520,11 @@ func (s *linuxWebSession) finishFilter(filter uintptr, err error) {
 		if w.isClosed() {
 			continue
 		}
-		if s.filter != 0 {
+		if s.filter != 0 && w.manager != 0 {
 			webkit.AddFilter(w.manager, s.filter)
 		} else if err != nil {
 			w.reportError(err)
 		}
-		w.filterDone = true
-		w.maybeLoadEntry()
 	}
 }
 
@@ -1556,6 +1553,7 @@ func (n *nativeWindow) setup(dir string) error {
 	}
 	glib.Sink(n.view)
 	n.configureViewSettings()
+	n.applyBackgroundColor()
 	n.window = gtk.WindowNew()
 	glib.Ref(n.window)
 	gtk.Title(n.window, n.options.Title)
@@ -1609,14 +1607,12 @@ func (n *nativeWindow) setup(dir string) error {
 func (n *nativeWindow) attachExternalFilter() {
 	s := n.sessionEntry
 	if s == nil {
-		n.filterDone = true
 		return
 	}
 	if s.filterReady {
 		if s.filter != 0 {
 			webkit.AddFilter(n.manager, s.filter)
 		}
-		n.filterDone = true
 		return
 	}
 	s.filterWaiters = append(s.filterWaiters, n)
@@ -1735,9 +1731,9 @@ func (n *nativeWindow) destroy() {
 	}
 }
 
-// maybeLoadEntry 在外网拦截规则就绪后启动首次页面加载
+// maybeLoadEntry 立即启动本地同源入口页导航，不串行等待外网过滤规则异步加载或编译
 func (n *nativeWindow) maybeLoadEntry() {
-	if n.isClosed() || n.entryLoaded || !n.filterDone || n.view == 0 {
+	if n.isClosed() || n.entryLoaded || n.view == 0 {
 		return
 	}
 	n.entryLoaded = true
@@ -1746,6 +1742,24 @@ func (n *nativeWindow) maybeLoadEntry() {
 	n.navigatingURI = stripFragment(entryURL)
 	n.startupTimer = glib.Timeout(0, 30000, linuxCallbacks.startup, n.windowID, 0)
 	webkit.Load(n.view, entryURL)
+}
+
+// applyBackgroundColor 将已校验的CSS十六进制底色应用至WebKit视图以消除冷启动闪白
+func (n *nativeWindow) applyBackgroundColor() {
+	if n.options.BackgroundColor == "" || n.view == 0 || webkit.SetBackgroundColor == nil {
+		return
+	}
+	c, ok := parseHexColor(n.options.BackgroundColor)
+	if !ok {
+		return
+	}
+	rgba := linuxRGBA{
+		Red:   float32(c.r) / 255,
+		Green: float32(c.g) / 255,
+		Blue:  float32(c.b) / 255,
+		Alpha: float32(c.a) / 255,
+	}
+	webkit.SetBackgroundColor(n.view, &rgba)
 }
 
 // configureViewSettings 配置WebKitGTK桌面应用设置，关闭滑动导航并按选项控制开发者工具

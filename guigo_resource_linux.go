@@ -37,7 +37,7 @@ import (
 // linuxPipeCopySize 定义非内存管道响应拷贝使用的池化大缓冲尺寸
 const linuxPipeCopySize = 256 << 10
 
-// Linux请求头同步遍历目标、零拷贝GBytes固定句柄表及大管道拷贝缓冲池
+// Linux请求头同步遍历目标、零拷贝固定内存句柄表及大管道拷贝缓冲池
 var (
 	linuxHeaderTarget http.Header
 	linuxPinnedBytes  sync.Map
@@ -110,7 +110,7 @@ func releasePinnedLinuxBytes(holder *pinnedLinuxBytes) {
 	}
 }
 
-// newLinuxPinnedStream 使用g_bytes_new_with_free_func与g_memory_input_stream_add_bytes实现任意大小单段或多段零拷贝流
+// newLinuxPinnedStream 通过g_bytes_new_with_free_func精确1对1句柄构造单段或多段零拷贝GMemoryInputStream
 // 入参: parts 只读字节分片列表, onDone 流释放后回调
 // 返回: uintptr 原生GInputStream句柄, bool 是否成功构造内存流
 func newLinuxPinnedStream(parts [][]byte, onDone func()) (uintptr, bool) {
@@ -123,7 +123,33 @@ func newLinuxPinnedStream(parts [][]byte, onDone func()) (uintptr, bool) {
 		invokeDiscard(onDone)
 		return stream, true
 	}
-	if glib.BytesNewWithFreeFunc != nil && glib.MemoryInputAddBytes != nil && glib.MemoryInput != nil {
+	if nonEmpty == 1 && glib.BytesNewWithFreeFunc != nil && glib.MemoryInputFromBytes != nil && glib.BytesUnref != nil {
+		holder := &pinnedLinuxBytes{keep: [][]byte{single}}
+		holder.refs.Store(2)
+		holder.pin.Pin(&single[0])
+		id := linuxBytesSeq.Add(1)
+		linuxPinnedBytes.Store(id, holder)
+		gbytes := glib.BytesNewWithFreeFunc(unsafe.Pointer(&single[0]), uintptr(len(single)), linuxCallbacks.bytesFree, id)
+		if gbytes == 0 {
+			linuxPinnedBytes.Delete(id)
+			holder.pin.Unpin()
+			holder.keep = nil
+			return 0, false
+		}
+		stream := glib.MemoryInputFromBytes(gbytes)
+		glib.BytesUnref(gbytes)
+		if stream == 0 {
+			if _, loaded := linuxPinnedBytes.LoadAndDelete(id); loaded {
+				releasePinnedLinuxBytes(holder)
+			}
+			releasePinnedLinuxBytes(holder)
+			return 0, false
+		}
+		holder.onDone = onDone
+		releasePinnedLinuxBytes(holder)
+		return stream, true
+	}
+	if glib.BytesNewWithFreeFunc != nil && glib.MemoryInputAddBytes != nil && glib.MemoryInput != nil && glib.BytesUnref != nil {
 		stream := glib.MemoryInput()
 		if stream == 0 {
 			return 0, false
@@ -317,6 +343,16 @@ func isLinuxPeerCanceled(err error) bool {
 	return errors.Is(err, unix.EPIPE) || errors.Is(err, os.ErrClosed) || errors.Is(err, io.ErrClosedPipe)
 }
 
+// linuxRequestHeader 按名称直接查询单条WebKit请求头，避免整表枚举
+// 入参: headers 原生SoupMessageHeaders句柄, name 请求头名称
+// 返回: string 请求头值，不存在返回空字符串
+func linuxRequestHeader(headers uintptr, name string) string {
+	if headers == 0 {
+		return ""
+	}
+	return nativeString(webkit.HeadersGetOne(headers, name))
+}
+
 // linuxHeaders 复制请求头到Go对象
 // 入参: key 字段名, value 字段值, data 用户数据
 func linuxHeaders(key, value *byte, data uintptr) {
@@ -325,9 +361,255 @@ func linuxHeaders(key, value *byte, data uintptr) {
 	}
 }
 
-// serveLinuxResource 将Resource交付给WebKit，优先走零拷贝GMemoryInputStream免管道路径
+// callResourceMeta 按协议元信息执行/__guigo/call调用并直接返回带Cache-Control: no-store的纯内存Resource
+// 入参: calls 页面调用队列, meta 调用元信息, input 可选原生请求流, hasBody 是否携带请求体
+// 返回: *Resource 调用响应资源
+func (n *nativeWindow) callResourceMeta(calls *callQueue, meta callRequestMeta, input *linuxInput, hasBody bool) *Resource {
+	if subtle.ConstantTimeCompare([]byte(meta.token), []byte(n.bridgeToken)) != 1 {
+		return &Resource{StatusCode: http.StatusForbidden, CacheControl: "no-store", Bytes: []byte{}}
+	}
+	if meta.method != http.MethodPost {
+		return &Resource{StatusCode: http.StatusMethodNotAllowed, CacheControl: "no-store", Bytes: []byte{}}
+	}
+	if calls == nil {
+		return &Resource{StatusCode: http.StatusGone, CacheControl: "no-store", Bytes: []byte{}}
+	}
+	call, size, jsonBody, rawMode, status, replyErr := resolveCallMeta(calls, meta, hasBody)
+	if replyErr != nil {
+		jb, errData, _ := marshalReplyBuffer(*replyErr)
+		if rawMode {
+			return &Resource{
+				StatusCode:   http.StatusInternalServerError,
+				ContentType:  "application/json",
+				CacheControl: "no-store",
+				RawHeaders:   "X-Guigo-Error: 1\r\n",
+				Bytes:        errData,
+				onDone:       func() { releaseJSONBuffer(jb) },
+			}
+		}
+		return &Resource{
+			StatusCode:   http.StatusOK,
+			ContentType:  "application/json",
+			CacheControl: "no-store",
+			Bytes:        errData,
+			onDone:       func() { releaseJSONBuffer(jb) },
+		}
+	}
+	if status != 0 {
+		return &Resource{StatusCode: status, CacheControl: "no-store", Bytes: []byte{}}
+	}
+	var body io.Reader
+	if input != nil {
+		stop := context.AfterFunc(call.ctx, input.cancelRead)
+		defer stop()
+		body = input
+	}
+	outcome := calls.runCall(call, n.options.Bindings, body, size, jsonBody, rawMode)
+	if rawMode {
+		return buildCallRawResource(outcome)
+	}
+	jb, respData, ok := marshalReplyBuffer(outcome.reply)
+	var onFail func()
+	if outcome.reply.NeedAck {
+		if !ok {
+			calls.finish(call)
+		} else {
+			onFail = func() { calls.finish(call) }
+		}
+	}
+	return &Resource{
+		StatusCode:   http.StatusOK,
+		ContentType:  "application/json",
+		CacheControl: "no-store",
+		Bytes:        respData,
+		onDone:       func() { releaseJSONBuffer(jb) },
+		onFail:       onFail,
+	}
+}
+
+// tryDeliverLinuxMemoryResource 优先以零拷贝内存流交付无体或纯内存Resource，统一无体失败兜底并跳过linuxWriter与os.Pipe开销
+// 入参: request 原生请求对象, method HTTP方法, resource 响应资源
+// 返回: bool 是否已完成交付或兜底, int 实际提交的HTTP状态码
+func (n *nativeWindow) tryDeliverLinuxMemoryResource(request uintptr, method string, resource *Resource) (bool, int) {
+	rawStatus := resource.StatusCode
+	if rawStatus == 0 {
+		rawStatus = http.StatusOK
+	}
+	status := normalizeLinuxStatus(rawStatus)
+	if !statusAllowsBody(rawStatus) {
+		if resource.Body != nil {
+			_ = resource.Body.Close()
+			resource.Body = nil
+		}
+		spec := linuxHeaderSpecFromResource(resource, -1, true)
+		if n.respondMemoryParts(request, nil, -1, status, spec, resource.onDone, resource.onFail) {
+			return true, status
+		}
+		invokeDiscard(resource.onDone)
+		invokeDiscard(resource.onFail)
+		_ = n.enqueue(func() { n.finishResponse(request, 500, nil) })
+		return true, 500
+	}
+	if resource.Bytes == nil && resource.Parts == nil {
+		return false, status
+	}
+	var parts [][]byte
+	var total int64
+	if resource.Bytes != nil {
+		parts = [][]byte{resource.Bytes}
+		total = int64(len(resource.Bytes))
+	} else {
+		parts = resource.Parts
+		total, _, _ = resourcePartsInfo(parts)
+	}
+	spec := linuxHeaderSpecFromResource(resource, total, false)
+	if method == http.MethodHead {
+		if n.respondMemoryParts(request, nil, 0, status, spec, resource.onDone, resource.onFail) {
+			if resource.Body != nil {
+				_ = resource.Body.Close()
+				resource.Body = nil
+			}
+			return true, status
+		}
+		return false, status
+	}
+	if n.respondMemoryParts(request, parts, total, status, spec, resource.onDone, resource.onFail) {
+		if resource.Body != nil {
+			_ = resource.Body.Close()
+			resource.Body = nil
+		}
+		return true, status
+	}
+	return false, status
+}
+
+// deliverLinuxResource 绕过linuxWriter与os.Pipe将Resource纯内存体零拷贝交付WebKit，非内存体或失败时按需回退管道
+// 入参: request 原生请求对象, method HTTP方法, reqCtx 请求上下文, resource 响应资源
+func (n *nativeWindow) deliverLinuxResource(request uintptr, method string, reqCtx context.Context, resource *Resource) {
+	if handled, _ := n.tryDeliverLinuxMemoryResource(request, method, resource); handled {
+		return
+	}
+	w := &linuxWriter{window: n, request: request, method: method, ctx: reqCtx, header: make(http.Header)}
+	defer func() {
+		if w.status == 0 {
+			w.WriteHeader(200)
+		}
+		if w.pipe != nil {
+			_ = w.pipe.Close()
+		}
+		if w.stop != nil {
+			w.stop()
+		}
+		if w.err != nil && reqCtx.Err() == nil && !isLinuxPeerCanceled(w.err) {
+			n.reportError(w.err)
+		}
+	}()
+	serveLinuxResourceFallback(w, method, resource)
+}
+
+// resourceCallFast 在GTK线程直查/__guigo/call协议头，跳过全量HeadersEach与http.Request构造并经零拷贝内存流交付响应
+// 入参: request 原生请求对象, method HTTP方法, queryID 查询参数id
+func (n *nativeWindow) resourceCallFast(request uintptr, method, queryID string) {
+	rawHeaders := webkit.RequestHeaders(request)
+	token := linuxRequestHeader(rawHeaders, "X-Guigo-Token")
+	if subtle.ConstantTimeCompare([]byte(token), []byte(n.bridgeToken)) != 1 {
+		n.finishEmptySpec(request, http.StatusForbidden, linuxHeaderSpec{cacheControl: "no-store"})
+		return
+	}
+	if method != http.MethodPost {
+		n.finishEmptySpec(request, http.StatusMethodNotAllowed, linuxHeaderSpec{cacheControl: "no-store"})
+		return
+	}
+	calls := n.calls
+	if calls == nil {
+		n.finishEmptySpec(request, http.StatusGone, linuxHeaderSpec{cacheControl: "no-store"})
+		return
+	}
+	meta := callRequestMeta{
+		method:        method,
+		token:         token,
+		id:            linuxRequestHeader(rawHeaders, "X-Guigo-Id"),
+		queryID:       queryID,
+		rawName:       linuxRequestHeader(rawHeaders, "X-Guigo-Name"),
+		rawMode:       linuxRequestHeader(rawHeaders, "X-Guigo-Raw") == "1",
+		format:        linuxRequestHeader(rawHeaders, "X-Guigo-Format"),
+		rawLength:     linuxRequestHeader(rawHeaders, "X-Guigo-Length"),
+		contentType:   linuxRequestHeader(rawHeaders, "Content-Type"),
+		contentLength: -1,
+	}
+	if cl := linuxRequestHeader(rawHeaders, "Content-Length"); cl != "" {
+		if parsed, err := strconv.ParseInt(cl, 10, 64); err == nil && parsed >= 0 {
+			meta.contentLength = parsed
+		}
+	}
+	parentContext := n.pageCtx
+	if parentContext == nil {
+		parentContext = n.ctx
+	}
+	reqCtx, reqCancel := context.WithCancel(parentContext)
+	body := webkit.RequestBody(request)
+	var input *linuxInput
+	if body != 0 {
+		input = &linuxInput{stream: body, cancel: glib.CancelNew()}
+		input.stop = context.AfterFunc(reqCtx, input.cancelRead)
+	}
+	glib.Ref(request)
+	n.resources[request] = true
+	go func() {
+		defer reqCancel()
+		if input != nil {
+			defer input.Close()
+		}
+		var res *Resource
+		var panicErr error
+		func() {
+			defer func() {
+				if v := recover(); v != nil {
+					panicErr = fmt.Errorf("resource handler panic: %v", v)
+				}
+			}()
+			res = n.callResourceMeta(calls, meta, input, body != 0)
+		}()
+		if panicErr != nil {
+			if reqCtx.Err() == nil {
+				n.reportError(panicErr)
+			}
+			_ = n.enqueue(func() { n.finishResponse(request, 500, nil) })
+			return
+		}
+		n.deliverLinuxResource(request, method, reqCtx, res)
+	}()
+}
+
+// resourcePreloaded 对FastResourceHandler命中但无法同步完成的资源跳过HeadersEach与http.Request直接交付后台发送
+// 入参: request 原生请求对象, method HTTP方法, res 已命中的资源
+func (n *nativeWindow) resourcePreloaded(request uintptr, method string, res *Resource) {
+	parentContext := n.pageCtx
+	if parentContext == nil {
+		parentContext = n.ctx
+	}
+	reqCtx, reqCancel := context.WithCancel(parentContext)
+	glib.Ref(request)
+	n.resources[request] = true
+	go func() {
+		defer reqCancel()
+		n.deliverLinuxResource(request, method, reqCtx, res)
+	}()
+}
+
+// serveLinuxResource 将Resource交付给WebKit，优先走零拷贝GMemoryInputStream免管道路径并在未命中时回退管道
 // 入参: w 管道写入器, n 所属窗口, request 原生请求, req HTTP请求, resource 资源响应
 func serveLinuxResource(w *linuxWriter, n *nativeWindow, request uintptr, req *http.Request, resource *Resource) {
+	if handled, status := n.tryDeliverLinuxMemoryResource(request, req.Method, resource); handled {
+		w.status = status
+		return
+	}
+	serveLinuxResourceFallback(w, req.Method, resource)
+}
+
+// serveLinuxResourceFallback 当纯内存零拷贝路径不可用或资源为io.ReadSeekCloser时通过linuxWriter管道流式发送
+// 入参: w 管道写入器, method HTTP方法, resource 资源响应
+func serveLinuxResourceFallback(w *linuxWriter, method string, resource *Resource) {
 	if resource.Body != nil {
 		defer resource.Body.Close()
 	}
@@ -336,17 +618,6 @@ func serveLinuxResource(w *linuxWriter, n *nativeWindow, request uintptr, req *h
 		rawStatus = http.StatusOK
 	}
 	status := normalizeLinuxStatus(rawStatus)
-	if !statusAllowsBody(rawStatus) {
-		spec := linuxHeaderSpecFromResource(resource, -1, true)
-		if n.respondMemoryParts(request, nil, -1, status, spec, resource.onDone, resource.onFail) {
-			w.status = status
-			return
-		}
-		applyLinuxHeaderSpecToMap(w.header, spec)
-		invokeDiscard(resource.onDone)
-		w.WriteHeader(rawStatus)
-		return
-	}
 	if resource.Bytes != nil || resource.Parts != nil {
 		var parts [][]byte
 		var total int64
@@ -358,18 +629,10 @@ func serveLinuxResource(w *linuxWriter, n *nativeWindow, request uintptr, req *h
 			total, _, _ = resourcePartsInfo(parts)
 		}
 		spec := linuxHeaderSpecFromResource(resource, total, false)
-		if req.Method == http.MethodHead {
-			if n.respondMemoryParts(request, nil, 0, status, spec, resource.onDone, resource.onFail) {
-				w.status = status
-				return
-			}
+		if method == http.MethodHead {
 			invokeDiscard(resource.onDone)
 			applyLinuxHeaderSpecToMap(w.header, spec)
 			w.WriteHeader(status)
-			return
-		}
-		if n.respondMemoryParts(request, parts, total, status, spec, resource.onDone, resource.onFail) {
-			w.status = status
 			return
 		}
 		defer invokeDiscard(resource.onDone)
@@ -409,7 +672,7 @@ func serveLinuxResource(w *linuxWriter, n *nativeWindow, request uintptr, req *h
 	}
 	applyLinuxHeaderSpecToMap(w.header, linuxHeaderSpecFromResource(resource, size, false))
 	w.WriteHeader(status)
-	if req.Method != http.MethodHead {
+	if method != http.MethodHead {
 		bufPtr := linuxPipeCopyPool.Get().(*[]byte)
 		_, w.err = io.CopyBuffer(w, resource.Body, *bufPtr)
 		linuxPipeCopyPool.Put(bufPtr)
@@ -417,7 +680,7 @@ func serveLinuxResource(w *linuxWriter, n *nativeWindow, request uintptr, req *h
 	invokeDiscard(resource.onDone)
 }
 
-// linuxResource 获取原生请求，优先同源校验与FastResourceHandler同步直出，未命中时交给后台Goroutine
+// linuxResource 获取原生请求，优先同源校验、/__guigo/call快速分支与FastResourceHandler同步直出，未命中时交给后台Goroutine
 // 入参: request 请求对象, data 用户数据
 func linuxResource(request, data uintptr) {
 	a := activeApp.Load()
@@ -438,11 +701,14 @@ func linuxResource(request, data uintptr) {
 		n.finishEmpty(request, 403, nil)
 		return
 	}
+	if isCall, queryID := isCallLocalURL(parsedResourceOrigin, uri); isCall && webkit.HeadersGetOne != nil {
+		n.resourceCallFast(request, method, queryID)
+		return
+	}
 	navigatingURI := n.navigatingURI
 	if navigatingURI != "" && stripFragment(uri) == navigatingURI {
 		n.navigatingURI = ""
 	}
-	var preloaded *Resource
 	if n.options.FastResourceHandler != nil && (method == http.MethodGet || method == http.MethodHead) && !isReservedLocalURL(parsedResourceOrigin, uri) && webkit.HeadersGetOne != nil {
 		var rangeHeader, ifNoneMatch string
 		if rawHeaders := webkit.RequestHeaders(request); rawHeaders != 0 {
@@ -462,14 +728,12 @@ func linuxResource(request, data uintptr) {
 			if n.tryRespondFast(request, method, res) {
 				return
 			}
-			preloaded = res
+			n.resourcePreloaded(request, method, res)
+			return
 		}
 	}
 	req, err := http.NewRequestWithContext(n.ctx, method, uri, nil)
 	if err != nil {
-		if preloaded != nil && preloaded.Body != nil {
-			_ = preloaded.Body.Close()
-		}
 		n.reportError(err)
 		n.finishEmpty(request, 400, nil)
 		return
@@ -526,76 +790,9 @@ func linuxResource(request, data uintptr) {
 				n.reportError(w.err)
 			}
 		}()
-		if preloaded != nil {
-			serveLinuxResource(w, n, request, req, preloaded)
-			return
-		}
 		if req.URL.Path == "/__guigo/call" {
-			if subtle.ConstantTimeCompare([]byte(req.Header.Get("X-Guigo-Token")), []byte(n.bridgeToken)) != 1 {
-				http.Error(w, "Forbidden", 403)
-				return
-			}
-			if req.Method != http.MethodPost {
-				http.Error(w, "Method Not Allowed", 405)
-				return
-			}
-			if calls == nil {
-				http.Error(w, "Call closed", 410)
-				return
-			}
-			call, size, jsonBody, rawMode, status, replyErr := resolveCallRequest(calls, req)
-			if replyErr != nil {
-				jb, errData, _ := marshalReplyBuffer(*replyErr)
-				if rawMode {
-					serveLinuxResource(w, n, request, req, &Resource{
-						StatusCode:   http.StatusInternalServerError,
-						ContentType:  "application/json",
-						CacheControl: "no-store",
-						RawHeaders:   "X-Guigo-Error: 1\r\n",
-						Bytes:        errData,
-						onDone:       func() { releaseJSONBuffer(jb) },
-					})
-					return
-				}
-				serveLinuxResource(w, n, request, req, &Resource{
-					StatusCode:   http.StatusOK,
-					ContentType:  "application/json",
-					CacheControl: "no-store",
-					Bytes:        errData,
-					onDone:       func() { releaseJSONBuffer(jb) },
-				})
-				return
-			}
-			if status != 0 {
-				http.Error(w, http.StatusText(status), status)
-				return
-			}
-			if input, ok := req.Body.(*linuxInput); ok {
-				stop := context.AfterFunc(call.ctx, input.cancelRead)
-				defer stop()
-			}
-			outcome := calls.runCall(call, n.options.Bindings, req.Body, size, jsonBody, rawMode)
-			if rawMode {
-				serveLinuxResource(w, n, request, req, buildCallRawResource(outcome))
-				return
-			}
-			jb, respData, ok := marshalReplyBuffer(outcome.reply)
-			var onFail func()
-			if outcome.reply.NeedAck {
-				if !ok {
-					calls.finish(call)
-				} else {
-					onFail = func() { calls.finish(call) }
-				}
-			}
-			serveLinuxResource(w, n, request, req, &Resource{
-				StatusCode:   http.StatusOK,
-				ContentType:  "application/json",
-				CacheControl: "no-store",
-				Bytes:        respData,
-				onDone:       func() { releaseJSONBuffer(jb) },
-				onFail:       onFail,
-			})
+			input, _ := req.Body.(*linuxInput)
+			serveLinuxResource(w, n, request, req, n.callResourceMeta(calls, callMetaFromRequest(req), input, req.Body != nil))
 			return
 		}
 		if isReservedPath(req.URL.Path) {
@@ -918,12 +1115,18 @@ func (n *nativeWindow) sendResponse(request, stream uintptr, size int64, status 
 	n.sendResponseSpec(request, stream, size, status, linuxHeaderSpec{header: headers, contentLength: -1})
 }
 
+// finishEmptySpec 使用空内存流和扁平头规格直接结束尚未登记的原生请求
+// 入参: request 请求对象, status 状态码, spec 响应头规格
+func (n *nativeWindow) finishEmptySpec(request uintptr, status int, spec linuxHeaderSpec) {
+	stream := glib.MemoryInput()
+	defer glib.Unref(stream)
+	n.sendResponseSpec(request, stream, 0, status, spec)
+}
+
 // finishEmpty 使用空内存流直接结束尚未登记的原生请求
 // 入参: request 请求对象, status 状态码, headers 响应头
 func (n *nativeWindow) finishEmpty(request uintptr, status int, headers http.Header) {
-	stream := glib.MemoryInput()
-	defer glib.Unref(stream)
-	n.sendResponse(request, stream, 0, status, headers)
+	n.finishEmptySpec(request, status, linuxHeaderSpec{header: headers, contentLength: -1})
 }
 
 // respondStreamSpec 将原生流和响应头规格交给WebKit并释放请求引用

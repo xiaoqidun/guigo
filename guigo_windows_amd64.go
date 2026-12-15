@@ -96,6 +96,7 @@ var (
 	procSHGetPropertyStoreForWindow   = shell32.NewProc("SHGetPropertyStoreForWindow")
 	procSHCreateMemStream             = shlwapi.NewProc("SHCreateMemStream")
 	procGetStockObject                = gdi32.NewProc("GetStockObject")
+	procCreateSolidBrush              = gdi32.NewProc("CreateSolidBrush")
 	procDwmGetWindowAttribute         = dwmapi.NewProc("DwmGetWindowAttribute")
 	wideBufferPool                    = sync.Pool{
 		New: func() any {
@@ -301,6 +302,7 @@ type nativeWindow struct {
 	dpi                  uint32
 	iconData             []byte
 	icons                [2]uintptr
+	bgBrush              uintptr
 	envEntry             *windowsEnv
 	controller           *comObject
 	webview              *comObject
@@ -315,6 +317,7 @@ type nativeWindow struct {
 	pageCancel           context.CancelFunc
 	calls                *callQueue
 	events               eventQueue
+	webMessages          webMessageQueue
 	resources            map[*comObject]resourceRequest
 	temporary            temporaryDirectory
 	initializing         bool
@@ -325,10 +328,10 @@ type nativeWindow struct {
 	hidden               bool
 	closing              bool
 	closePending         bool
-	closeProbing         bool
+	closeProbing         atomic.Bool
 	closeProbeTimer      *time.Timer
 	closeRequested       bool
-	unresponsive         bool
+	unresponsive         atomic.Bool
 	processFailing       bool
 	closed               atomic.Bool
 	initState            atomic.Int32
@@ -352,6 +355,23 @@ type wideBuffer struct {
 // utf8Buffer 保存可池化复用的UTF16解码UTF8字节缓冲
 type utf8Buffer struct {
 	data []byte
+}
+
+// webMessageItem 保存待后台工作Goroutine解码与路由的原始页面消息字节
+type webMessageItem struct {
+	buf        *utf8Buffer
+	generation uint64
+	calls      *callQueue
+}
+
+// webMessageQueue 管理窗口FIFO页面消息缓冲队列与专属解码工作Goroutine
+type webMessageQueue struct {
+	mu      sync.Mutex
+	items   []webMessageItem
+	drain   []webMessageItem
+	notify  chan struct{}
+	closed  bool
+	started bool
 }
 
 // appendWide 过滤空字符并将UTF8字符串编码为以零结尾的UTF16切片追加至目标缓冲
@@ -1215,6 +1235,12 @@ func windowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 				procFillRect.Call(wparam, uintptr(unsafe.Pointer(&bounds)), brush)
 				return 1
 			}
+			if n.bgBrush != 0 {
+				var bounds rect
+				procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&bounds)))
+				procFillRect.Call(wparam, uintptr(unsafe.Pointer(&bounds)), n.bgBrush)
+				return 1
+			}
 		case 5:
 			n.resize()
 			return 0
@@ -1985,23 +2011,211 @@ func (n *nativeWindow) deliverInit() bool {
 	return true
 }
 
-// start 在STA线程创建原生窗口、初始化装饰并异步创建WebView2控制器
+// push 非阻塞追加原始页面消息并按需拉起窗口专属FIFO解码工作Goroutine
+// 入参: item 原始消息载荷, runner 后台解码与路由回调
+// 返回: bool 是否成功入队
+func (q *webMessageQueue) push(item webMessageItem, runner func(webMessageItem)) bool {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		releaseUTF8Buffer(item.buf)
+		return false
+	}
+	q.items = append(q.items, item)
+	if !q.started {
+		q.started = true
+		q.notify = make(chan struct{}, 1)
+		go q.loop(runner)
+	}
+	select {
+	case q.notify <- struct{}{}:
+	default:
+	}
+	q.mu.Unlock()
+	return true
+}
+
+// loop 在后台工作Goroutine按严格到达顺序排空并路由页面消息，窗口关闭时释放残余缓冲退出
+// 入参: runner 后台解码与路由回调
+func (q *webMessageQueue) loop(runner func(webMessageItem)) {
+	for {
+		q.mu.Lock()
+		if q.closed {
+			leftover := q.items
+			q.items = nil
+			q.drain = nil
+			q.mu.Unlock()
+			for _, item := range leftover {
+				releaseUTF8Buffer(item.buf)
+			}
+			return
+		}
+		if len(q.items) == 0 {
+			ch := q.notify
+			q.mu.Unlock()
+			<-ch
+			continue
+		}
+		batch := q.items
+		q.items = q.drain[:0]
+		q.drain = nil
+		q.mu.Unlock()
+		for _, item := range batch {
+			runner(item)
+		}
+		clear(batch)
+		q.mu.Lock()
+		if !q.closed && q.drain == nil && cap(batch) <= 1024 {
+			q.drain = batch[:0]
+		}
+		q.mu.Unlock()
+	}
+}
+
+// close 关闭页面消息队列，唤醒退出后台工作Goroutine并回收未处理缓冲
+func (q *webMessageQueue) close() {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return
+	}
+	q.closed = true
+	leftover := q.items
+	q.items = nil
+	q.drain = nil
+	notify := q.notify
+	q.mu.Unlock()
+	if notify != nil {
+		select {
+		case notify <- struct{}{}:
+		default:
+		}
+	}
+	for _, item := range leftover {
+		releaseUTF8Buffer(item.buf)
+	}
+}
+
+// createController 在环境与Win32窗口双双就绪后异步创建WebView2控制器并执行setup
+// 入参: ctx 创建上下文
+func (n *nativeWindow) createController(ctx context.Context) {
+	if n.closed.Load() {
+		return
+	}
+	if ctx.Err() != nil {
+		n.initializing = false
+		n.failInit(ctx.Err())
+		n.destroy()
+		return
+	}
+	env := n.env()
+	if env == nil {
+		n.initializing = false
+		n.failInit(ErrRuntimeUnavailable)
+		n.destroy()
+		return
+	}
+	ctrlObj, cb := newCallback("{6C4819F3-C9B7-4260-8127-C9F5BDE7F68C}", func(hr uintptr, controller *comObject) uintptr {
+		n.initializing = false
+		if n.closed.Load() {
+			return 0
+		}
+		if ctx.Err() != nil {
+			n.failInit(ctx.Err())
+			n.destroy()
+			return 0
+		}
+		if err := hresult(hr); err != nil {
+			n.failInit(err)
+			n.destroy()
+			return 0
+		}
+		if controller == nil {
+			n.failInit(ErrRuntimeUnavailable)
+			n.destroy()
+			return 0
+		}
+		n.controller = controller
+		com(controller, 1)
+		if err := hresult(com(controller, 25, uintptr(unsafe.Pointer(&n.webview)))); err != nil {
+			n.failInit(err)
+			n.destroy()
+			return 0
+		}
+		if err := n.setup(ctx); err != nil {
+			n.failInit(err)
+			n.destroy()
+		}
+		return 0
+	})
+	parent := n.hwnd
+	if n.contentWindow != 0 {
+		parent = n.contentWindow
+	}
+	callErr := hresult(com(env, 3, parent, cb))
+	releaseCallback(ctrlObj)
+	if callErr != nil {
+		n.initializing = false
+		n.failInit(callErr)
+		n.destroy()
+	}
+}
+
+// start 在STA线程尽早拉起WebView2环境并与Win32窗口及图标初始化并行，汇合后创建WebView2控制器
 // 入参: ctx 创建上下文
 // 返回: error 同步阶段初始化错误
 func (n *nativeWindow) start(ctx context.Context) error {
+	if n.options.WindowMaterial == WindowSolid && n.options.BackgroundColor != "" {
+		if c, ok := parseHexColor(n.options.BackgroundColor); ok && c.a != 0 {
+			colorRef := uintptr(uint32(c.r) | uint32(c.g)<<8 | uint32(c.b)<<16)
+			n.bgBrush, _, _ = procCreateSolidBrush.Call(colorRef)
+		}
+	}
+	var envReady, windowReady bool
+	var envErr error
+	n.initializing = true
+	n.app.acquireEnv(n.options.LibraryPath, n.options.UserDataDir, func(envEntry *windowsEnv, err error) {
+		if n.closed.Load() {
+			if envEntry != nil {
+				n.app.releaseEnv(envEntry, 0)
+			}
+			return
+		}
+		if err != nil {
+			envErr = err
+			if windowReady {
+				n.initializing = false
+				n.failInit(err)
+				n.destroy()
+			}
+			return
+		}
+		n.envEntry = envEntry
+		envReady = true
+		if windowReady {
+			n.createController(ctx)
+		}
+	})
+	if envErr != nil {
+		n.initializing = false
+		return envErr
+	}
 	className, err := n.app.ensureWindowClass(n.options.TitleBar == TitleBarContent)
 	if err != nil {
+		n.initializing = false
 		return err
 	}
 	style := n.style()
 	r := rect{Right: n.pixels(n.options.Width), Bottom: n.pixels(n.options.Height)}
 	if err := n.adjustRect(&r); err != nil {
+		n.initializing = false
 		return err
 	}
 	var e error
 	n.hwnd, _, e = procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(className)), uintptr(unsafe.Pointer(wide(n.options.Title))), style, 0x80000000, 0x80000000, uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), 0, 0, n.app.instanceHandle, 0)
 	runtime.KeepAlive(className)
 	if n.hwnd == 0 {
+		n.initializing = false
 		return e
 	}
 	n.app.mu.Lock()
@@ -2014,94 +2228,37 @@ func (n *nativeWindow) start(ctx context.Context) error {
 	}
 	if n.app.options.AppID != "" {
 		if err := n.setAppID(n.app.options.AppID); err != nil {
+			n.initializing = false
 			return err
 		}
 	}
 	if n.app.options.Instance != nil {
 		if entry, ok := n.app.options.Instance.listener.(*windowInstance); ok {
 			if err := entry.attachWindow(n); err != nil {
+				n.initializing = false
 				return err
 			}
 		}
 	}
 	if err := n.initializeDPI(); err != nil {
+		n.initializing = false
 		return err
 	}
 	if err := n.initializeTitleBar(); err != nil {
+		n.initializing = false
 		return err
 	}
 	if err := n.updateIcons(); err != nil {
+		n.initializing = false
 		return err
 	}
 	if n.options.OnDrop != nil {
 		procDragAcceptFiles.Call(n.hwnd, 1)
 	}
-	n.initializing = true
-	n.app.acquireEnv(n.options.LibraryPath, n.options.UserDataDir, func(envEntry *windowsEnv, err error) {
-		if n.closed.Load() {
-			if envEntry != nil {
-				n.app.releaseEnv(envEntry, 0)
-			}
-			return
-		}
-		if err != nil {
-			n.initializing = false
-			n.failInit(err)
-			n.destroy()
-			return
-		}
-		n.envEntry = envEntry
-		if ctx.Err() != nil {
-			n.initializing = false
-			n.failInit(ctx.Err())
-			n.destroy()
-			return
-		}
-		ctrlObj, cb := newCallback("{6C4819F3-C9B7-4260-8127-C9F5BDE7F68C}", func(hr uintptr, controller *comObject) uintptr {
-			n.initializing = false
-			if n.closed.Load() {
-				return 0
-			}
-			if ctx.Err() != nil {
-				n.failInit(ctx.Err())
-				n.destroy()
-				return 0
-			}
-			if err := hresult(hr); err != nil {
-				n.failInit(err)
-				n.destroy()
-				return 0
-			}
-			if controller == nil {
-				n.failInit(ErrRuntimeUnavailable)
-				n.destroy()
-				return 0
-			}
-			n.controller = controller
-			com(controller, 1)
-			if err := hresult(com(controller, 25, uintptr(unsafe.Pointer(&n.webview)))); err != nil {
-				n.failInit(err)
-				n.destroy()
-				return 0
-			}
-			if err := n.setup(ctx); err != nil {
-				n.failInit(err)
-				n.destroy()
-			}
-			return 0
-		})
-		parent := n.hwnd
-		if n.contentWindow != 0 {
-			parent = n.contentWindow
-		}
-		callErr := hresult(com(envEntry.env, 3, parent, cb))
-		releaseCallback(ctrlObj)
-		if callErr != nil {
-			n.initializing = false
-			n.failInit(callErr)
-			n.destroy()
-		}
-	})
+	windowReady = true
+	if envReady {
+		n.createController(ctx)
+	}
 	return nil
 }
 
@@ -2120,9 +2277,10 @@ func (n *nativeWindow) destroy() {
 		return
 	}
 	n.clearCloseProbeTimer()
-	n.closeProbing = false
+	n.closeProbing.Store(false)
 	n.closeRequested = false
 	n.events.close()
+	n.webMessages.close()
 	n.cancel()
 	if n.pageCancel != nil {
 		n.pageCancel()
@@ -2185,6 +2343,10 @@ func (n *nativeWindow) destroy() {
 	}
 	destroyIcons(n.icons)
 	n.icons = [2]uintptr{}
+	if n.bgBrush != 0 {
+		procDeleteObject.Call(n.bgBrush)
+		n.bgBrush = 0
+	}
 	n.temporary.close()
 	for _, c := range n.callbacks {
 		releaseCallback(c)
@@ -2369,15 +2531,257 @@ func (n *nativeWindow) postWebMessage(msg []uint16) error {
 	return hresult(hr)
 }
 
-// postReply 使用池化JSON与UTF16缓冲在STA线程直接投递单条信封消息
-// 入参: reply 消息信封
-// 返回: error COM调用错误
-func (n *nativeWindow) postReply(reply envelope) error {
+// postEnvelopeAsync 在后台完成JSON编码与UTF16转换后投递至STA发送，发送失败时按需取消关联调用
+// 入参: generation 页面代际, reply 待发送信封, cancelQueue 失败待取消调用队列, cancelID 失败待取消调用标识
+func (n *nativeWindow) postEnvelopeAsync(generation uint64, reply envelope, cancelQueue *callQueue, cancelID string) {
 	buf, raw, _ := marshalReplyBuffer(reply)
 	msgBuf := acquireWideBytes(raw)
 	releaseJSONBuffer(buf)
-	defer releaseWideBuffer(msgBuf)
-	return n.postWebMessage(msgBuf.data)
+	err := n.enqueueCleanup(func() {
+		defer releaseWideBuffer(msgBuf)
+		if !n.closed.Load() && n.webview != nil && generation == n.generation {
+			if n.postWebMessage(msgBuf.data) != nil && cancelQueue != nil {
+				cancelQueue.remove(cancelID)
+			}
+		} else if cancelQueue != nil {
+			cancelQueue.remove(cancelID)
+		}
+	}, func() {
+		releaseWideBuffer(msgBuf)
+		if cancelQueue != nil {
+			cancelQueue.remove(cancelID)
+		}
+	})
+	if err != nil {
+		releaseWideBuffer(msgBuf)
+		if cancelQueue != nil {
+			cancelQueue.remove(cancelID)
+		}
+	}
+}
+
+// runWebMessageCall 在工作Goroutine执行业务调用并将结果编码转UTF16后投递回STA发送
+// 入参: calls 页面调用队列, call 待执行调用, generation 页面代际, id 调用标识
+func (n *nativeWindow) runWebMessageCall(calls *callQueue, call *pendingCall, generation uint64, id string) {
+	reply := calls.run(call, n.options.Bindings, nil, 0)
+	needAck := reply.NeedAck
+	buf, raw, ok := marshalReplyBuffer(reply)
+	if needAck && !ok {
+		calls.finish(call)
+		needAck = false
+	}
+	msgBuf := acquireWideBytes(raw)
+	releaseJSONBuffer(buf)
+	err := n.enqueueCleanup(func() {
+		defer releaseWideBuffer(msgBuf)
+		if !n.closed.Load() && n.webview != nil && generation == n.generation {
+			if n.postWebMessage(msgBuf.data) != nil && needAck {
+				calls.remove(id)
+			}
+		} else if needAck {
+			calls.remove(id)
+		}
+	}, func() {
+		releaseWideBuffer(msgBuf)
+		if needAck {
+			calls.remove(id)
+		}
+	})
+	if err != nil {
+		releaseWideBuffer(msgBuf)
+		if needAck {
+			calls.remove(id)
+		}
+	}
+}
+
+// isJSONSpace 报告字节是否为RFC 8259定义的JSON空白字符
+// 入参: b 待检测字节
+// 返回: bool 是否为JSON空白
+func isJSONSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+// skipJSONValue 非递归跳过当前位置的一个JSON值，避免嵌套对象或数组触发栈溢出
+// 入参: raw 原始UTF-8消息字节, pos 当前位置指针
+// 返回: bool 是否完整跳过合法边界
+func skipJSONValue(raw []byte, pos *int) bool {
+	i := *pos
+	n := len(raw)
+	if i >= n {
+		return false
+	}
+	if raw[i] == '{' || raw[i] == '[' {
+		depth := 0
+		for i < n {
+			switch raw[i] {
+			case '"':
+				i++
+				for i < n && raw[i] != '"' {
+					if raw[i] == '\\' {
+						i += 2
+						continue
+					}
+					i++
+				}
+				if i >= n {
+					return false
+				}
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					*pos = i + 1
+					return true
+				}
+			}
+			i++
+		}
+		return false
+	}
+	for i < n && !isJSONSpace(raw[i]) && raw[i] != ',' && raw[i] != '}' && raw[i] != ']' {
+		i++
+	}
+	*pos = i
+	return true
+}
+
+// isJSONDropMessage 以零分配方式识别顶层type字段可能为drop的JSON消息，容忍键值与冒号间任意合法空白与转义
+// 入参: raw 原始UTF-8消息字节
+// 返回: bool 是否应进入drop消息反序列化与鉴权分支
+func isJSONDropMessage(raw []byte) bool {
+	i := 0
+	n := len(raw)
+	for i < n && isJSONSpace(raw[i]) {
+		i++
+	}
+	if i >= n || raw[i] != '{' {
+		return false
+	}
+	i++
+	for i < n {
+		for i < n && isJSONSpace(raw[i]) {
+			i++
+		}
+		if i >= n || raw[i] == '}' {
+			return false
+		}
+		if raw[i] != '"' {
+			return false
+		}
+		keyStart := i + 1
+		i++
+		keyEscaped := false
+		for i < n && raw[i] != '"' {
+			if raw[i] == '\\' {
+				keyEscaped = true
+				i += 2
+				continue
+			}
+			i++
+		}
+		if i >= n {
+			return false
+		}
+		key := raw[keyStart:i]
+		i++
+		for i < n && isJSONSpace(raw[i]) {
+			i++
+		}
+		if i >= n || raw[i] != ':' {
+			return false
+		}
+		i++
+		for i < n && isJSONSpace(raw[i]) {
+			i++
+		}
+		if i >= n {
+			return false
+		}
+		if keyEscaped {
+			return true
+		}
+		isTypeKey := len(key) == 4 && (key[0] == 't' || key[0] == 'T') && (key[1] == 'y' || key[1] == 'Y') && (key[2] == 'p' || key[2] == 'P') && (key[3] == 'e' || key[3] == 'E')
+		if raw[i] == '"' {
+			valStart := i + 1
+			i++
+			valEscaped := false
+			for i < n && raw[i] != '"' {
+				if raw[i] == '\\' {
+					valEscaped = true
+					i += 2
+					continue
+				}
+				i++
+			}
+			if i >= n {
+				return false
+			}
+			if isTypeKey {
+				val := raw[valStart:i]
+				if valEscaped || (len(val) == 4 && val[0] == 'd' && val[1] == 'r' && val[2] == 'o' && val[3] == 'p') {
+					return true
+				}
+			}
+			i++
+		} else if !skipJSONValue(raw, &i) {
+			return false
+		}
+		for i < n && isJSONSpace(raw[i]) {
+			i++
+		}
+		if i < n && raw[i] == ',' {
+			i++
+			continue
+		}
+		return false
+	}
+	return false
+}
+
+// handleWebMessage 在后台工作Goroutine执行JSON反序列化、凭据校验与命令路由
+// 入参: item 原始页面消息项
+func (n *nativeWindow) handleWebMessage(item webMessageItem) {
+	var received struct {
+		envelope
+		Token string `json:"token"`
+	}
+	unmarshalErr := json.Unmarshal(item.buf.data, &received)
+	releaseUTF8Buffer(item.buf)
+	if unmarshalErr != nil || subtle.ConstantTimeCompare([]byte(received.Token), []byte(n.bridgeToken)) != 1 {
+		return
+	}
+	if n.closed.Load() {
+		return
+	}
+	n.markResponsiveAsync()
+	calls := item.calls
+	if calls == nil {
+		return
+	}
+	message := received.envelope
+	switch message.Type {
+	case "notify":
+		if n.options.OnNotify != nil && message.Name != "" {
+			calls.enqueueNotify(message.Name, message.Args, n.options.OnNotify, n.reportError)
+		}
+	case "cancel":
+		calls.remove(message.ID)
+	case "accept":
+		calls.accept(message.ID)
+	case "call":
+		call, err := calls.add(message)
+		if err != nil {
+			n.postEnvelopeAsync(item.generation, envelope{ID: message.ID, Type: "reply", Error: err.Error()}, nil, "")
+			return
+		}
+		if message.Binary {
+			n.postEnvelopeAsync(item.generation, envelope{ID: message.ID, Type: "upload"}, calls, message.ID)
+			return
+		}
+		go n.runWebMessageCall(calls, call, item.generation, message.ID)
+	}
 }
 
 // postEventBatch 在STA线程将一批积压事件合并为单条信封并执行一次UTF16转换与投递
@@ -2759,7 +3163,7 @@ func (n *nativeWindow) setup(createCtx context.Context) error {
 			n.handleProcessFailed(err)
 		case 2:
 			n.reportError(err)
-			n.unresponsive = true
+			n.unresponsive.Store(true)
 			if n.closeRequested {
 				n.closeRequested = false
 				n.destroy()
@@ -2808,86 +3212,26 @@ func (n *nativeWindow) setup(createCtx context.Context) error {
 		if err != nil {
 			return 0
 		}
-		generation := n.generation
-		var received struct {
-			envelope
-			Token string `json:"token"`
-		}
-		unmarshalErr := json.Unmarshal(rawBytes, &received)
-		releaseUTF8Buffer(utf8Buf)
-		if unmarshalErr != nil || subtle.ConstantTimeCompare([]byte(received.Token), []byte(n.bridgeToken)) != 1 {
-			return 0
-		}
-		n.markResponsive()
-		message := received.envelope
-		if message.Type == "drop" {
-			n.fileDrop(args)
-			return 0
+		if n.options.OnDrop != nil && isJSONDropMessage(rawBytes) {
+			var dropMsg struct {
+				Type  string `json:"type"`
+				Token string `json:"token"`
+			}
+			if json.Unmarshal(rawBytes, &dropMsg) == nil && dropMsg.Type == "drop" {
+				releaseUTF8Buffer(utf8Buf)
+				if subtle.ConstantTimeCompare([]byte(dropMsg.Token), []byte(n.bridgeToken)) == 1 {
+					n.markResponsive()
+					n.fileDrop(args)
+				}
+				return 0
+			}
 		}
 		calls := n.calls
 		if calls == nil {
+			releaseUTF8Buffer(utf8Buf)
 			return 0
 		}
-		if message.Type == "notify" {
-			if n.options.OnNotify != nil && message.Name != "" {
-				calls.enqueueNotify(message.Name, message.Args, n.options.OnNotify, n.reportError)
-			}
-			return 0
-		}
-		if message.Type == "cancel" {
-			calls.remove(message.ID)
-			return 0
-		}
-		if message.Type == "accept" {
-			calls.accept(message.ID)
-			return 0
-		}
-		if message.Type != "call" {
-			return 0
-		}
-		call, err := calls.add(message)
-		if err != nil {
-			_ = n.postReply(envelope{ID: message.ID, Type: "reply", Error: err.Error()})
-			return 0
-		}
-		if message.Binary {
-			if n.postReply(envelope{ID: message.ID, Type: "upload"}) != nil {
-				calls.remove(message.ID)
-			}
-			return 0
-		}
-		go func() {
-			reply := calls.run(call, n.options.Bindings, nil, 0)
-			needAck := reply.NeedAck
-			buf, raw, ok := marshalReplyBuffer(reply)
-			if needAck && !ok {
-				calls.finish(call)
-				needAck = false
-			}
-			msgBuf := acquireWideBytes(raw)
-			releaseJSONBuffer(buf)
-			err := n.enqueueCleanup(func() {
-				defer releaseWideBuffer(msgBuf)
-				if !n.closed.Load() && n.webview != nil && generation == n.generation {
-					if n.postWebMessage(msgBuf.data) != nil && needAck {
-						calls.remove(message.ID)
-					}
-				} else if needAck {
-					calls.remove(message.ID)
-				}
-			}, func() {
-				releaseWideBuffer(msgBuf)
-				if needAck {
-					calls.remove(message.ID)
-				}
-			})
-			if err != nil {
-				releaseWideBuffer(msgBuf)
-				if needAck {
-					calls.remove(message.ID)
-				}
-			}
-		}()
+		n.webMessages.push(webMessageItem{buf: utf8Buf, generation: n.generation, calls: calls}, n.handleWebMessage)
 		return 0
 	})
 	if err := register(34, 35, msg); err != nil {
@@ -2904,7 +3248,10 @@ func (n *nativeWindow) setup(createCtx context.Context) error {
 	if err := register(55, 56, resource); err != nil {
 		return err
 	}
-	if err := hresult(com(n.webview, 57, uintptr(unsafe.Pointer(wide("*"))), 0)); err != nil {
+	if err := hresult(com(n.webview, 57, uintptr(unsafe.Pointer(wide("http://*"))), 0)); err != nil {
+		return err
+	}
+	if err := hresult(com(n.webview, 57, uintptr(unsafe.Pointer(wide("https://*"))), 0)); err != nil {
 		return err
 	}
 	navCompleted2IID := guid("{FDF8B738-EE1E-4DB2-A329-8D7D7B74D792}")
@@ -3038,10 +3385,24 @@ func (n *nativeWindow) clearCloseProbeTimer() {
 
 // markResponsive 复位无响应标记，若正在关闭探测则立即恢复正常关闭流程
 func (n *nativeWindow) markResponsive() {
-	n.unresponsive = false
-	if n.closeProbing {
+	n.unresponsive.Store(false)
+	if n.closeProbing.Load() {
 		n.finishCloseProbe(true)
 	}
+}
+
+// markResponsiveAsync 在后台Goroutine完成bridgeToken鉴权后按需投递至STA线程复位无响应标记
+func (n *nativeWindow) markResponsiveAsync() {
+	if !n.unresponsive.Load() && !n.closeProbing.Load() {
+		return
+	}
+	if n.app == nil {
+		n.unresponsive.Store(false)
+		return
+	}
+	_ = n.enqueue(func() {
+		n.markResponsive()
+	})
 }
 
 // handleProcessFailed 报告进程异常终止，在销毁窗口前先同步完成OnProcessFailed回调且避免主线程重入死锁
@@ -3052,7 +3413,7 @@ func (n *nativeWindow) handleProcessFailed(err error) {
 	}
 	n.processFailing = true
 	n.clearCloseProbeTimer()
-	n.closeProbing = false
+	n.closeProbing.Store(false)
 	n.closeRequested = false
 	if n.pageCancel != nil {
 		n.pageCancel()
@@ -3085,10 +3446,10 @@ func (n *nativeWindow) handleProcessFailed(err error) {
 // finishCloseProbe 结束无响应心跳探测，确认恢复响应时继续正常关闭校验，否则直接销毁窗口
 // 入参: responsive 是否确认恢复响应
 func (n *nativeWindow) finishCloseProbe(responsive bool) {
-	if !n.closeProbing {
+	if !n.closeProbing.Load() {
 		return
 	}
-	n.closeProbing = false
+	n.closeProbing.Store(false)
 	n.clearCloseProbeTimer()
 	if n.closed.Load() {
 		return
@@ -3097,13 +3458,13 @@ func (n *nativeWindow) finishCloseProbe(responsive bool) {
 		n.destroy()
 		return
 	}
-	n.unresponsive = false
+	n.unresponsive.Store(false)
 	n.runClosingCheck()
 }
 
 // startCloseProbe 在曾触发无响应时发起限时脚本心跳探测，避免粘滞状态误跳过OnClosing
 func (n *nativeWindow) startCloseProbe() {
-	n.closeProbing = true
+	n.closeProbing.Store(true)
 	n.clearCloseProbeTimer()
 	timeout := n.probeTimeout
 	if timeout <= 0 {
@@ -3171,7 +3532,7 @@ func (n *nativeWindow) runClosingCheck() {
 				}
 				return
 			}
-			if n.webview == nil || n.unresponsive || n.processFailing {
+			if n.webview == nil || n.unresponsive.Load() || n.processFailing {
 				n.destroy()
 				return
 			}
@@ -3214,17 +3575,17 @@ func (n *nativeWindow) requestClose() {
 		n.closePending = true
 		return
 	}
-	if n.closeProbing {
+	if n.closeProbing.Load() {
 		return
 	}
 	if n.closeRequested {
-		if n.unresponsive {
+		if n.unresponsive.Load() {
 			n.closeRequested = false
 			n.destroy()
 		}
 		return
 	}
-	if n.unresponsive {
+	if n.unresponsive.Load() {
 		n.startCloseProbe()
 		return
 	}

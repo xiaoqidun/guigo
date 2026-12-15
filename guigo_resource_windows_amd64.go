@@ -33,10 +33,10 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Windows资源请求流块尺寸、STA内联小请求体上限与同步纯内存流上限
+// Windows资源请求流块尺寸、STA内联小请求体上限与默认纯内存流直出上限
 const (
 	requestBodyChunkSize   = 1 << 20
-	windowsMemStreamLimit  = 256 << 10
+	windowsMemStreamLimit  = 4 << 20
 	inlineRequestBodyLimit = 256 << 10
 )
 
@@ -686,10 +686,20 @@ func (n *nativeWindow) callResource(calls *callQueue, r *http.Request) (*Resourc
 	return n.callResourceMeta(calls, callMetaFromRequest(r), nil, r.Body, r.Body != nil)
 }
 
-// tryRespondFast 在STA线程同步完成不超过256KiB的纯内存、多段或无体资源响应，跳过Deferral与Goroutine调度
+// fastMemStreamLimit 返回当前窗口允许直接经SHCreateMemStream交付的纯内存响应字节上限
+// 返回: int64 字节上限
+func (n *nativeWindow) fastMemStreamLimit() int64 {
+	if n.options.MaxFastMemoryStreamBytes > 0 {
+		return min(int64(n.options.MaxFastMemoryStreamBytes), int64(^uint32(0)))
+	}
+	return windowsMemStreamLimit
+}
+
+// tryRespondFast 在STA线程同步完成不超过阈值的纯内存、多段或无体资源响应，跳过Deferral与Goroutine调度
 // 入参: args 请求参数, method 请求方法, res 同步命中资源
 // 返回: bool 是否已同步完成响应
 func (n *nativeWindow) tryRespondFast(args *comObject, method string, res *Resource) bool {
+	limit := n.fastMemStreamLimit()
 	rawStatus := res.StatusCode
 	if rawStatus == 0 {
 		rawStatus = http.StatusOK
@@ -712,7 +722,7 @@ func (n *nativeWindow) tryRespondFast(args *comObject, method string, res *Resou
 		return true
 	}
 	if res.Bytes != nil {
-		if len(res.Bytes) > windowsMemStreamLimit {
+		if int64(len(res.Bytes)) > limit {
 			return false
 		}
 		if res.Body != nil {
@@ -750,7 +760,7 @@ func (n *nativeWindow) tryRespondFast(args *comObject, method string, res *Resou
 	}
 	if res.Parts != nil {
 		total, _, single := resourcePartsInfo(res.Parts)
-		if total > windowsMemStreamLimit {
+		if total > limit {
 			return false
 		}
 		if res.Body != nil {
@@ -807,6 +817,7 @@ func (n *nativeWindow) deliverResource(args *comObject, req *http.Request, reqCa
 // 入参: args 请求参数, method HTTP方法, reqCtx 请求上下文, reqCancel 请求取消函数, resource 响应资源
 // 返回: bool 取消函数所有权是否已转交responseSpool
 func (n *nativeWindow) deliverResourceMethod(args *comObject, method string, reqCtx context.Context, reqCancel context.CancelFunc, resource *Resource) bool {
+	limit := n.fastMemStreamLimit()
 	rawStatus := resource.StatusCode
 	if rawStatus == 0 {
 		rawStatus = http.StatusOK
@@ -831,7 +842,7 @@ func (n *nativeWindow) deliverResourceMethod(args *comObject, method string, req
 			n.deliverNativeStream(args, nil, status, headerText, resource.onFail)
 			return false
 		}
-		if len(resource.Bytes) <= windowsMemStreamLimit {
+		if int64(len(resource.Bytes)) <= limit {
 			stream, err := createMemStream(resource.Bytes)
 			invokeDiscard(resource.onDone)
 			if err != nil {
@@ -864,7 +875,7 @@ func (n *nativeWindow) deliverResourceMethod(args *comObject, method string, req
 			n.deliverNativeStream(args, nil, status, headerText, resource.onFail)
 			return false
 		}
-		if total <= windowsMemStreamLimit {
+		if total <= limit {
 			stream, err := createMemStreamParts(resource.Parts, total, single)
 			invokeDiscard(resource.onDone)
 			if err != nil {
@@ -1077,6 +1088,41 @@ func (n *nativeWindow) resourceCallFast(args, request *comObject, method, queryI
 	}()
 }
 
+// resourcePreloaded 对FastResourceHandler命中但超出直出阈值或携带流体的资源跳过request.Content与http.Request直接交付零拷贝IStream
+// 入参: args 请求参数, method HTTP方法, res 已命中的资源
+func (n *nativeWindow) resourcePreloaded(args *comObject, method string, res *Resource) {
+	var deferral *comObject
+	if err := hresult(com1(args, 6, uintptr(unsafe.Pointer(&deferral)))); err != nil {
+		if res.Body != nil {
+			_ = res.Body.Close()
+		}
+		invokeDiscard(res.onDone)
+		invokeDiscard(res.onFail)
+		n.reportError(err)
+		n.setResponse(args, nil, 500, "")
+		return
+	}
+	parentContext := n.pageCtx
+	if parentContext == nil {
+		parentContext = n.ctx
+	}
+	reqCtx, reqCancel := context.WithCancel(parentContext)
+	com0(args, 1)
+	if n.resources == nil {
+		n.resources = make(map[*comObject]resourceRequest)
+	}
+	n.resources[args] = resourceRequest{deferral: deferral, cancel: reqCancel}
+	go func() {
+		cancelTransferred := false
+		defer func() {
+			if !cancelTransferred {
+				reqCancel()
+			}
+		}()
+		cancelTransferred = n.deliverResourceMethod(args, method, reqCtx, reqCancel, res)
+	}()
+}
+
 // resource 拦截请求，优先执行同源校验、/__guigo/call快速分支与FastResourceHandler同步快路径，未命中时移交后台Goroutine
 // 入参: args 资源请求参数
 func (n *nativeWindow) resource(args *comObject) {
@@ -1107,7 +1153,6 @@ func (n *nativeWindow) resource(args *comObject) {
 		n.resourceCallFast(args, request, method, queryID)
 		return
 	}
-	var preloaded *Resource
 	if n.options.FastResourceHandler != nil && (method == http.MethodGet || method == http.MethodHead) && !isReservedLocalURL(parsedResourceOrigin, uri) {
 		var rangeHeader, ifNoneMatch string
 		var fastHeaders *comObject
@@ -1129,14 +1174,12 @@ func (n *nativeWindow) resource(args *comObject) {
 			if n.tryRespondFast(args, method, res) {
 				return
 			}
-			preloaded = res
+			n.resourcePreloaded(args, method, res)
+			return
 		}
 	}
 	var content *comObject
 	if err := hresult(com1(request, 7, uintptr(unsafe.Pointer(&content)))); err != nil {
-		if preloaded != nil && preloaded.Body != nil {
-			_ = preloaded.Body.Close()
-		}
 		n.reportError(err)
 		n.setResponse(args, nil, 500, "")
 		return
@@ -1156,9 +1199,6 @@ func (n *nativeWindow) resource(args *comObject) {
 	}
 	req, err := http.NewRequestWithContext(reqCtx, method, uri, input)
 	if err != nil {
-		if preloaded != nil && preloaded.Body != nil {
-			_ = preloaded.Body.Close()
-		}
 		reqCancel()
 		n.reportError(err)
 		n.setResponse(args, nil, 500, "")
@@ -1172,36 +1212,31 @@ func (n *nativeWindow) resource(args *comObject) {
 			req.ContentLength = int64(stat.Size)
 		}
 	}
-	if preloaded == nil {
-		var headers, iterator *comObject
-		if hresult(com1(request, 9, uintptr(unsafe.Pointer(&headers)))) == nil && headers != nil {
-			if hresult(com1(headers, 8, uintptr(unsafe.Pointer(&iterator)))) == nil && iterator != nil {
-				var has int32
-				if hresult(com1(iterator, 4, uintptr(unsafe.Pointer(&has)))) == nil {
-					for has != 0 {
-						var key, value *uint16
-						if hresult(com2(iterator, 3, uintptr(unsafe.Pointer(&key)), uintptr(unsafe.Pointer(&value)))) != nil {
-							break
-						}
-						req.Header.Add(windows.UTF16PtrToString(key), windows.UTF16PtrToString(value))
-						procCoTaskMemFree.Call(uintptr(unsafe.Pointer(key)))
-						procCoTaskMemFree.Call(uintptr(unsafe.Pointer(value)))
-						has = 0
-						if hresult(com1(iterator, 5, uintptr(unsafe.Pointer(&has)))) != nil {
-							break
-						}
+	var headers, iterator *comObject
+	if hresult(com1(request, 9, uintptr(unsafe.Pointer(&headers)))) == nil && headers != nil {
+		if hresult(com1(headers, 8, uintptr(unsafe.Pointer(&iterator)))) == nil && iterator != nil {
+			var has int32
+			if hresult(com1(iterator, 4, uintptr(unsafe.Pointer(&has)))) == nil {
+				for has != 0 {
+					var key, value *uint16
+					if hresult(com2(iterator, 3, uintptr(unsafe.Pointer(&key)), uintptr(unsafe.Pointer(&value)))) != nil {
+						break
+					}
+					req.Header.Add(windows.UTF16PtrToString(key), windows.UTF16PtrToString(value))
+					procCoTaskMemFree.Call(uintptr(unsafe.Pointer(key)))
+					procCoTaskMemFree.Call(uintptr(unsafe.Pointer(value)))
+					has = 0
+					if hresult(com1(iterator, 5, uintptr(unsafe.Pointer(&has)))) != nil {
+						break
 					}
 				}
-				release(iterator)
 			}
-			release(headers)
+			release(iterator)
 		}
+		release(headers)
 	}
 	var deferral *comObject
 	if err := hresult(com1(args, 6, uintptr(unsafe.Pointer(&deferral)))); err != nil {
-		if preloaded != nil && preloaded.Body != nil {
-			_ = preloaded.Body.Close()
-		}
 		reqCancel()
 		n.reportError(err)
 		n.setResponse(args, nil, 500, "")
@@ -1224,10 +1259,6 @@ func (n *nativeWindow) resource(args *comObject) {
 		}()
 		if body != nil {
 			defer body.Close()
-		}
-		if preloaded != nil {
-			cancelTransferred = n.deliverResource(args, req, reqCancel, preloaded)
-			return
 		}
 		if isReservedPath(req.URL.Path) && req.URL.Path != "/__guigo/call" {
 			_ = n.enqueue(func() {

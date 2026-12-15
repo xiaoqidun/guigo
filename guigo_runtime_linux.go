@@ -70,6 +70,11 @@ type linuxRectangle struct {
 	X, Y, Width, Height int32
 }
 
+// linuxRGBA 对应GdkRGBA颜色结构的原生布局
+type linuxRGBA struct {
+	Red, Green, Blue, Alpha float32
+}
+
 // linuxSigAction 对应Linux内核rt_sigaction系统调用的处理器布局
 type linuxSigAction struct {
 	handler  uintptr
@@ -210,73 +215,74 @@ type gtkAPI struct {
 
 // webkitAPI 保存WebKitGTK6渲染、脚本桥接、资源协议及打印入口，仅在创建窗口时加载
 type webkitAPI struct {
-	PrintNew          func(uintptr) uintptr                                                     `symbol:"webkit_print_operation_new"`
-	PrintDialog       func(uintptr, uintptr) int32                                              `symbol:"webkit_print_operation_run_dialog"`
-	PrintRun          func(uintptr)                                                             `symbol:"webkit_print_operation_print"`
-	PrintCancel       func(uintptr)                                                             `symbol:"webkit_print_operation_cancel" optional:"true"`
-	PrintSettings     func(uintptr, uintptr)                                                    `symbol:"webkit_print_operation_set_print_settings"`
-	PrintPageSetup    func(uintptr, uintptr)                                                    `symbol:"webkit_print_operation_set_page_setup"`
-	RequestView       func(uintptr) uintptr                                                     `symbol:"webkit_uri_scheme_request_get_web_view"`
-	NetworkErrorQuark func() uint32                                                             `symbol:"webkit_network_error_quark"`
-	PolicyErrorQuark  func() uint32                                                             `symbol:"webkit_policy_error_quark"`
-	PrintErrorQuark   func() uint32                                                             `symbol:"webkit_print_error_quark"`
-	ContextNew        func() uintptr                                                            `symbol:"webkit_web_context_new"`
-	SetCacheModel     func(uintptr, int32)                                                      `symbol:"webkit_web_context_set_cache_model" optional:"true"`
-	SessionNew        func(string, string) uintptr                                              `symbol:"webkit_network_session_new"`
-	ProxyNew          func(string, uintptr) uintptr                                             `symbol:"webkit_network_proxy_settings_new"`
-	ProxyFree         func(uintptr)                                                             `symbol:"webkit_network_proxy_settings_free"`
-	SessionProxy      func(uintptr, int32, uintptr)                                             `symbol:"webkit_network_session_set_proxy_settings"`
-	ViewType          func() uintptr                                                            `symbol:"webkit_web_view_get_type"`
-	ManagerNew        func() uintptr                                                            `symbol:"webkit_user_content_manager_new"`
-	RegisterMessage   func(uintptr, string, uintptr) int32                                      `symbol:"webkit_user_content_manager_register_script_message_handler"`
-	ScriptNew         func(string, int32, int32, uintptr, uintptr) uintptr                      `symbol:"webkit_user_script_new"`
-	AddScript         func(uintptr, uintptr)                                                    `symbol:"webkit_user_content_manager_add_script"`
-	ScriptUnref       func(uintptr)                                                             `symbol:"webkit_user_script_unref"`
-	FilterStoreNew    func(string) uintptr                                                      `symbol:"webkit_user_content_filter_store_new"`
-	FilterLoad        func(uintptr, string, uintptr, uintptr, uintptr)                          `symbol:"webkit_user_content_filter_store_load" optional:"true"`
-	FilterLoadFinish  func(uintptr, uintptr, **linuxError) uintptr                              `symbol:"webkit_user_content_filter_store_load_finish" optional:"true"`
-	FilterSave        func(uintptr, string, uintptr, uintptr, uintptr, uintptr)                 `symbol:"webkit_user_content_filter_store_save"`
-	FilterSaveFinish  func(uintptr, uintptr, **linuxError) uintptr                              `symbol:"webkit_user_content_filter_store_save_finish"`
-	FilterUnref       func(uintptr)                                                             `symbol:"webkit_user_content_filter_unref"`
-	AddFilter         func(uintptr, uintptr)                                                    `symbol:"webkit_user_content_manager_add_filter"`
-	Security          func(uintptr) uintptr                                                     `symbol:"webkit_web_context_get_security_manager"`
-	SecureScheme      func(uintptr, string)                                                     `symbol:"webkit_security_manager_register_uri_scheme_as_secure"`
-	CorsScheme        func(uintptr, string)                                                     `symbol:"webkit_security_manager_register_uri_scheme_as_cors_enabled"`
-	RegisterScheme    func(uintptr, string, uintptr, uintptr, uintptr)                          `symbol:"webkit_web_context_register_uri_scheme"`
-	Load              func(uintptr, string)                                                     `symbol:"webkit_web_view_load_uri"`
-	URI               func(uintptr) string                                                      `symbol:"webkit_web_view_get_uri"`
-	Evaluate          func(uintptr, string, int64, uintptr, uintptr, uintptr, uintptr, uintptr) `symbol:"webkit_web_view_evaluate_javascript"`
-	TryClose          func(uintptr)                                                             `symbol:"webkit_web_view_try_close"`
-	Responsive        func(uintptr) int32                                                       `symbol:"webkit_web_view_get_is_web_process_responsive"`
-	JSText            func(uintptr) *byte                                                       `symbol:"jsc_value_to_string"`
-	RequestURI        func(uintptr) string                                                      `symbol:"webkit_uri_scheme_request_get_uri"`
-	RequestMethod     func(uintptr) string                                                      `symbol:"webkit_uri_scheme_request_get_http_method"`
-	RequestHeaders    func(uintptr) uintptr                                                     `symbol:"webkit_uri_scheme_request_get_http_headers"`
-	RequestBody       func(uintptr) uintptr                                                     `symbol:"webkit_uri_scheme_request_get_http_body"`
-	ResponseNew       func(uintptr, int64) uintptr                                              `symbol:"webkit_uri_scheme_response_new"`
-	ResponseStatus    func(uintptr, uint32, string)                                             `symbol:"webkit_uri_scheme_response_set_status"`
-	ResponseType      func(uintptr, string)                                                     `symbol:"webkit_uri_scheme_response_set_content_type"`
-	ResponseHeaders   func(uintptr, uintptr)                                                    `symbol:"webkit_uri_scheme_response_set_http_headers"`
-	FinishResponse    func(uintptr, uintptr)                                                    `symbol:"webkit_uri_scheme_request_finish_with_response"`
-	HeadersNew        func(int32) uintptr                                                       `symbol:"soup_message_headers_new"`
-	HeadersAppend     func(uintptr, string, string)                                             `symbol:"soup_message_headers_append"`
-	HeadersEach       func(uintptr, uintptr, uintptr)                                           `symbol:"soup_message_headers_foreach"`
-	HeadersGetOne     func(uintptr, string) *byte                                               `symbol:"soup_message_headers_get_one" optional:"true"`
-	NavigationAction  func(uintptr) uintptr                                                     `symbol:"webkit_navigation_policy_decision_get_navigation_action"`
-	ActionRequest     func(uintptr) uintptr                                                     `symbol:"webkit_navigation_action_get_request"`
-	ActionFrameName   func(uintptr) *byte                                                       `symbol:"webkit_navigation_action_get_frame_name"`
-	NavigationURI     func(uintptr) string                                                      `symbol:"webkit_uri_request_get_uri"`
-	PolicyIgnore      func(uintptr)                                                             `symbol:"webkit_policy_decision_ignore"`
-	ViewSettings      func(uintptr) uintptr                                                     `symbol:"webkit_web_view_get_settings"`
-	SetDevTools       func(uintptr, int32)                                                      `symbol:"webkit_settings_set_enable_developer_extras"`
-	SetSwipeNav       func(uintptr, int32)                                                      `symbol:"webkit_settings_set_enable_back_forward_navigation_gestures" optional:"true"`
-	MenuCount         func(uintptr) uint32                                                      `symbol:"webkit_context_menu_get_n_items"`
-	MenuItemAt        func(uintptr, uint32) uintptr                                             `symbol:"webkit_context_menu_get_item_at_position"`
-	MenuRemove        func(uintptr, uintptr)                                                    `symbol:"webkit_context_menu_remove"`
-	MenuItemAction    func(uintptr) int32                                                       `symbol:"webkit_context_menu_item_get_stock_action"`
-	MenuItemSeparator func(uintptr) int32                                                       `symbol:"webkit_context_menu_item_is_separator"`
-	HitEditable       func(uintptr) int32                                                       `symbol:"webkit_hit_test_result_context_is_editable"`
-	HitSelection      func(uintptr) int32                                                       `symbol:"webkit_hit_test_result_context_is_selection"`
+	PrintNew           func(uintptr) uintptr                                                     `symbol:"webkit_print_operation_new"`
+	PrintDialog        func(uintptr, uintptr) int32                                              `symbol:"webkit_print_operation_run_dialog"`
+	PrintRun           func(uintptr)                                                             `symbol:"webkit_print_operation_print"`
+	PrintCancel        func(uintptr)                                                             `symbol:"webkit_print_operation_cancel" optional:"true"`
+	PrintSettings      func(uintptr, uintptr)                                                    `symbol:"webkit_print_operation_set_print_settings"`
+	PrintPageSetup     func(uintptr, uintptr)                                                    `symbol:"webkit_print_operation_set_page_setup"`
+	RequestView        func(uintptr) uintptr                                                     `symbol:"webkit_uri_scheme_request_get_web_view"`
+	NetworkErrorQuark  func() uint32                                                             `symbol:"webkit_network_error_quark"`
+	PolicyErrorQuark   func() uint32                                                             `symbol:"webkit_policy_error_quark"`
+	PrintErrorQuark    func() uint32                                                             `symbol:"webkit_print_error_quark"`
+	ContextNew         func() uintptr                                                            `symbol:"webkit_web_context_new"`
+	SetCacheModel      func(uintptr, int32)                                                      `symbol:"webkit_web_context_set_cache_model" optional:"true"`
+	SessionNew         func(string, string) uintptr                                              `symbol:"webkit_network_session_new"`
+	ProxyNew           func(string, uintptr) uintptr                                             `symbol:"webkit_network_proxy_settings_new"`
+	ProxyFree          func(uintptr)                                                             `symbol:"webkit_network_proxy_settings_free"`
+	SessionProxy       func(uintptr, int32, uintptr)                                             `symbol:"webkit_network_session_set_proxy_settings"`
+	ViewType           func() uintptr                                                            `symbol:"webkit_web_view_get_type"`
+	ManagerNew         func() uintptr                                                            `symbol:"webkit_user_content_manager_new"`
+	RegisterMessage    func(uintptr, string, uintptr) int32                                      `symbol:"webkit_user_content_manager_register_script_message_handler"`
+	ScriptNew          func(string, int32, int32, uintptr, uintptr) uintptr                      `symbol:"webkit_user_script_new"`
+	AddScript          func(uintptr, uintptr)                                                    `symbol:"webkit_user_content_manager_add_script"`
+	ScriptUnref        func(uintptr)                                                             `symbol:"webkit_user_script_unref"`
+	FilterStoreNew     func(string) uintptr                                                      `symbol:"webkit_user_content_filter_store_new"`
+	FilterLoad         func(uintptr, string, uintptr, uintptr, uintptr)                          `symbol:"webkit_user_content_filter_store_load" optional:"true"`
+	FilterLoadFinish   func(uintptr, uintptr, **linuxError) uintptr                              `symbol:"webkit_user_content_filter_store_load_finish" optional:"true"`
+	FilterSave         func(uintptr, string, uintptr, uintptr, uintptr, uintptr)                 `symbol:"webkit_user_content_filter_store_save"`
+	FilterSaveFinish   func(uintptr, uintptr, **linuxError) uintptr                              `symbol:"webkit_user_content_filter_store_save_finish"`
+	FilterUnref        func(uintptr)                                                             `symbol:"webkit_user_content_filter_unref"`
+	AddFilter          func(uintptr, uintptr)                                                    `symbol:"webkit_user_content_manager_add_filter"`
+	Security           func(uintptr) uintptr                                                     `symbol:"webkit_web_context_get_security_manager"`
+	SecureScheme       func(uintptr, string)                                                     `symbol:"webkit_security_manager_register_uri_scheme_as_secure"`
+	CorsScheme         func(uintptr, string)                                                     `symbol:"webkit_security_manager_register_uri_scheme_as_cors_enabled"`
+	RegisterScheme     func(uintptr, string, uintptr, uintptr, uintptr)                          `symbol:"webkit_web_context_register_uri_scheme"`
+	Load               func(uintptr, string)                                                     `symbol:"webkit_web_view_load_uri"`
+	URI                func(uintptr) string                                                      `symbol:"webkit_web_view_get_uri"`
+	Evaluate           func(uintptr, string, int64, uintptr, uintptr, uintptr, uintptr, uintptr) `symbol:"webkit_web_view_evaluate_javascript"`
+	TryClose           func(uintptr)                                                             `symbol:"webkit_web_view_try_close"`
+	Responsive         func(uintptr) int32                                                       `symbol:"webkit_web_view_get_is_web_process_responsive"`
+	JSText             func(uintptr) *byte                                                       `symbol:"jsc_value_to_string"`
+	RequestURI         func(uintptr) string                                                      `symbol:"webkit_uri_scheme_request_get_uri"`
+	RequestMethod      func(uintptr) string                                                      `symbol:"webkit_uri_scheme_request_get_http_method"`
+	RequestHeaders     func(uintptr) uintptr                                                     `symbol:"webkit_uri_scheme_request_get_http_headers"`
+	RequestBody        func(uintptr) uintptr                                                     `symbol:"webkit_uri_scheme_request_get_http_body"`
+	ResponseNew        func(uintptr, int64) uintptr                                              `symbol:"webkit_uri_scheme_response_new"`
+	ResponseStatus     func(uintptr, uint32, string)                                             `symbol:"webkit_uri_scheme_response_set_status"`
+	ResponseType       func(uintptr, string)                                                     `symbol:"webkit_uri_scheme_response_set_content_type"`
+	ResponseHeaders    func(uintptr, uintptr)                                                    `symbol:"webkit_uri_scheme_response_set_http_headers"`
+	FinishResponse     func(uintptr, uintptr)                                                    `symbol:"webkit_uri_scheme_request_finish_with_response"`
+	HeadersNew         func(int32) uintptr                                                       `symbol:"soup_message_headers_new"`
+	HeadersAppend      func(uintptr, string, string)                                             `symbol:"soup_message_headers_append"`
+	HeadersEach        func(uintptr, uintptr, uintptr)                                           `symbol:"soup_message_headers_foreach"`
+	HeadersGetOne      func(uintptr, string) *byte                                               `symbol:"soup_message_headers_get_one" optional:"true"`
+	NavigationAction   func(uintptr) uintptr                                                     `symbol:"webkit_navigation_policy_decision_get_navigation_action"`
+	ActionRequest      func(uintptr) uintptr                                                     `symbol:"webkit_navigation_action_get_request"`
+	ActionFrameName    func(uintptr) *byte                                                       `symbol:"webkit_navigation_action_get_frame_name"`
+	NavigationURI      func(uintptr) string                                                      `symbol:"webkit_uri_request_get_uri"`
+	PolicyIgnore       func(uintptr)                                                             `symbol:"webkit_policy_decision_ignore"`
+	ViewSettings       func(uintptr) uintptr                                                     `symbol:"webkit_web_view_get_settings"`
+	SetBackgroundColor func(uintptr, *linuxRGBA)                                                 `symbol:"webkit_web_view_set_background_color" optional:"true"`
+	SetDevTools        func(uintptr, int32)                                                      `symbol:"webkit_settings_set_enable_developer_extras"`
+	SetSwipeNav        func(uintptr, int32)                                                      `symbol:"webkit_settings_set_enable_back_forward_navigation_gestures" optional:"true"`
+	MenuCount          func(uintptr) uint32                                                      `symbol:"webkit_context_menu_get_n_items"`
+	MenuItemAt         func(uintptr, uint32) uintptr                                             `symbol:"webkit_context_menu_get_item_at_position"`
+	MenuRemove         func(uintptr, uintptr)                                                    `symbol:"webkit_context_menu_remove"`
+	MenuItemAction     func(uintptr) int32                                                       `symbol:"webkit_context_menu_item_get_stock_action"`
+	MenuItemSeparator  func(uintptr) int32                                                       `symbol:"webkit_context_menu_item_is_separator"`
+	HitEditable        func(uintptr) int32                                                       `symbol:"webkit_hit_test_result_context_is_editable"`
+	HitSelection       func(uintptr) int32                                                       `symbol:"webkit_hit_test_result_context_is_selection"`
 }
 
 // linuxBool 将Go布尔值转换为GLib的gboolean整数
