@@ -85,6 +85,16 @@ func dialogDefaultExtension(filters []FileFilter) string {
 	return ""
 }
 
+// dialogFilterIndex 将IFileDialog返回的1基过滤器序号映射为DialogOptions.Filters的0基下标
+// 入参: selected 1基过滤器序号, mapping 有效过滤器到原始下标的映射
+// 返回: int 原始过滤器下标，未命中时返回-1
+func dialogFilterIndex(selected uint32, mapping []int) int {
+	if selected == 0 || int(selected) > len(mapping) {
+		return -1
+	}
+	return mapping[selected-1]
+}
+
 // shellPath 获取原生文件系统路径
 // 入参: item 文件系统对象
 // 返回: string 文件路径, error 读取错误
@@ -119,22 +129,42 @@ func closeFileDialog(dialog *comObject) {
 // 入参: ctx 调用上下文, owner 所属窗口, o 对话框选项, mode 对话框类型
 // 返回: string 文件路径, error 对话框错误
 func (a *nativeApp) dialog(ctx context.Context, owner *nativeWindow, o DialogOptions, mode int) (string, error) {
-	paths, err := a.dialogs(ctx, owner, o, mode)
+	paths, _, err := a.dialogsWithFilter(ctx, owner, o, mode)
 	if err != nil {
 		return "", err
 	}
 	return paths[0], nil
 }
 
-// dialogs 在应用STA线程显示IFileDialog并响应上下文及所属窗口关闭
+// saveDialog 在应用STA线程运行保存对话框并返回路径与所选过滤器下标
+// 入参: ctx 调用上下文, owner 所属窗口, o 对话框选项
+// 返回: SaveResult 保存结果, error 对话框错误
+func (a *nativeApp) saveDialog(ctx context.Context, owner *nativeWindow, o DialogOptions) (SaveResult, error) {
+	paths, filterIndex, err := a.dialogsWithFilter(ctx, owner, o, 1)
+	if err != nil {
+		return SaveResult{}, err
+	}
+	return SaveResult{Path: paths[0], FilterIndex: filterIndex}, nil
+}
+
+// dialogs 在应用STA线程显示IFileDialog并返回多选路径
 // 入参: ctx 调用上下文, owner 所属窗口, o 对话框选项, mode 对话框类型
 // 返回: []string 文件路径, error 对话框错误
-func (a *nativeApp) dialogs(ctx context.Context, owner *nativeWindow, o DialogOptions, mode int) (paths []string, err error) {
+func (a *nativeApp) dialogs(ctx context.Context, owner *nativeWindow, o DialogOptions, mode int) ([]string, error) {
+	paths, _, err := a.dialogsWithFilter(ctx, owner, o, mode)
+	return paths, err
+}
+
+// dialogsWithFilter 在应用STA线程显示IFileDialog并响应上下文及所属窗口关闭
+// 入参: ctx 调用上下文, owner 所属窗口, o 对话框选项, mode 对话框类型
+// 返回: []string 文件路径, int 选中过滤器下标，未命中为-1, error 对话框错误
+func (a *nativeApp) dialogsWithFilter(ctx context.Context, owner *nativeWindow, o DialogOptions, mode int) (paths []string, filterIndex int, err error) {
+	filterIndex = -1
 	if owner != nil && owner.isClosed() {
-		return nil, ErrClosed
+		return nil, -1, ErrClosed
 	}
 	if !a.dialogActive.CompareAndSwap(false, true) {
-		return nil, ErrDialogBusy
+		return nil, -1, ErrDialogBusy
 	}
 	defer a.dialogActive.Store(false)
 	err = a.invokeTop(ctx, func() error {
@@ -187,8 +217,9 @@ func (a *nativeApp) dialogs(ctx context.Context, owner *nativeWindow, o DialogOp
 			Pattern *uint16
 		}
 		var filters []filter
+		var filterIndexes []int
 		if mode != 2 {
-			for _, f := range o.Filters {
+			for idx, f := range o.Filters {
 				var patterns []string
 				for _, part := range strings.Split(f.Pattern, ";") {
 					if part = strings.TrimSpace(part); part != "" {
@@ -204,6 +235,7 @@ func (a *nativeApp) dialogs(ctx context.Context, owner *nativeWindow, o DialogOp
 					name = pattern
 				}
 				filters = append(filters, filter{wide(name), wide(pattern)})
+				filterIndexes = append(filterIndexes, idx)
 			}
 		}
 		if len(filters) > 0 {
@@ -310,6 +342,12 @@ func (a *nativeApp) dialogs(ctx context.Context, owner *nativeWindow, o DialogOp
 				return err
 			}
 			paths = []string{path}
+			if mode == 1 && len(filterIndexes) > 0 {
+				var selected uint32
+				if hresult(com(dialog, 6, uintptr(unsafe.Pointer(&selected)))) == nil {
+					filterIndex = dialogFilterIndex(selected, filterIndexes)
+				}
+			}
 		}
 		return nil
 	})
@@ -321,6 +359,13 @@ func (a *nativeApp) dialogs(ctx context.Context, owner *nativeWindow, o DialogOp
 // 返回: string 文件路径, error 对话框错误
 func (n *nativeWindow) dialog(ctx context.Context, o DialogOptions, mode int) (string, error) {
 	return n.app.dialog(ctx, n, o, mode)
+}
+
+// saveDialog 运行依附当前窗口的保存对话框并返回路径与所选过滤器下标
+// 入参: ctx 调用上下文, o 对话框选项
+// 返回: SaveResult 保存结果, error 对话框错误
+func (n *nativeWindow) saveDialog(ctx context.Context, o DialogOptions) (SaveResult, error) {
+	return n.app.saveDialog(ctx, n, o)
 }
 
 // dialogs 运行依附当前窗口的多结果原生对话框

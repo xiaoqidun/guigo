@@ -219,6 +219,12 @@ type DialogOptions struct {
 	Filters     []FileFilter
 }
 
+// SaveResult 描述保存文件对话框的选择结果，FilterIndex为选中过滤器在DialogOptions.Filters中的下标，不支持或未命中时为-1
+type SaveResult struct {
+	Path        string
+	FilterIndex int
+}
+
 // BridgeError 定义传递给JavaScript的结构化错误，Name为空时默认Error，Code为空时不传递
 type BridgeError struct {
 	Name    string
@@ -748,21 +754,21 @@ func (a *App) OpenFiles(ctx context.Context, options DialogOptions) ([]string, e
 
 // SaveFile 打开不依附窗口的保存文件对话框并提示覆盖已有文件
 // 入参: ctx 调用上下文, options 对话框选项
-// 返回: string 保存路径, error 错误信息，用户取消返回ErrCanceled，并发调用返回ErrDialogBusy
-func (a *App) SaveFile(ctx context.Context, options DialogOptions) (string, error) {
+// 返回: SaveResult 保存路径及选中过滤器下标, error 错误信息，用户取消返回ErrCanceled，并发调用返回ErrDialogBusy
+func (a *App) SaveFile(ctx context.Context, options DialogOptions) (SaveResult, error) {
 	if ctx == nil {
-		return "", errors.New("nil context")
+		return SaveResult{}, errors.New("nil context")
 	}
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return SaveResult{}, err
 	}
 	if a == nil || a.native == nil {
-		return "", ErrClosed
+		return SaveResult{}, ErrClosed
 	}
 	if err := validateDialog(options); err != nil {
-		return "", err
+		return SaveResult{}, err
 	}
-	return a.native.dialog(ctx, nil, options, 1)
+	return a.native.saveDialog(ctx, nil, options)
 }
 
 // OpenDirectory 打开不依附窗口的目录选择对话框
@@ -970,21 +976,21 @@ func (w *Window) OpenFiles(ctx context.Context, options DialogOptions) ([]string
 
 // SaveFile 选择保存路径并提示覆盖已有文件
 // 入参: ctx 调用上下文, options 对话框选项
-// 返回: string 保存路径, error 错误信息，用户取消返回ErrCanceled，并发调用返回ErrDialogBusy
-func (w *Window) SaveFile(ctx context.Context, options DialogOptions) (string, error) {
+// 返回: SaveResult 保存路径及选中过滤器下标, error 错误信息，用户取消返回ErrCanceled，并发调用返回ErrDialogBusy
+func (w *Window) SaveFile(ctx context.Context, options DialogOptions) (SaveResult, error) {
 	if ctx == nil {
-		return "", errors.New("nil context")
+		return SaveResult{}, errors.New("nil context")
 	}
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return SaveResult{}, err
 	}
 	if w == nil || w.native == nil {
-		return "", ErrClosed
+		return SaveResult{}, ErrClosed
 	}
 	if err := validateDialog(options); err != nil {
-		return "", err
+		return SaveResult{}, err
 	}
-	return w.native.dialog(ctx, options, 1)
+	return w.native.saveDialog(ctx, options)
 }
 
 // OpenDirectory 选择已有目录

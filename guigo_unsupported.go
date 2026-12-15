@@ -98,6 +98,13 @@ func (a *nativeApp) dialog(ctx context.Context, owner *nativeWindow, o DialogOpt
 	return "", ErrUnsupportedPlatform
 }
 
+// saveDialog 返回平台不支持错误
+// 入参: ctx 调用上下文, owner 所属窗口, o 对话框选项
+// 返回: SaveResult 空保存结果, error 平台错误
+func (a *nativeApp) saveDialog(ctx context.Context, owner *nativeWindow, o DialogOptions) (SaveResult, error) {
+	return SaveResult{}, ErrUnsupportedPlatform
+}
+
 // dialogs 返回平台不支持错误
 // 入参: ctx 调用上下文, owner 所属窗口, o 对话框选项, mode 对话框类型
 // 返回: []string 空路径列表, error 平台错误
@@ -210,6 +217,13 @@ func (n *nativeWindow) setSize(w, h int) error {
 // 返回: string 空路径, error 平台错误
 func (n *nativeWindow) dialog(ctx context.Context, o DialogOptions, mode int) (string, error) {
 	return "", ErrUnsupportedPlatform
+}
+
+// saveDialog 返回平台不支持错误
+// 入参: ctx 调用上下文, o 对话框选项
+// 返回: SaveResult 空保存结果, error 平台错误
+func (n *nativeWindow) saveDialog(ctx context.Context, o DialogOptions) (SaveResult, error) {
+	return SaveResult{}, ErrUnsupportedPlatform
 }
 
 // dialogs 返回平台不支持错误

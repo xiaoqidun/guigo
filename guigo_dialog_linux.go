@@ -162,6 +162,17 @@ func (a *nativeApp) dialog(ctx context.Context, owner *nativeWindow, o DialogOpt
 	return paths[0], nil
 }
 
+// saveDialog 在应用原生主线程运行保存对话框并返回路径与占位过滤器下标
+// 入参: ctx 调用上下文, owner 所属窗口, o 对话框选项
+// 返回: SaveResult 保存结果, error 对话框错误
+func (a *nativeApp) saveDialog(ctx context.Context, owner *nativeWindow, o DialogOptions) (SaveResult, error) {
+	path, err := a.dialog(ctx, owner, o, 1)
+	if err != nil {
+		return SaveResult{}, err
+	}
+	return SaveResult{Path: path, FilterIndex: -1}, nil
+}
+
 // dialogs 在原生主线程按需加载GTK4并显示异步文件对话框，同时限制单一活动对话框并响应上下文与关闭
 // 入参: ctx 调用上下文, owner 所属窗口, o 对话框选项, mode 对话框类型
 // 返回: []string 文件路径, error 对话框错误
@@ -348,6 +359,13 @@ func (a *nativeApp) finishDialog(id uintptr, paths []string, err error) {
 // 返回: string 文件路径, error 对话框错误
 func (n *nativeWindow) dialog(ctx context.Context, o DialogOptions, mode int) (string, error) {
 	return n.app.dialog(ctx, n, o, mode)
+}
+
+// saveDialog 选择依附当前窗口的保存路径并返回占位过滤器下标
+// 入参: ctx 调用上下文, o 对话框选项
+// 返回: SaveResult 保存结果, error 对话框错误
+func (n *nativeWindow) saveDialog(ctx context.Context, o DialogOptions) (SaveResult, error) {
+	return n.app.saveDialog(ctx, n, o)
 }
 
 // dialogs 选择依附当前窗口的多个文件
