@@ -95,20 +95,24 @@ type temporaryFile struct {
 	directory *temporaryDirectory
 }
 
-// responseSpool 为生产者和原生流提供内存优先、超限溢出临时文件的共享存储
+// responseSpool 为生产者和原生流提供内存优先、多段零拷贝及超限溢出临时文件的共享存储
 type responseSpool struct {
 	mu         sync.Mutex
 	directory  *temporaryDirectory
 	pool       *mtaPool
 	memory     []byte
+	parts      [][]byte
 	file       io.ReadSeekCloser
 	size       int64
 	complete   bool
+	immutable  bool
+	done       atomic.Bool
 	err        error
 	refs       int
 	streamRefs int
 	cancel     context.CancelFunc
 	stop       func() bool
+	onDone     func()
 }
 
 // nativeStream 实现可跨线程读取和克隆的只读IStream
@@ -117,6 +121,8 @@ type nativeStream struct {
 	refs    atomic.Int32
 	mu      sync.Mutex
 	offset  int64
+	partIdx int
+	partOff int64
 	spool   *responseSpool
 	marshal *comObject
 	pin     runtime.Pinner
@@ -364,6 +370,26 @@ func lookupStream(self uintptr) (*nativeStream, bool) {
 	return value.(*nativeStream), true
 }
 
+// releaseDirect 直接递减已知原生流对象的引用计数并在归零时解除固定与回收底层存储
+// 入参: self 原生流地址, stream 原生流对象
+// 返回: uintptr 递减后的引用计数
+func releaseDirect(self uintptr, stream *nativeStream) uintptr {
+	refs, decremented := releaseRefPositive(&stream.refs)
+	if !decremented {
+		return 0
+	}
+	if refs == 0 {
+		if _, loaded := streamRoots.LoadAndDelete(self); loaded {
+			release(stream.marshal)
+			stream.marshal = nil
+			stream.spool.dropStream()
+			stream.pin.Unpin()
+		}
+		return 0
+	}
+	return uintptr(refs)
+}
+
 // streamQuery 提供流接口和敏捷对象标记并隔离异常
 // 入参: self 原生流地址, iid 接口标识, out 接口输出
 // 返回: uintptr HRESULT结果
@@ -391,11 +417,11 @@ func streamQuery(self uintptr, iid *syscall.GUID, out *uintptr) (result uintptr)
 	if g == iidMarshal {
 		marshal := stream.marshal
 		if marshal == nil {
-			streamRelease(self)
+			releaseDirect(self, stream)
 			return 0x80004002
 		}
 		hr := com2(marshal, 0, uintptr(unsafe.Pointer(iid)), uintptr(unsafe.Pointer(out)))
-		streamRelease(self)
+		releaseDirect(self, stream)
 		return hr
 	}
 	*out = self
@@ -431,23 +457,10 @@ func streamRelease(self uintptr) (result uintptr) {
 	if !ok {
 		return 0
 	}
-	refs, decremented := releaseRefPositive(&stream.refs)
-	if !decremented {
-		return 0
-	}
-	if refs == 0 {
-		if _, loaded := streamRoots.LoadAndDelete(self); loaded {
-			release(stream.marshal)
-			stream.marshal = nil
-			stream.spool.dropStream()
-			stream.pin.Unpin()
-		}
-		return 0
-	}
-	return uintptr(refs)
+	return releaseDirect(self, stream)
 }
 
-// streamRead 读取最多指定字节的完整响应内容
+// streamRead 读取最多指定字节的完整响应内容，只读或已完成存储免锁零拷贝读取
 // 入参: self 原生流地址, buffer 输出缓冲区, count 读取上限, read 已读字节数输出
 // 返回: uintptr HRESULT结果
 func streamRead(self uintptr, buffer *byte, count uint32, read *uint32) (result uintptr) {
@@ -469,13 +482,66 @@ func streamRead(self uintptr, buffer *byte, count uint32, read *uint32) (result 
 	if !ok || addRefPositive(&stream.refs) == 0 {
 		return 0x80004005
 	}
-	defer streamRelease(self)
+	defer releaseDirect(self, stream)
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
 	s := stream.spool
-	s.mu.Lock()
-	size, sErr, mem, file := s.size, s.err, s.memory, s.file
-	s.mu.Unlock()
+	var size int64
+	var sErr error
+	var mem []byte
+	var parts [][]byte
+	var file io.ReadSeekCloser
+	if s.immutable || s.done.Load() {
+		size, sErr, mem, parts, file = s.size, s.err, s.memory, s.parts, s.file
+	} else {
+		s.mu.Lock()
+		size, sErr, mem, parts, file = s.size, s.err, s.memory, s.parts, s.file
+		s.mu.Unlock()
+	}
+	if len(parts) > 0 {
+		if stream.offset >= size {
+			if sErr != nil {
+				return 0x8003001e
+			}
+			return 1
+		}
+		length := min(int64(count), size-stream.offset)
+		if stream.partIdx < 0 {
+			rem := stream.offset
+			idx := 0
+			for idx < len(parts) && rem >= int64(len(parts[idx])) {
+				rem -= int64(len(parts[idx]))
+				idx++
+			}
+			stream.partIdx = idx
+			stream.partOff = rem
+		}
+		dst := unsafe.Slice(buffer, int(length))
+		written := 0
+		for written < len(dst) && stream.partIdx < len(parts) {
+			part := parts[stream.partIdx]
+			if stream.partOff >= int64(len(part)) {
+				stream.partIdx++
+				stream.partOff = 0
+				continue
+			}
+			copied := copy(dst[written:], part[stream.partOff:])
+			written += copied
+			stream.partOff += int64(copied)
+			if stream.partOff >= int64(len(part)) {
+				stream.partIdx++
+				stream.partOff = 0
+			}
+		}
+		stream.offset += int64(written)
+		if read != nil {
+			*read = uint32(written)
+		}
+		if uint32(written) < count {
+			return 1
+		}
+		return 0
+	}
 	if file == nil {
 		if stream.offset >= size {
 			if sErr != nil {
@@ -561,7 +627,7 @@ func streamSeek(self uintptr, offset int64, origin uint32, position *uint64) (re
 	if !ok || addRefPositive(&stream.refs) == 0 {
 		return 0x80004005
 	}
-	defer streamRelease(self)
+	defer releaseDirect(self, stream)
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
 	next := offset
@@ -571,9 +637,13 @@ func streamSeek(self uintptr, offset int64, origin uint32, position *uint64) (re
 		next += stream.offset
 	case 2:
 		s := stream.spool
-		s.mu.Lock()
-		next += s.size
-		s.mu.Unlock()
+		if s.immutable || s.done.Load() {
+			next += s.size
+		} else {
+			s.mu.Lock()
+			next += s.size
+			s.mu.Unlock()
+		}
 	default:
 		return 0x80030001
 	}
@@ -581,6 +651,8 @@ func streamSeek(self uintptr, offset int64, origin uint32, position *uint64) (re
 		return 0x80030001
 	}
 	stream.offset = next
+	stream.partIdx = -1
+	stream.partOff = 0
 	if position != nil {
 		*position = uint64(next)
 	}
@@ -603,11 +675,17 @@ func streamGetStat(self uintptr, out *streamStat, flags uint32) (result uintptr)
 	if !ok || addRefPositive(&stream.refs) == 0 {
 		return 0x80004005
 	}
-	defer streamRelease(self)
+	defer releaseDirect(self, stream)
 	s := stream.spool
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	*out = streamStat{Type: 2, Size: uint64(s.size)}
+	var size int64
+	if s.immutable || s.done.Load() {
+		size = s.size
+	} else {
+		s.mu.Lock()
+		size = s.size
+		s.mu.Unlock()
+	}
+	*out = streamStat{Type: 2, Size: uint64(size)}
 	return 0
 }
 
@@ -628,7 +706,7 @@ func streamClone(self uintptr, out **comObject) (result uintptr) {
 	if !ok || addRefPositive(&stream.refs) == 0 {
 		return 0x80004005
 	}
-	defer streamRelease(self)
+	defer releaseDirect(self, stream)
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
 	cloned, err := stream.spool.native(stream.offset)
@@ -802,18 +880,19 @@ func (s *responseSpool) Write(b []byte) (int, error) {
 	return n, err
 }
 
-// finish 标记流结束或取消
+// finish 标记流结束或取消并发布无锁只读完成态
 // 入参: err 结束错误
 func (s *responseSpool) finish(err error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if !s.complete {
 		s.complete = true
 		s.err = err
+		s.done.Store(true)
 	}
+	s.mu.Unlock()
 }
 
-// drop 释放生产者引用并在总引用归零时回收底层存储与取消函数
+// drop 释放生产者引用并在总引用归零时回收底层存储、取消函数与完成钩子
 func (s *responseSpool) drop() {
 	s.mu.Lock()
 	s.refs--
@@ -821,14 +900,18 @@ func (s *responseSpool) drop() {
 	var stop func() bool
 	var file io.ReadSeekCloser
 	var cancel context.CancelFunc
+	var onDone func()
 	if release {
 		stop = s.stop
 		s.stop = nil
 		file = s.file
 		s.file = nil
 		s.memory = nil
+		s.parts = nil
 		cancel = s.cancel
 		s.cancel = nil
+		onDone = s.onDone
+		s.onDone = nil
 	}
 	s.mu.Unlock()
 	if cancel != nil {
@@ -841,6 +924,7 @@ func (s *responseSpool) drop() {
 		if file != nil {
 			_ = file.Close()
 		}
+		invokeDiscard(onDone)
 	}
 }
 
@@ -857,12 +941,16 @@ func (s *responseSpool) dropStream() {
 	release := s.refs == 0
 	var stop func() bool
 	var file io.ReadSeekCloser
+	var onDone func()
 	if release {
 		stop = s.stop
 		s.stop = nil
 		file = s.file
 		s.file = nil
 		s.memory = nil
+		s.parts = nil
+		onDone = s.onDone
+		s.onDone = nil
 		if cancel == nil {
 			cancel = s.cancel
 			s.cancel = nil
@@ -879,6 +967,7 @@ func (s *responseSpool) dropStream() {
 		if file != nil {
 			_ = file.Close()
 		}
+		invokeDiscard(onDone)
 	}
 }
 
@@ -893,13 +982,13 @@ func (s *responseSpool) native(offset int64) (*comObject, error) {
 	s.refs++
 	s.streamRefs++
 	s.mu.Unlock()
-	stream := &nativeStream{table: &streamTable, spool: s, offset: offset}
+	stream := &nativeStream{table: &streamTable, spool: s, offset: offset, partIdx: -1}
 	stream.refs.Store(1)
 	stream.pin.Pin(stream)
 	p := uintptr(unsafe.Pointer(stream))
 	streamRoots.Store(p, stream)
 	if err := s.pool.createFTM(p, &stream.marshal); err != nil {
-		streamRelease(p)
+		releaseDirect(p, stream)
 		return nil, err
 	}
 	return (*comObject)(unsafe.Pointer(stream)), nil

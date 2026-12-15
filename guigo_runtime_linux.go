@@ -100,6 +100,7 @@ type glibAPI struct {
 	Free                 func(unsafe.Pointer)                                                `symbol:"g_free"`
 	ErrorFree            func(*linuxError)                                                   `symbol:"g_error_free"`
 	BytesNew             func(unsafe.Pointer, uintptr) uintptr                               `symbol:"g_bytes_new"`
+	BytesNewWithFreeFunc func(unsafe.Pointer, uintptr, uintptr, uintptr) uintptr             `symbol:"g_bytes_new_with_free_func" optional:"true"`
 	BytesUnref           func(uintptr)                                                       `symbol:"g_bytes_unref"`
 	LoopNew              func(uintptr, int32) uintptr                                        `symbol:"g_main_loop_new"`
 	LoopRun              func(uintptr)                                                       `symbol:"g_main_loop_run"`
@@ -111,6 +112,7 @@ type glibAPI struct {
 	InputRead            func(uintptr, unsafe.Pointer, uintptr, uintptr, **linuxError) int64 `symbol:"g_input_stream_read"`
 	MemoryInput          func() uintptr                                                      `symbol:"g_memory_input_stream_new"`
 	MemoryInputFromBytes func(uintptr) uintptr                                               `symbol:"g_memory_input_stream_new_from_bytes"`
+	MemoryInputAddBytes  func(uintptr, uintptr)                                              `symbol:"g_memory_input_stream_add_bytes" optional:"true"`
 	FileNew              func(string) uintptr                                                `symbol:"g_file_new_for_path"`
 	FilePath             func(uintptr) *byte                                                 `symbol:"g_file_get_path"`
 	CancelNew            func() uintptr                                                      `symbol:"g_cancellable_new"`

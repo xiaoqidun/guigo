@@ -29,6 +29,8 @@ const bridgeScriptCore = `(() => {
 	const pending = new Map();
 	const listeners = new Map();
 	const uploads = [];
+	const hasOwn = Object.prototype.hasOwnProperty;
+	const textEncoder = new TextEncoder();
 	let uploadBytes = 0;
 	let uploadCount = 0;
 	const drain = () => {
@@ -59,32 +61,62 @@ const bridgeScriptCore = `(() => {
 		else drain();
 	});
 	const packet = args => {
+		if (!args || typeof args !== "object") return {args};
 		const parts = [];
 		const bodies = [];
 		const seen = new Set();
-		const visit = (value, path, converted = false) => {
+		const path = [];
+		const visit = (value, converted = false) => {
 			if (value instanceof Blob || value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
 				const body = value instanceof Blob ? value : ArrayBuffer.isView(value) ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : new Uint8Array(value);
-				parts.push({path, size:body.size ?? body.byteLength});
+				parts.push({path:path.slice(), size:body.size ?? body.byteLength});
 				bodies.push(body);
 				return null;
 			}
 			if (!value || typeof value !== "object") return value;
-			if (!converted && typeof value.toJSON === "function") return visit(value.toJSON(), path, true);
+			if (!converted && typeof value.toJSON === "function") return visit(value.toJSON(), true);
 			if (seen.has(value)) throw new TypeError("cyclic arguments");
 			seen.add(value);
-			let result;
-			if (Array.isArray(value)) result = value.map((item, index) => visit(item, [...path, String(index)]));
-			else {
-				result = Object.create(null);
-				for (const [key, item] of Object.entries(value)) result[key] = visit(item, [...path, key]);
+			let result = value;
+			if (Array.isArray(value)) {
+				for (let i = 0; i < value.length; i++) {
+					const item = value[i];
+					path.push(String(i));
+					const next = visit(item);
+					path.pop();
+					if (!Object.is(next, item)) {
+						if (result === value) result = value.slice();
+						result[i] = next;
+					}
+				}
+			} else {
+				let copied = false;
+				for (const key in value) {
+					if (!hasOwn.call(value, key)) continue;
+					const item = value[key];
+					path.push(key);
+					const next = visit(item);
+					path.pop();
+					if (copied) {
+						result[key] = next;
+					} else if (!Object.is(next, item)) {
+						result = Object.create(null);
+						for (const prev in value) {
+							if (!hasOwn.call(value, prev)) continue;
+							if (prev === key) break;
+							result[prev] = value[prev];
+						}
+						result[key] = next;
+						copied = true;
+					}
+				}
 			}
 			seen.delete(value);
 			return result;
 		};
-		const value = visit(args, []);
+		const value = visit(args);
 		if (!parts.length) return {args:value};
-		const header = new TextEncoder().encode(JSON.stringify({args:value, parts}));
+		const header = textEncoder.encode(JSON.stringify({args:value, parts}));
 		if (header.length > 4 * 1024 * 1024) throw new RangeError("binary header too large");
 		const prefix = new Uint8Array(4);
 		new DataView(prefix.buffer).setUint32(0, header.length, true);
@@ -95,6 +127,17 @@ const bridgeScriptCore = `(() => {
 	const cancel = id => {
 		try { transport.postMessage({type:"cancel", id}); }
 		catch {}
+	};
+	const dispatchEvent = (name, value) => {
+		const set = listeners.get(name);
+		if (!set || !set.size) return;
+		for (const listener of [...set]) {
+			try {
+				listener(value);
+			} catch (error) {
+				reportError(error);
+			}
+		}
 	};
 	const settle = message => {
 		const call = pending.get(message.id);
@@ -123,14 +166,11 @@ const bridgeScriptCore = `(() => {
 		const message = event.data;
 		if (!message || typeof message !== "object") return;
 		if (message.type === "reply") settle(message);
-		if (message.type === "upload") pending.get(message.id)?.upload();
-		if (message.type === "event") {
-			for (const listener of [...(listeners.get(message.name) || [])]) {
-				try {
-					listener(message.value);
-				} catch (error) {
-					reportError(error);
-				}
+		else if (message.type === "upload") pending.get(message.id)?.upload();
+		else if (message.type === "event") dispatchEvent(message.name, message.value);
+		else if (message.type === "events" && Array.isArray(message.items)) {
+			for (const item of message.items) {
+				if (item && typeof item.name === "string") dispatchEvent(item.name, item.value);
 			}
 		}
 	});
@@ -214,32 +254,68 @@ const bridgeScriptCore = `(() => {
 					if (closed) throw new Error("document closed");
 					signal?.throwIfAborted();
 					const controller = new AbortController();
-					const abort = () => {
-						cancel(id);
-						controller.abort(signal.reason);
-					};
+					let finished = false;
 					const cleanup = () => {
+						if (finished) return;
+						finished = true;
 						pending.delete(id);
 						signal?.removeEventListener("abort", abort);
 					};
-					pending.set(id, {cleanup, reject:reason => controller.abort(reason)});
+					const abort = () => {
+						const active = !finished;
+						cleanup();
+						if (active) cancel(id);
+						controller.abort(signal.reason);
+					};
+					pending.set(id, {cleanup, reject:reason => { cancel(id); controller.abort(reason); }});
 					signal?.addEventListener("abort", abort, {once:true});
 					try {
 						const response = await transport.fetch("/__guigo/call", {method:"POST", headers, body, signal:controller.signal});
-						cleanup();
 						if (!response.ok) {
 							let failure;
 							if (response.headers.get("X-Guigo-Error") === "1") {
 								try { failure = await response.json(); } catch {}
 							}
+							cleanup();
 							const error = new Error(failure?.error || "raw call failed");
 							error.name = failure?.errorName || "Error";
 							if (failure?.code) error.code = failure.code;
 							throw error;
 						}
-						return response;
+						if (signal?.aborted) {
+							abort();
+							throw signal.reason;
+						}
+						if (!response.body || response.status === 204 || response.status === 205 || response.status === 304) {
+							cleanup();
+							return response;
+						}
+						const reader = response.body.getReader();
+						const stream = new ReadableStream({
+							async pull(ctrl) {
+								try {
+									const chunk = await reader.read();
+									if (chunk.done) {
+										cleanup();
+										ctrl.close();
+									} else {
+										ctrl.enqueue(chunk.value);
+									}
+								} catch (err) {
+									cleanup();
+									ctrl.error(err);
+								}
+							},
+							async cancel(reason) {
+								const active = !finished;
+								cleanup();
+								if (active) cancel(id);
+								try { await reader.cancel(reason); } catch {}
+							}
+						});
+						return new Response(stream, {status:response.status, statusText:response.statusText, headers:response.headers});
 					} catch (error) {
-						const active = pending.has(id);
+						const active = !finished;
 						cleanup();
 						if (signal?.aborted) throw signal.reason;
 						if (closed) throw new Error("document closed");
@@ -247,6 +323,11 @@ const bridgeScriptCore = `(() => {
 						throw error;
 					}
 				} finally { release?.(); }
+			},
+			notify(name, args = null) {
+				if (typeof name !== "string" || !name) throw new TypeError("notify name must be a non-empty string");
+				if (closed) return;
+				transport.postMessage({type:"notify", name, args});
 			},
 			on(name, listener) {
 				if (typeof name !== "string" || !name) throw new TypeError("event must be a non-empty string");

@@ -15,7 +15,6 @@
 package guigo
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -27,7 +26,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -55,61 +53,6 @@ type parsedOrigin struct {
 	host   string
 	port   string
 	valid  bool
-}
-
-// discardReadSeekCloser 包装只读字节切片流并在关闭时至多触发一次释放回调
-type discardReadSeekCloser struct {
-	*bytes.Reader
-	once    sync.Once
-	discard func()
-}
-
-// invokeFastResourceHandler 调用同步快路径资源处理器并隔离业务异常
-// 入参: fn 快路径处理器, method 请求方法, rawURL 完整请求地址, rangeHeader Range请求头, ifNoneMatch If-None-Match请求头
-// 返回: *Resource 资源响应, bool 是否命中, error 处理器异常
-func invokeFastResourceHandler(fn func(method, rawURL, rangeHeader, ifNoneMatch string) (*Resource, bool), method, rawURL, rangeHeader, ifNoneMatch string) (res *Resource, hit bool, err error) {
-	defer func() {
-		if v := recover(); v != nil {
-			err = fmt.Errorf("resource handler panic: %v", v)
-		}
-	}()
-	res, hit = fn(method, rawURL, rangeHeader, ifNoneMatch)
-	return res, hit, nil
-}
-
-// isReservedLocalURL 零分配判断同源地址路径是否命中宿主保留前缀/__guigo/
-// 入参: origin 预解析宿主来源, raw 同源地址
-// 返回: bool 是否属于保留前缀
-func isReservedLocalURL(origin parsedOrigin, raw string) bool {
-	if len(origin.prefix) > 0 && len(raw) >= len(origin.prefix) && raw[:len(origin.prefix)] == origin.prefix {
-		rest := raw[len(origin.prefix):]
-		if len(rest) == 0 || rest[0] != '/' {
-			return false
-		}
-		if end := strings.IndexAny(rest, "?#"); end >= 0 {
-			rest = rest[:end]
-		}
-		if strings.IndexByte(rest, '%') < 0 && !strings.Contains(rest, "/.") && !strings.Contains(rest, "//") {
-			return rest == "/__guigo" || strings.HasPrefix(rest, "/__guigo/")
-		}
-		unescaped, err := url.PathUnescape(rest)
-		if err != nil {
-			return true
-		}
-		return isReservedPath(unescaped)
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return true
-	}
-	return isReservedPath(u.Path)
-}
-
-// statusAllowsBody 判断HTTP状态码是否允许携带响应体
-// 入参: status HTTP状态码
-// 返回: bool 是否允许响应体
-func statusAllowsBody(status int) bool {
-	return !(status >= 100 && status <= 199 || status == http.StatusNoContent || status == http.StatusNotModified)
 }
 
 // ServeStream 将可寻址只读流直通提交给响应写入器，底层不支持直通时自动回退为标准写入并关闭流
@@ -150,6 +93,159 @@ func ServeStream(w http.ResponseWriter, status int, stream io.ReadSeekCloser) er
 	w.WriteHeader(status)
 	_, err = io.Copy(w, stream)
 	return err
+}
+
+// invokeFastResourceHandler 调用同步快路径资源处理器并隔离业务异常
+// 入参: fn 快路径处理器, method 请求方法, rawURL 完整请求地址, rangeHeader Range请求头, ifNoneMatch If-None-Match请求头
+// 返回: *Resource 资源响应, bool 是否命中, error 处理器异常
+func invokeFastResourceHandler(fn func(method, rawURL, rangeHeader, ifNoneMatch string) (*Resource, bool), method, rawURL, rangeHeader, ifNoneMatch string) (res *Resource, hit bool, err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			err = fmt.Errorf("resource handler panic: %v", v)
+		}
+	}()
+	res, hit = fn(method, rawURL, rangeHeader, ifNoneMatch)
+	return res, hit, nil
+}
+
+// isCallLocalURL 零分配判断同源地址是否直接命中/__guigo/call并提取可选id查询参数
+// 入参: origin 预解析宿主来源, raw 同源地址
+// 返回: bool 是否直接命中/__guigo/call, string 查询参数id
+func isCallLocalURL(origin parsedOrigin, raw string) (bool, string) {
+	if len(origin.prefix) == 0 || len(raw) <= len(origin.prefix) || raw[:len(origin.prefix)] != origin.prefix {
+		return false, ""
+	}
+	rest := raw[len(origin.prefix):]
+	if frag := strings.IndexByte(rest, '#'); frag >= 0 {
+		rest = rest[:frag]
+	}
+	pathPart := rest
+	query := ""
+	if q := strings.IndexByte(rest, '?'); q >= 0 {
+		pathPart = rest[:q]
+		query = rest[q+1:]
+	}
+	if pathPart != "/__guigo/call" {
+		return false, ""
+	}
+	if query == "" {
+		return true, ""
+	}
+	for query != "" {
+		part := query
+		if amp := strings.IndexByte(query, '&'); amp >= 0 {
+			part = query[:amp]
+			query = query[amp+1:]
+		} else {
+			query = ""
+		}
+		if eq := strings.IndexByte(part, '='); eq >= 0 && part[:eq] == "id" {
+			val := part[eq+1:]
+			if strings.IndexAny(val, "%+") >= 0 {
+				if unescaped, err := url.QueryUnescape(val); err == nil {
+					return true, unescaped
+				}
+			}
+			return true, val
+		}
+	}
+	return true, ""
+}
+
+// resourcePartsInfo 统计多段只读切片的总长度、非空分片数量及唯一非空分片
+// 入参: parts 多段字节切片
+// 返回: int64 总字节数, int 非空分片数, []byte 首个非空分片
+func resourcePartsInfo(parts [][]byte) (int64, int, []byte) {
+	var total int64
+	nonEmpty := 0
+	var single []byte
+	for _, part := range parts {
+		if len(part) == 0 {
+			continue
+		}
+		total += int64(len(part))
+		nonEmpty++
+		if nonEmpty == 1 {
+			single = part
+		}
+	}
+	return total, nonEmpty, single
+}
+
+// validHeaderKey 校验HTTP响应头键名不含非法空白、冒号或控制字符
+// 入参: key 头键名
+// 返回: bool 是否合法
+func validHeaderKey(key string) bool {
+	return key != "" && !strings.ContainsAny(key, " \t\r\n:\x00")
+}
+
+// validHeaderValue 校验HTTP响应头值不含换行或空字符
+// 入参: value 头值
+// 返回: bool 是否合法
+func validHeaderValue(value string) bool {
+	return !strings.ContainsAny(value, "\r\n\x00")
+}
+
+// iterateRawHeaders 逐行解析扁平RawHeaders文本并回调合法键值对
+// 入参: raw 原始头文本, fn 键值回调
+func iterateRawHeaders(raw string, fn func(key, value string)) {
+	for raw != "" {
+		line := raw
+		if idx := strings.IndexByte(raw, '\n'); idx >= 0 {
+			line = raw[:idx]
+			raw = raw[idx+1:]
+		} else {
+			raw = ""
+		}
+		line = strings.TrimSuffix(line, "\r")
+		if line == "" {
+			continue
+		}
+		colon := strings.IndexByte(line, ':')
+		if colon <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(line[:colon])
+		value := strings.TrimLeft(line[colon+1:], " \t")
+		if validHeaderKey(key) && validHeaderValue(value) {
+			fn(key, value)
+		}
+	}
+}
+
+// isReservedLocalURL 零分配判断同源地址路径是否命中宿主保留前缀/__guigo/
+// 入参: origin 预解析宿主来源, raw 同源地址
+// 返回: bool 是否属于保留前缀
+func isReservedLocalURL(origin parsedOrigin, raw string) bool {
+	if len(origin.prefix) > 0 && len(raw) >= len(origin.prefix) && raw[:len(origin.prefix)] == origin.prefix {
+		rest := raw[len(origin.prefix):]
+		if len(rest) == 0 || rest[0] != '/' {
+			return false
+		}
+		if end := strings.IndexAny(rest, "?#"); end >= 0 {
+			rest = rest[:end]
+		}
+		if strings.IndexByte(rest, '%') < 0 && !strings.Contains(rest, "/.") && !strings.Contains(rest, "//") {
+			return rest == "/__guigo" || strings.HasPrefix(rest, "/__guigo/")
+		}
+		unescaped, err := url.PathUnescape(rest)
+		if err != nil {
+			return true
+		}
+		return isReservedPath(unescaped)
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return true
+	}
+	return isReservedPath(u.Path)
+}
+
+// statusAllowsBody 判断HTTP状态码是否允许携带响应体
+// 入参: status HTTP状态码
+// 返回: bool 是否允许响应体
+func statusAllowsBody(status int) bool {
+	return !(status >= 100 && status <= 199 || status == http.StatusNoContent || status == http.StatusNotModified)
 }
 
 // tryServeFSStream 对无条件头且支持寻址的静态文件系统普通文件直接走直通流，避免经由缓冲复制或落盘
@@ -481,13 +577,4 @@ func (o parsedOrigin) match(raw string) bool {
 		return false
 	}
 	return target.port == o.port && strings.EqualFold(target.scheme, o.scheme) && strings.EqualFold(target.host, o.host)
-}
-
-// Close 关闭字节流并释放底层缓冲
-// 返回: error 空错误
-func (d *discardReadSeekCloser) Close() error {
-	if d.discard != nil {
-		d.once.Do(func() { invokeDiscard(d.discard) })
-	}
-	return nil
 }

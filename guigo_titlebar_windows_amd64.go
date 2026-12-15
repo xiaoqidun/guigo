@@ -27,6 +27,33 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// DWM与GDI延迟加载库、预缓存过程入口及内容标题栏子窗口回调
+var (
+	dwmapi                           = windows.NewLazySystemDLL("dwmapi.dll")
+	gdi32                            = windows.NewLazySystemDLL("gdi32.dll")
+	procCreateRectRgn                = gdi32.NewProc("CreateRectRgn")
+	procCombineRgn                   = gdi32.NewProc("CombineRgn")
+	procDeleteObject                 = gdi32.NewProc("DeleteObject")
+	procDwmIsCompositionEnabled      = dwmapi.NewProc("DwmIsCompositionEnabled")
+	procDwmExtendFrameIntoClientArea = dwmapi.NewProc("DwmExtendFrameIntoClientArea")
+	procDwmSetWindowAttribute        = dwmapi.NewProc("DwmSetWindowAttribute")
+	procDwmDefWindowProc             = dwmapi.NewProc("DwmDefWindowProc")
+	procSetWindowRgn                 = user32.NewProc("SetWindowRgn")
+	procGetSystemMetricsForDpi       = user32.NewProc("GetSystemMetricsForDpi")
+	procIsZoomed                     = user32.NewProc("IsZoomed")
+	procClientToScreen               = user32.NewProc("ClientToScreen")
+	procScreenToClient               = user32.NewProc("ScreenToClient")
+	procIsWindowVisible              = user32.NewProc("IsWindowVisible")
+	procGetForegroundWindow          = user32.NewProc("GetForegroundWindow")
+	procSetLayeredWindowAttributes   = user32.NewProc("SetLayeredWindowAttributes")
+	procRedrawWindow                 = user32.NewProc("RedrawWindow")
+	procGetSystemMenu                = user32.NewProc("GetSystemMenu")
+	procEnableMenuItem               = user32.NewProc("EnableMenuItem")
+	procTrackPopupMenuEx             = user32.NewProc("TrackPopupMenuEx")
+	titleBarCallback                 = syscall.NewCallback(titleBarChildProc)
+	titleBarButtonHits               = [4]uintptr{8, 9, 21, 20}
+)
+
 // titleBarButtonInfo 保存系统标题栏各元素的状态及屏幕坐标
 type titleBarButtonInfo struct {
 	Size   uint32
@@ -34,31 +61,6 @@ type titleBarButtonInfo struct {
 	States [6]uint32
 	Rects  [6]rect
 }
-
-// DWM与GDI延迟加载库、预缓存过程入口及内容标题栏子窗口回调
-var (
-	dwmapi                         = windows.NewLazySystemDLL("dwmapi.dll")
-	gdi32                          = windows.NewLazySystemDLL("gdi32.dll")
-	procCreateRectRgn              = gdi32.NewProc("CreateRectRgn")
-	procCombineRgn                 = gdi32.NewProc("CombineRgn")
-	procDeleteObject               = gdi32.NewProc("DeleteObject")
-	procDwmIsCompositionEnabled    = dwmapi.NewProc("DwmIsCompositionEnabled")
-	procDwmSetWindowAttribute      = dwmapi.NewProc("DwmSetWindowAttribute")
-	procDwmDefWindowProc           = dwmapi.NewProc("DwmDefWindowProc")
-	procSetWindowRgn               = user32.NewProc("SetWindowRgn")
-	procGetSystemMetricsForDpi     = user32.NewProc("GetSystemMetricsForDpi")
-	procIsZoomed                   = user32.NewProc("IsZoomed")
-	procClientToScreen             = user32.NewProc("ClientToScreen")
-	procScreenToClient             = user32.NewProc("ScreenToClient")
-	procIsWindowVisible            = user32.NewProc("IsWindowVisible")
-	procGetForegroundWindow        = user32.NewProc("GetForegroundWindow")
-	procSetLayeredWindowAttributes = user32.NewProc("SetLayeredWindowAttributes")
-	procRedrawWindow               = user32.NewProc("RedrawWindow")
-	procGetSystemMenu              = user32.NewProc("GetSystemMenu")
-	procEnableMenuItem             = user32.NewProc("EnableMenuItem")
-	procTrackPopupMenuEx           = user32.NewProc("TrackPopupMenuEx")
-	titleBarCallback               = syscall.NewCallback(titleBarChildProc)
-)
 
 // titleBarColor 将已校验的RGB颜色转换为Win32的COLORREF
 // 入参: value #RRGGBB颜色
@@ -169,11 +171,36 @@ func (n *nativeWindow) initializeTitleBarZoom(settings *comObject) error {
 	return hresult(com1(settings5, 30, 0))
 }
 
-// titleBarInfo 在宿主线程查询标题栏布局
+// storeTitleBarSnapshot 写入可供后台Goroutine无STA切换读取的标题栏状态快照
+// 入参: info 最新标题栏信息
+func (n *nativeWindow) storeTitleBarSnapshot(info TitleBarInfo) {
+	n.titleBarMu.Lock()
+	n.titleBarSnapshot = info
+	n.titleBarSnapshotSet = true
+	n.titleBarMu.Unlock()
+}
+
+// invalidateTitleBarCache 失效标题栏几何与按钮矩形缓存
+func (n *nativeWindow) invalidateTitleBarCache() {
+	n.titleBarCacheValid = false
+	n.cachedButtonsExact = false
+}
+
+// titleBarInfo 优先通过短读锁返回标题栏缓存快照免切STA线程，未就绪时回退STA查询
 // 返回: TitleBarInfo 标题栏信息, error 查询错误
 func (n *nativeWindow) titleBarInfo() (info TitleBarInfo, err error) {
+	if n.isClosed() {
+		return TitleBarInfo{}, ErrClosed
+	}
+	n.titleBarMu.RLock()
+	info, ok := n.titleBarSnapshot, n.titleBarSnapshotSet
+	n.titleBarMu.RUnlock()
+	if ok {
+		return info, nil
+	}
 	err = n.invoke(func() error {
 		info = n.currentTitleBarInfo()
+		n.storeTitleBarSnapshot(info)
 		return nil
 	})
 	return
@@ -247,53 +274,108 @@ func (n *nativeWindow) titleBarOffset() int32 {
 	return 0
 }
 
-// titleBarBounds 计算可见内容区的标题栏高度及右侧系统按钮保留矩形
-// 返回: int32 标题栏高度, rect 系统按钮保留矩形
-func (n *nativeWindow) titleBarBounds() (int32, rect) {
-	var client rect
-	procGetClientRect.Call(n.hwnd, uintptr(unsafe.Pointer(&client)))
-	offset := n.titleBarOffset()
-	client.Right = max(0, client.Right)
-	client.Bottom = max(0, client.Bottom-offset)
-	height := n.titleBarMetric(4) + n.titleBarBorder()
+// computeTitleBarMetrics 一次测算标题栏高度、按钮保留区及各系统按钮的相对客户区矩形
+// 入参: client 顶层窗口客户区, zoomed 是否最大化, visible 是否可见, iconic 是否最小化
+// 返回: int32 标题栏高度, int32 顶边框厚度, int32 最大化纵向偏移, rect 按钮保留区, [4]rect 按钮相对矩形, bool 是否精确测量
+func (n *nativeWindow) computeTitleBarMetrics(client rect, zoomed, visible, iconic bool) (int32, int32, int32, rect, [4]rect, bool) {
+	border := n.titleBarBorder()
+	offset := int32(0)
+	if zoomed {
+		offset = border
+	}
+	visW := max(0, client.Right)
+	visH := max(0, client.Bottom-offset)
+	height := n.titleBarMetric(4) + border
 	width := 3 * max(n.pixels(46), n.titleBarMetric(30))
-	origin := point{}
-	procClientToScreen.Call(n.hwnd, uintptr(unsafe.Pointer(&origin)))
-	origin.Y += offset
-	visible, _, _ := procIsWindowVisible.Call(n.hwnd)
-	iconic, _, _ := procIsIconic.Call(n.hwnd)
-	if visible != 0 && iconic == 0 {
+	var buttonRects [4]rect
+	exact := false
+	if visible && !iconic {
+		origin := point{}
+		procClientToScreen.Call(n.hwnd, uintptr(unsafe.Pointer(&origin)))
+		origin.Y += offset
 		var buttons titleBarButtonInfo
 		buttons.Size = uint32(unsafe.Sizeof(buttons))
 		procDefWindowProcW.Call(n.hwnd, 0x33f, 0, uintptr(unsafe.Pointer(&buttons)))
-		left, bottom := client.Right, int32(0)
-		for _, index := range []int{2, 3, 4, 5} {
+		left, bottom := visW, int32(0)
+		for slot, index := range [4]int{2, 3, 4, 5} {
 			r := buttons.Rects[index]
 			if buttons.States[index]&0x18000 == 0 && r.Right > r.Left && r.Bottom > r.Top {
-				left = min(left, r.Left-origin.X)
-				bottom = max(bottom, r.Bottom-origin.Y)
+				rel := rect{Left: r.Left - origin.X, Top: r.Top - origin.Y, Right: r.Right - origin.X, Bottom: r.Bottom - origin.Y}
+				left = min(left, rel.Left)
+				bottom = max(bottom, rel.Bottom)
+				if buttons.States[index]&0x18001 == 0 {
+					buttonRects[slot] = rel
+				}
 			}
 		}
-		if left >= 0 && left < client.Right && bottom > 0 && bottom <= height+n.titleBarBorder() {
-			height, width = bottom, client.Right-left
+		if left >= 0 && left < visW && bottom > 0 && bottom <= height+border {
+			height, width = bottom, visW-left
+			exact = true
 		}
 	}
-	height = min(max(0, client.Bottom), height)
-	return height, rect{Left: max(0, client.Right-width), Right: client.Right, Bottom: height}
+	height = min(visH, height)
+	return height, border, offset, rect{Left: max(0, visW-width), Right: visW, Bottom: height}, buttonRects, exact
 }
 
-// currentTitleBarInfo 读取当前系统状态并换算逻辑尺寸
+// applyTitleBarMetricsSnapshot 将测算结果写入标题栏布局快照缓存
+// 入参: client 客户区, zoomed 最大化标记, visible 可见标记, height 标题栏高度, border 顶边框, offset 纵向偏移, buttons 按钮保留区, buttonRects 各按钮矩形, exact 是否精确
+func (n *nativeWindow) applyTitleBarMetricsSnapshot(client rect, zoomed, visible bool, height, border, offset int32, buttons rect, buttonRects [4]rect, exact bool) {
+	n.lastClientRect = client
+	n.lastDPI = n.dpi
+	n.lastZoomed = zoomed
+	n.lastVisible = visible
+	n.cachedTitleHeight = height
+	n.cachedTitleBorder = border
+	n.cachedTitleOffset = offset
+	n.cachedButtonsRect = buttons
+	n.cachedButtonRects = buttonRects
+	n.cachedButtonsExact = exact
+	n.titleBarCacheValid = true
+}
+
+// refreshTitleBarCache 从系统重新测量并更新标题栏布局缓存
+// 返回: rect 可见内容客户区, bool 是否最大化
+func (n *nativeWindow) refreshTitleBarCache() (rect, bool) {
+	var client rect
+	procGetClientRect.Call(n.hwnd, uintptr(unsafe.Pointer(&client)))
+	zoomedVal, _, _ := procIsZoomed.Call(n.hwnd)
+	visibleVal, _, _ := procIsWindowVisible.Call(n.hwnd)
+	iconicVal, _, _ := procIsIconic.Call(n.hwnd)
+	zoomed := zoomedVal != 0
+	visible := visibleVal != 0
+	iconic := iconicVal != 0
+	height, border, offset, buttons, buttonRects, exact := n.computeTitleBarMetrics(client, zoomed, visible, iconic)
+	n.applyTitleBarMetricsSnapshot(client, zoomed, visible, height, border, offset, buttons, buttonRects, exact)
+	return rect{Right: max(0, client.Right), Bottom: max(0, client.Bottom-offset)}, zoomed
+}
+
+// cachedButtonHit 直接查询缓存的按钮相对矩形返回原生命中代码，零WM_GETTITLEBARINFOEX调用
+// 入参: p 内容客户区物理像素坐标
+// 返回: uintptr 原生按钮命中代码，未命中返回HTCLIENT
+func (n *nativeWindow) cachedButtonHit(p point) uintptr {
+	for i, r := range n.cachedButtonRects {
+		if r.Right > r.Left && r.Bottom > r.Top && p.X >= r.Left && p.X < r.Right && p.Y >= r.Top && p.Y < r.Bottom {
+			return titleBarButtonHits[i]
+		}
+	}
+	return 1
+}
+
+// currentTitleBarInfo 读取当前系统状态并复用标题栏几何缓存换算逻辑尺寸
 // 返回: TitleBarInfo 标题栏信息
 func (n *nativeWindow) currentTitleBarInfo() TitleBarInfo {
 	foreground, _, _ := procGetForegroundWindow.Call()
-	zoomed, _, _ := procIsZoomed.Call(n.hwnd)
-	info := TitleBarInfo{Active: foreground == n.hwnd, Maximized: zoomed != 0, Material: n.options.WindowMaterial}
+	zoomedVal, _, _ := procIsZoomed.Call(n.hwnd)
+	zoomed := zoomedVal != 0
+	info := TitleBarInfo{Active: foreground == n.hwnd, Maximized: zoomed, Material: n.options.WindowMaterial}
 	if n.options.TitleBar == TitleBarContent {
 		info.Colors = n.options.TitleBarColors
-		height, buttons := n.titleBarBounds()
+		if !n.titleBarCacheValid || n.lastDPI != n.dpi || n.lastZoomed != zoomed {
+			n.refreshTitleBarCache()
+		}
 		scale := float64(n.dpi) / 96
-		info.Height = float64(height) / scale
-		info.Right = float64(buttons.Right-buttons.Left) / scale
+		info.Height = float64(n.cachedTitleHeight) / scale
+		info.Right = float64(n.cachedButtonsRect.Right-n.cachedButtonsRect.Left) / scale
 	}
 	return info
 }
@@ -388,7 +470,7 @@ func (n *nativeWindow) applyTitleBarColors(focused bool) error {
 	return nil
 }
 
-// layoutTitleBar 更新自有窗口的裁剪、层次和DWM原生按钮区域
+// layoutTitleBar 更新自有窗口的裁剪、层次和DWM原生按钮区域，尺寸DPI与状态未变时直接短路
 // 返回: error 布局错误
 func (n *nativeWindow) layoutTitleBar() error {
 	if n.contentWindow == 0 || n.dragWindow == 0 || n.titleBarLayout {
@@ -400,13 +482,19 @@ func (n *nativeWindow) layoutTitleBar() error {
 	if iconic != 0 {
 		return nil
 	}
-	var bounds rect
-	procGetClientRect.Call(n.hwnd, uintptr(unsafe.Pointer(&bounds)))
-	offset := n.titleBarOffset()
-	bounds.Right = max(0, bounds.Right)
-	bounds.Bottom = max(0, bounds.Bottom-offset)
-	_, buttons := n.titleBarBounds()
-	if err := n.extendWindowFrame(); err != nil {
+	var client rect
+	procGetClientRect.Call(n.hwnd, uintptr(unsafe.Pointer(&client)))
+	zoomedVal, _, _ := procIsZoomed.Call(n.hwnd)
+	visibleVal, _, _ := procIsWindowVisible.Call(n.hwnd)
+	zoomed := zoomedVal != 0
+	visible := visibleVal != 0
+	if n.titleBarCacheValid && n.lastClientRect == client && n.lastDPI == n.dpi && n.lastZoomed == zoomed && n.lastVisible == visible {
+		return nil
+	}
+	height, border, offset, buttons, buttonRects, exact := n.computeTitleBarMetrics(client, zoomed, visible, false)
+	n.applyTitleBarMetricsSnapshot(client, zoomed, visible, height, border, offset, buttons, buttonRects, exact)
+	bounds := rect{Right: max(0, client.Right), Bottom: max(0, client.Bottom-offset)}
+	if err := n.extendWindowFrameWith(offset, border); err != nil {
 		return err
 	}
 	for _, hwnd := range []uintptr{n.contentWindow, n.dragWindow} {
@@ -430,22 +518,32 @@ func (n *nativeWindow) layoutTitleBar() error {
 	if err := applyTitleBarRegion(n.contentWindow, content); err != nil {
 		return err
 	}
-	return n.layoutDragRegions()
+	return n.layoutDragRegionsWith(bounds, buttons, zoomed, border)
 }
 
-// layoutDragRegions 更新命中层区域，不改变内容窗口的布局和裁剪
+// layoutDragRegions 更新命中层区域，优先复用当前标题栏几何快照
 // 返回: error 区域错误
 func (n *nativeWindow) layoutDragRegions() error {
 	if n.dragWindow == 0 {
 		return nil
 	}
-	var bounds rect
-	procGetClientRect.Call(n.contentWindow, uintptr(unsafe.Pointer(&bounds)))
-	_, buttons := n.titleBarBounds()
+	if !n.titleBarCacheValid || n.lastDPI != n.dpi {
+		n.refreshTitleBarCache()
+	}
+	bounds := rect{Right: max(0, n.lastClientRect.Right), Bottom: max(0, n.lastClientRect.Bottom-n.cachedTitleOffset)}
+	return n.layoutDragRegionsWith(bounds, n.cachedButtonsRect, n.lastZoomed, n.cachedTitleBorder)
+}
+
+// layoutDragRegionsWith 使用已测算的几何参数重建拖动命中区，避免重复查询系统按钮矩形
+// 入参: bounds 内容客户区, buttons 系统按钮保留区, zoomed 是否最大化, border 顶边框厚度
+// 返回: error 区域错误
+func (n *nativeWindow) layoutDragRegionsWith(bounds, buttons rect, zoomed bool, border int32) error {
+	if n.dragWindow == 0 {
+		return nil
+	}
 	top := rect{Right: bounds.Right}
-	zoomed, _, _ := procIsZoomed.Call(n.hwnd)
-	if zoomed == 0 && !n.options.FixedSize {
-		top.Bottom = min(bounds.Bottom, n.titleBarBorder())
+	if !zoomed && !n.options.FixedSize {
+		top.Bottom = min(bounds.Bottom, border)
 	}
 	drag, err := titleBarRegion(top)
 	if err != nil {
@@ -464,25 +562,6 @@ func (n *nativeWindow) layoutDragRegions() error {
 	return applyTitleBarRegion(n.dragWindow, drag)
 }
 
-// titleBarButtonHit 根据系统按钮的实际矩形识别未由DWM处理的命中
-// 入参: p 屏幕物理像素坐标
-// 返回: uintptr 原生按钮命中代码，未命中返回HTCLIENT
-func (n *nativeWindow) titleBarButtonHit(p point) uintptr {
-	var info titleBarButtonInfo
-	info.Size = uint32(unsafe.Sizeof(info))
-	procDefWindowProcW.Call(n.hwnd, 0x33f, 0, uintptr(unsafe.Pointer(&info)))
-	for _, button := range []struct {
-		index int
-		hit   uintptr
-	}{{2, 8}, {3, 9}, {4, 21}, {5, 20}} {
-		r := info.Rects[button.index]
-		if info.States[button.index]&0x18001 == 0 && p.X >= r.Left && p.X < r.Right && p.Y >= r.Top && p.Y < r.Bottom {
-			return button.hit
-		}
-	}
-	return 1
-}
-
 // titleBarProc 处理自定义非客户区和合并后的布局通知
 // 入参: hwnd 顶层窗口, msg 消息类型, wparam 消息参数, lparam 消息参数
 // 返回: uintptr 消息结果, bool 是否已经处理
@@ -497,6 +576,9 @@ func (n *nativeWindow) titleBarProc(hwnd, msg, wparam, lparam uintptr) (uintptr,
 	}
 	if msg == 0x1a || msg == 0x31a {
 		n.app.checkSystemTheme()
+	}
+	if msg == 0x1a || msg == 0x31a || msg == 0x31e {
+		n.invalidateTitleBarCache()
 	}
 	if msg == 6 || msg == 0x18 || msg == 0x31a || msg == 0x1a || msg == 0x31e {
 		n.scheduleTitleBarChange()
@@ -556,26 +638,30 @@ func (n *nativeWindow) titleBarProc(hwnd, msg, wparam, lparam uintptr) (uintptr,
 		return result, true
 	}
 	if msg == 0x84 {
-		screen := point{X: int32(int16(lparam)), Y: int32(int16(lparam >> 16))}
-		p := screen
+		if !n.titleBarCacheValid || n.lastDPI != n.dpi {
+			n.refreshTitleBarCache()
+		}
+		p := point{X: int32(int16(lparam)), Y: int32(int16(lparam >> 16))}
 		procScreenToClient.Call(hwnd, uintptr(unsafe.Pointer(&p)))
-		p.Y -= n.titleBarOffset()
-		var client rect
-		procGetClientRect.Call(n.contentWindow, uintptr(unsafe.Pointer(&client)))
+		p.Y -= n.cachedTitleOffset
+		client := rect{Right: max(0, n.lastClientRect.Right), Bottom: max(0, n.lastClientRect.Bottom-n.cachedTitleOffset)}
 		if p.X >= 0 && p.X < client.Right && p.Y >= 0 && p.Y < client.Bottom {
-			zoomed, _, _ := procIsZoomed.Call(hwnd)
-			if zoomed == 0 && !n.options.FixedSize && p.Y < n.titleBarBorder() {
-				if p.X < n.titleBarBorder() {
+			border := n.cachedTitleBorder
+			if !n.lastZoomed && !n.options.FixedSize && p.Y < border {
+				if p.X < border {
 					return 13, true
 				}
-				if p.X >= client.Right-n.titleBarBorder() {
+				if p.X >= client.Right-border {
 					return 14, true
 				}
 				return 12, true
 			}
-			_, buttons := n.titleBarBounds()
+			buttons := n.cachedButtonsRect
 			if p.X >= buttons.Left && p.Y < buttons.Bottom {
-				return n.titleBarButtonHit(screen), true
+				if !n.cachedButtonsExact {
+					n.refreshTitleBarCache()
+				}
+				return n.cachedButtonHit(p), true
 			}
 			for _, region := range n.dragRegions {
 				r := dragRegionPixels(region, client, n.dpi)
@@ -639,13 +725,14 @@ func (n *nativeWindow) scheduleTitleBarChange() {
 	}
 }
 
-// publishTitleBarChange 在窗口初始化完成后发布变化后的最新布局，避免后台回调阻塞宿主线程
+// publishTitleBarChange 在窗口初始化完成后更新快照并发布变化后的最新布局，避免后台回调阻塞宿主线程
 // 入参: initial 是否强制发送初始状态
 func (n *nativeWindow) publishTitleBarChange(initial bool) {
 	if !initial && !n.titleBarReady {
 		return
 	}
 	info := n.currentTitleBarInfo()
+	n.storeTitleBarSnapshot(info)
 	if !initial && info == n.titleBarState && n.dpi == n.titleBarDPI {
 		return
 	}

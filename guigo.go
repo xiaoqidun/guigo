@@ -31,10 +31,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
-
-// maxPooledJSONBuffer 限制JSON编码池保留的单个缓冲区容量上限
-const maxPooledJSONBuffer = 4 << 20
 
 // 窗口标题栏显示模式常量
 const (
@@ -54,7 +52,15 @@ const (
 	WindowAcrylic WindowMaterial = "acrylic"
 )
 
-// 宿主公开错误值与池化JSON编码缓冲
+// 内部缓冲池上限、事件队列容量与主线程单批调度预算常量
+const (
+	maxPooledJSONBuffer = 4 << 20
+	maxPendingEvents    = 1024
+	maxQueuedDrainBatch = 64
+	maxQueuedDrainTime  = 4 * time.Millisecond
+)
+
+// 宿主公开错误值与内部复用对象池
 var (
 	// ErrUnsupportedPlatform 表示当前平台没有可用宿主实现
 	ErrUnsupportedPlatform = errors.New("unsupported platform")
@@ -68,6 +74,8 @@ var (
 	ErrDialogBusy = errors.New("another dialog is active")
 	// ErrRuntimeUnavailable 表示系统原生浏览器或窗口运行时不可用
 	ErrRuntimeUnavailable = errors.New("native runtime unavailable")
+	// ErrEventQueueFull 表示窗口待发事件队列已满
+	ErrEventQueueFull = errors.New("event queue full")
 	// jsonBufferPool 复用关闭HTML转义的JSON编码缓冲
 	jsonBufferPool = sync.Pool{
 		New: func() any {
@@ -78,19 +86,26 @@ var (
 			return jb
 		},
 	}
+	// invokeResultPool 复用主线程同步调用结果Channel
+	invokeResultPool = sync.Pool{
+		New: func() any {
+			return make(chan error, 1)
+		},
+	}
 )
 
 // HandlerFunc 异步处理页面通过window.guigo.call(name, args, {signal})与window.guigo.callRaw(name, args, {signal})发起的调用
 // 支持Blob/ArrayBuffer/TypedArray二进制直传与BridgeError结构化错误，调用结束、取消或页面退出时取消上下文
-// call返回带Discard的Result时上下文保持到页面确认接收或取消；callRaw返回带RawBytes的Result时以单次HTTP响应直出并在写完后触发Discard
+// call返回带Discard的Result时上下文保持到页面确认接收或取消；callRaw返回带RawBytes或RawParts的Result时以单次HTTP响应直出并在写完后触发Discard
 // 入参: ctx 调用上下文, args 已解码参数，二进制为[]byte
 // 返回: any 可JSON编码的值或Result, error 错误信息
 type HandlerFunc func(context.Context, any) (any, error)
 
-// Result 保存调用结果，RawBytes非空时供callRaw单次HTTP响应直出，Discard在未交付或原始响应写完后释放资源
+// Result 保存调用结果，RawBytes或RawParts非空时供callRaw单次HTTP响应直出，Discard在未交付或原始响应写完后释放资源
 type Result struct {
 	Value       any
 	RawBytes    []byte
+	RawParts    [][]byte
 	ContentType string
 	Header      http.Header
 	Discard     func()
@@ -156,6 +171,7 @@ type AppOptions struct {
 // Handler非空时忽略FS；FastResourceHandler在原生UI线程同步调用，不可阻塞或重入窗口方法，命中纯内存或无体响应时免后台调度直出，未命中时依次回退ResourceHandler、Handler或FS
 // MaxConcurrentCalls限制页面调用并发上限，非正值默认max(32,GOMAXPROCS*2)；DirectCalls指定不占并发槽的轻量调用名
 // DevTools为假时按桌面应用关闭开发者工具、浏览器状态条、滑动导航、浏览器快捷键并仅保留编辑区右键菜单
+// OnNotify异步保序处理页面通过window.guigo.notify(name, args)发出的单向无回包通知
 // OnProcessFailed在浏览器或渲染进程异常终止导致窗口销毁前触发，允许宿主记录或提示后再销毁窗口
 type WindowOptions struct {
 	Title               string
@@ -185,6 +201,7 @@ type WindowOptions struct {
 	Bindings            map[string]HandlerFunc
 	MaxConcurrentCalls  int
 	DirectCalls         []string
+	OnNotify            func(ctx context.Context, name string, value any)
 	OnTitleBarChanged   func(TitleBarInfo)
 	OnClosing           func(context.Context) bool
 	OnClose             func()
@@ -193,16 +210,22 @@ type WindowOptions struct {
 	OnError             func(error)
 }
 
-// Resource 提供已就绪的响应内容，Bytes非空时优先于Body走纯内存快路径且调用方保证只读不可变，零关闭开销
-// StatusCode零值默认200，为204或304时允许Bytes与Body均为空，非空Body所有权交给宿主并由宿主关闭
+// Resource 提供已就绪的响应内容，Bytes与Parts优先于Body走纯内存快路径且调用方保证只读不可变，零关闭开销
+// ContentType、CacheControl、ETag与RawHeaders允许免分配http.Header映射直接输出响应头，与Header并存时以Header同名键优先
+// StatusCode零值默认200，为204或304时允许Bytes、Parts与Body均为空，非空Body所有权交给宿主并由宿主关闭
 // ResourceHandler返回nil, nil时回退到Handler或FS，范围请求需由处理器提供对应状态与区间内容
 type Resource struct {
-	StatusCode int
-	Header     http.Header
-	Bytes      []byte
-	Body       io.ReadSeekCloser
-	onDone     func()
-	onFail     func()
+	StatusCode   int
+	Header       http.Header
+	ContentType  string
+	CacheControl string
+	ETag         string
+	RawHeaders   string
+	Bytes        []byte
+	Parts        [][]byte
+	Body         io.ReadSeekCloser
+	onDone       func()
+	onFail       func()
 }
 
 // FileFilter 定义文件类型显示名及分号分隔的通配符模式，如*.txt;*.md
@@ -244,16 +267,32 @@ type Window struct {
 
 // envelope 表示双向消息信封
 type envelope struct {
-	ID        string `json:"id,omitempty"`
-	Type      string `json:"type"`
-	Name      string `json:"name,omitempty"`
-	Args      any    `json:"args,omitempty"`
-	Binary    bool   `json:"binary,omitempty"`
-	NeedAck   bool   `json:"ack,omitempty"`
-	Value     any    `json:"value"`
-	Error     string `json:"error,omitempty"`
-	ErrorName string `json:"errorName,omitempty"`
-	Code      string `json:"code,omitempty"`
+	ID        string          `json:"id,omitempty"`
+	Type      string          `json:"type"`
+	Name      string          `json:"name,omitempty"`
+	Args      json.RawMessage `json:"args,omitempty"`
+	Binary    bool            `json:"binary,omitempty"`
+	NeedAck   bool            `json:"ack,omitempty"`
+	Value     any             `json:"value"`
+	Error     string          `json:"error,omitempty"`
+	ErrorName string          `json:"errorName,omitempty"`
+	Code      string          `json:"code,omitempty"`
+}
+
+// eventItem 表示单条待合并发送的页面事件载荷
+type eventItem struct {
+	Name  string `json:"name"`
+	Value any    `json:"value"`
+}
+
+// eventQueue 管理窗口有界待发事件队列与合并唤醒状态
+type eventQueue struct {
+	mu        sync.Mutex
+	items     [][]byte
+	drain     [][]byte
+	ready     bool
+	scheduled bool
+	closed    bool
 }
 
 // jsonBuffer 绑定池化字节缓冲与关闭HTML转义的JSON编码器
@@ -377,10 +416,23 @@ func validateDialog(o DialogOptions) error {
 	return nil
 }
 
-// dispatch 校验调用并隔离业务处理器异常
+// dispatch 校验调用、解码参数并隔离业务处理器异常
 // 入参: ctx 调用上下文, bindings 方法集合, call 已解码请求
 // 返回: envelope 调用结果
-func dispatch(ctx context.Context, bindings map[string]HandlerFunc, call envelope) (reply envelope) {
+func dispatch(ctx context.Context, bindings map[string]HandlerFunc, call envelope) envelope {
+	var args any
+	if len(call.Args) > 0 {
+		if err := json.Unmarshal(call.Args, &args); err != nil {
+			return envelope{ID: call.ID, Type: "reply", Error: err.Error()}
+		}
+	}
+	return dispatchWithArgs(ctx, bindings, call, args)
+}
+
+// dispatchWithArgs 使用已解码参数调用业务处理器并隔离异常
+// 入参: ctx 调用上下文, bindings 方法集合, call 请求头信封, args 已解码参数
+// 返回: envelope 调用结果
+func dispatchWithArgs(ctx context.Context, bindings map[string]HandlerFunc, call envelope, args any) (reply envelope) {
 	reply.Type = "reply"
 	defer func() {
 		if recover() != nil {
@@ -402,7 +454,7 @@ func dispatch(ctx context.Context, bindings map[string]HandlerFunc, call envelop
 		reply.Error = "unknown method: " + call.Name
 		return
 	}
-	value, err := handler(ctx, call.Args)
+	value, err := handler(ctx, args)
 	if err != nil {
 		reply.Error = err.Error()
 		if reply.Error == "" {
@@ -421,6 +473,63 @@ func dispatch(ctx context.Context, bindings map[string]HandlerFunc, call envelop
 	}
 	reply.Value = value
 	return
+}
+
+// acquireInvokeChan 从对象池获取用于主线程同步调用的结果Channel
+// 返回: chan error 单元素结果Channel
+func acquireInvokeChan() chan error {
+	return invokeResultPool.Get().(chan error)
+}
+
+// releaseInvokeChan 排空并归还主线程同步调用的结果Channel
+// 入参: ch 结果Channel
+func releaseInvokeChan(ch chan error) {
+	select {
+	case <-ch:
+	default:
+	}
+	invokeResultPool.Put(ch)
+}
+
+// encodeEventItem 将命名事件编码为紧凑JSON对象字节，供非阻塞队列批合并使用
+// 入参: name 非空事件名称, value 事件载荷
+// 返回: []byte JSON字节副本, error 编码错误
+func encodeEventItem(name string, value any) ([]byte, error) {
+	jb, raw, err := marshalJSONBuffer(eventItem{Name: name, Value: value})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, len(raw))
+	copy(out, raw)
+	releaseJSONBuffer(jb)
+	return out, nil
+}
+
+// buildEventBatchBuffer 将一批已编码事件项合并为单条事件或事件批信封并写入池化缓冲
+// 入参: items 非空已编码事件对象切片
+// 返回: *jsonBuffer 池化缓冲, []byte 合并后的JSON字节
+func buildEventBatchBuffer(items [][]byte) (*jsonBuffer, []byte) {
+	jb := acquireJSONBuffer()
+	if len(items) == 1 && len(items[0]) >= 2 && items[0][0] == '{' {
+		jb.buf.Grow(len(items[0]) + 16)
+		jb.buf.WriteString(`{"type":"event",`)
+		jb.buf.Write(items[0][1:])
+		return jb, jb.buf.Bytes()
+	}
+	total := 28
+	for _, item := range items {
+		total += len(item) + 1
+	}
+	jb.buf.Grow(total)
+	jb.buf.WriteString(`{"type":"events","items":[`)
+	for i, item := range items {
+		if i > 0 {
+			jb.buf.WriteByte(',')
+		}
+		jb.buf.Write(item)
+	}
+	jb.buf.WriteString(`]}`)
+	return jb, jb.buf.Bytes()
 }
 
 // acquireJSONBuffer 从缓冲池取出已复位的JSON编码缓冲与编码器
@@ -799,8 +908,8 @@ func (e *BridgeError) Error() string {
 	return e.Message
 }
 
-// Emit 向页面发送命名事件，前端通过window.guigo.on(name, listener)订阅，返回值表示已交给宿主而非已消费
-// 首屏就绪前最多缓存1024条待发事件，超限返回错误
+// Emit 非阻塞向页面事件队列投递命名事件，前端通过window.guigo.on(name, listener)订阅
+// 队列容量为1024条，UI线程按帧批合并发送，队列满返回ErrEventQueueFull，窗口关闭返回ErrClosed
 // 入参: name 非空事件名称, value 可JSON编码的数据
 // 返回: error 错误信息
 func (w *Window) Emit(name string, value any) error {
@@ -810,12 +919,11 @@ func (w *Window) Emit(name string, value any) error {
 	if name == "" {
 		return errors.New("empty event name")
 	}
-	buf, b, err := marshalJSONBuffer(envelope{Type: "event", Name: name, Value: value})
+	item, err := encodeEventItem(name, value)
 	if err != nil {
 		return err
 	}
-	defer releaseJSONBuffer(buf)
-	return w.native.emit(b)
+	return w.native.emit(item)
 }
 
 // Close 请求关闭窗口，OnClosing和页面beforeunload可以取消此次请求
@@ -1010,4 +1118,73 @@ func (w *Window) OpenDirectory(ctx context.Context, options DialogOptions) (stri
 		return "", err
 	}
 	return w.native.dialog(ctx, options, 2)
+}
+
+// push 向有界事件队列追加单条事件并返回是否需要唤醒主线程
+// 入参: item 已编码事件字节
+// 返回: bool 是否需要投递唤醒, error 队列满或已关闭错误
+func (q *eventQueue) push(item []byte) (bool, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		return false, ErrClosed
+	}
+	if len(q.items) >= maxPendingEvents {
+		return false, ErrEventQueueFull
+	}
+	q.items = append(q.items, item)
+	if q.ready && !q.scheduled {
+		q.scheduled = true
+		return true, nil
+	}
+	return false, nil
+}
+
+// clearScheduled 在主线程唤醒投递失败时复位调度标记
+func (q *eventQueue) clearScheduled() {
+	q.mu.Lock()
+	q.scheduled = false
+	q.mu.Unlock()
+}
+
+// setReady 切换页面就绪状态并在由未就绪转为就绪时原子换出全部积压事件
+// 入参: ready 页面是否已就绪
+// 返回: [][]byte 待发送事件批，仅在转为就绪且存在积压时非空
+func (q *eventQueue) setReady(ready bool) [][]byte {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.ready = ready
+	if !ready || q.closed || len(q.items) == 0 {
+		q.scheduled = false
+		return nil
+	}
+	q.scheduled = false
+	q.items, q.drain = q.drain[:0], q.items
+	return q.drain
+}
+
+// drainBatch 在主线程原子换出当前全部待发事件并复用底层切片
+// 返回: [][]byte 待发送事件批
+func (q *eventQueue) drainBatch() [][]byte {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.scheduled = false
+	if q.closed || !q.ready || len(q.items) == 0 {
+		return nil
+	}
+	q.items, q.drain = q.drain[:0], q.items
+	return q.drain
+}
+
+// close 关闭事件队列并释放所有缓存字节引用
+func (q *eventQueue) close() {
+	q.mu.Lock()
+	q.closed = true
+	q.ready = false
+	q.scheduled = false
+	clear(q.items)
+	q.items = nil
+	clear(q.drain)
+	q.drain = nil
+	q.mu.Unlock()
 }

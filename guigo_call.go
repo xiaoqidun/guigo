@@ -19,6 +19,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -28,14 +29,24 @@ import (
 	"sync"
 )
 
-// 二进制调用体积上限、单块读取尺寸与提前取消ID缓冲容量
+// 二进制调用体积上限、单块读取尺寸、提前取消ID缓冲容量、通知队列容量与JSON临时读缓冲尺寸
 const (
 	maxBinaryCallSize   int64 = 128 << 20
 	binaryCallChunkSize       = 1 << 20
 	maxPreCanceledIDs         = 1024
+	maxNotifyQueue            = 1024
+	jsonReadPoolSize          = 64 << 10
 )
 
-// callQueue 管理当前页面的调用及执行上限
+// jsonReadPool 复用读入JSON参数与二进制调用头使用的64KiB临时缓冲
+var jsonReadPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, jsonReadPoolSize)
+		return &b
+	},
+}
+
+// callQueue 管理当前页面的调用、并发上限及单向异步通知队列
 type callQueue struct {
 	mu           sync.Mutex
 	ctx          context.Context
@@ -46,6 +57,13 @@ type callQueue struct {
 	slots        chan struct{}
 	maxPending   int
 	direct       map[string]struct{}
+	notifyCh     chan notifyMessage
+}
+
+// notifyMessage 保存待后台异步解码与派发的页面单向通知
+type notifyMessage struct {
+	name string
+	raw  json.RawMessage
 }
 
 // pendingCall 保存调用参数和取消状态
@@ -72,11 +90,26 @@ type binaryPart struct {
 // pageContextKey 标识调用所属页面的生命周期
 type pageContextKey struct{}
 
-// callOutcome 保存单次调用的执行结果、原始字节直出信息及释放钩子
+// callRequestMeta 保存无需构造http.Request即可完成协议解析的调用请求元信息
+type callRequestMeta struct {
+	method        string
+	token         string
+	id            string
+	queryID       string
+	rawName       string
+	rawMode       bool
+	format        string
+	rawLength     string
+	contentType   string
+	contentLength int64
+}
+
+// callOutcome 保存单次调用的执行结果、原始字节或多段直出信息及释放钩子
 type callOutcome struct {
 	reply       envelope
 	raw         bool
 	rawBytes    []byte
+	rawParts    [][]byte
 	contentType string
 	header      http.Header
 	discard     func()
@@ -139,30 +172,39 @@ func invokeDiscard(fn func()) {
 	fn()
 }
 
-// marshalJSONValue 以不转义HTML的方式编码单个JSON值并隔离编码异常
+// marshalJSONValueBuffer 以不转义HTML的方式将单个JSON值编码到池化缓冲并隔离编码异常
 // 入参: value 待编码值
-// 返回: []byte JSON字节切片, bool 是否编码成功
-func marshalJSONValue(value any) (data []byte, ok bool) {
-	var jb *jsonBuffer
+// 返回: *jsonBuffer 池化编码缓冲, []byte JSON字节切片, bool 是否编码成功
+func marshalJSONValueBuffer(value any) (jb *jsonBuffer, data []byte, ok bool) {
 	defer func() {
 		if recover() != nil {
 			releaseJSONBuffer(jb)
-			data, ok = nil, false
+			jb, data, ok = nil, nil, false
 		}
 	}()
-	var raw []byte
 	var err error
-	jb, raw, err = marshalJSONBuffer(value)
+	jb, data, err = marshalJSONBuffer(value)
 	if err != nil {
-		return nil, false
+		return nil, nil, false
 	}
-	out := make([]byte, len(raw))
-	copy(out, raw)
-	releaseJSONBuffer(jb)
-	return out, true
+	return jb, data, true
 }
 
-// readJSONCall 分块读取JSON请求参数并限制总体积与取消响应
+// decodeJSONArgs 将JSON参数字节解码为通用Go值，空载荷返回nil
+// 入参: raw 原始JSON字节
+// 返回: any 已解码参数, error 解码错误
+func decodeJSONArgs(raw []byte) (any, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var args any
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return nil, err
+	}
+	return args, nil
+}
+
+// readJSONCall 按已知长度精确读满或用池化64KiB缓冲分块读取JSON参数并限制体积与取消响应
 // 入参: ctx 调用上下文, body 请求流, size 请求长度
 // 返回: any 已解码参数, error 读取或解码错误
 func readJSONCall(ctx context.Context, body io.Reader, size int64) (any, error) {
@@ -175,11 +217,31 @@ func readJSONCall(ctx context.Context, body io.Reader, size int64) (any, error) 
 	if size > maxBinaryCallSize {
 		return nil, errors.New("invalid call payload size")
 	}
-	var data []byte
 	if size > 0 {
-		data = make([]byte, 0, min(int(size), binaryCallChunkSize))
+		var data []byte
+		if size <= jsonReadPoolSize {
+			bufPtr := jsonReadPool.Get().(*[]byte)
+			defer jsonReadPool.Put(bufPtr)
+			data = (*bufPtr)[:int(size)]
+		} else {
+			data = make([]byte, int(size))
+		}
+		for offset := 0; offset < len(data); {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			end := min(offset+binaryCallChunkSize, len(data))
+			if _, err := io.ReadFull(body, data[offset:end]); err != nil {
+				return nil, err
+			}
+			offset = end
+		}
+		return decodeJSONArgs(data)
 	}
-	buf := make([]byte, min(binaryCallChunkSize, 64<<10))
+	bufPtr := jsonReadPool.Get().(*[]byte)
+	defer jsonReadPool.Put(bufPtr)
+	buf := *bufPtr
+	var data []byte
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -198,14 +260,49 @@ func readJSONCall(ctx context.Context, body io.Reader, size int64) (any, error) 
 			return nil, err
 		}
 	}
-	if len(data) == 0 {
-		return nil, nil
-	}
-	var args any
-	if err := json.Unmarshal(data, &args); err != nil {
+	return decodeJSONArgs(data)
+}
+
+// readBinaryCallBytes 直接从内存切片解码二进制调用帧并拷贝各二进制分片
+// 入参: ctx 调用上下文, raw 完整二进制帧字节
+// 返回: any 参数, error 解码错误
+func readBinaryCallBytes(ctx context.Context, raw []byte) (any, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return args, nil
+	size := int64(len(raw))
+	if size < 4 || size > maxBinaryCallSize {
+		return nil, errors.New("invalid binary size")
+	}
+	length := int64(binary.LittleEndian.Uint32(raw[:4]))
+	if length > 4<<20 || size < length+4 {
+		return nil, errors.New("invalid binary header")
+	}
+	var packet binaryCall
+	if err := json.Unmarshal(raw[4:4+length], &packet); err != nil {
+		return nil, err
+	}
+	offset := 4 + length
+	remaining := size - offset
+	for _, part := range packet.Parts {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if part.Size < 0 || part.Size > remaining || part.Size > int64(int(^uint(0)>>1)) {
+			return nil, errors.New("invalid binary size")
+		}
+		data := make([]byte, int(part.Size))
+		copy(data, raw[offset:offset+part.Size])
+		if err := assignBinary(&packet.Args, part.Path, data); err != nil {
+			return nil, err
+		}
+		offset += part.Size
+		remaining -= part.Size
+	}
+	if remaining != 0 {
+		return nil, errors.New("unexpected binary data")
+	}
+	return packet.Args, nil
 }
 
 // readBinaryCall 读取元信息与原始字节并还原参数，限制总体积上限
@@ -226,12 +323,26 @@ func readBinaryCall(ctx context.Context, body io.Reader, size int64) (any, error
 	if length > 4<<20 || size < length+4 {
 		return nil, errors.New("invalid binary header")
 	}
-	header := make([]byte, int(length))
+	var header []byte
+	var headerPoolPtr *[]byte
+	if length <= jsonReadPoolSize {
+		headerPoolPtr = jsonReadPool.Get().(*[]byte)
+		header = (*headerPoolPtr)[:int(length)]
+	} else {
+		header = make([]byte, int(length))
+	}
 	if _, err := io.ReadFull(body, header); err != nil {
+		if headerPoolPtr != nil {
+			jsonReadPool.Put(headerPoolPtr)
+		}
 		return nil, err
 	}
 	var packet binaryCall
-	if err := json.Unmarshal(header, &packet); err != nil {
+	err := json.Unmarshal(header, &packet)
+	if headerPoolPtr != nil {
+		jsonReadPool.Put(headerPoolPtr)
+	}
+	if err != nil {
 		return nil, err
 	}
 	remaining := size - length - 4
@@ -296,22 +407,42 @@ func assignBinary(value *any, path []string, data []byte) error {
 	return errors.New("invalid binary path")
 }
 
-// resolveCallRequest 解析HTTP调用请求，兼容二进制帧与JSON参数及callRaw原始直出模式
-// 入参: calls 页面调用队列, r HTTP请求
+// callMetaFromRequest 从标准http.Request提取调用请求协议头元信息
+// 入参: r HTTP请求
+// 返回: callRequestMeta 调用元信息
+func callMetaFromRequest(r *http.Request) callRequestMeta {
+	queryID := ""
+	if r.URL != nil && r.URL.RawQuery != "" {
+		queryID = r.URL.Query().Get("id")
+	}
+	return callRequestMeta{
+		method:        r.Method,
+		token:         r.Header.Get("X-Guigo-Token"),
+		id:            r.Header.Get("X-Guigo-Id"),
+		queryID:       queryID,
+		rawName:       r.Header.Get("X-Guigo-Name"),
+		rawMode:       r.Header.Get("X-Guigo-Raw") == "1",
+		format:        r.Header.Get("X-Guigo-Format"),
+		rawLength:     r.Header.Get("X-Guigo-Length"),
+		contentType:   r.Header.Get("Content-Type"),
+		contentLength: r.ContentLength,
+	}
+}
+
+// resolveCallMeta 按协议头元信息解析二进制帧或JSON参数调用及callRaw原始直出模式
+// 入参: calls 页面调用队列, meta 调用元信息, hasBody 是否携带请求体
 // 返回: *pendingCall 待执行调用, int64 请求体长度, bool 是否JSON请求体, bool 是否原始响应模式, int 异常状态码, *envelope 协议级错误响应
-func resolveCallRequest(calls *callQueue, r *http.Request) (*pendingCall, int64, bool, bool, int, *envelope) {
-	rawMode := r.Header.Get("X-Guigo-Raw") == "1"
-	format := r.Header.Get("X-Guigo-Format")
-	jsonBody := format == "json" || (rawMode && format == "" && r.Header.Get("X-Guigo-Length") == "" && (r.ContentLength == 0 || strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "application/json")))
+func resolveCallMeta(calls *callQueue, meta callRequestMeta, hasBody bool) (*pendingCall, int64, bool, bool, int, *envelope) {
+	rawMode := meta.rawMode
+	jsonBody := meta.format == "json" || (rawMode && meta.format == "" && meta.rawLength == "" && (meta.contentLength == 0 || strings.Contains(strings.ToLower(meta.contentType), "application/json")))
 	if !jsonBody {
-		call, size, status, replyErr := resolveBinaryCall(calls, r)
+		call, size, status, replyErr := resolveBinaryCallMeta(calls, meta, hasBody)
 		return call, size, false, rawMode, status, replyErr
 	}
-	rawName := r.Header.Get("X-Guigo-Name")
-	name, err := url.PathUnescape(rawName)
-	id := r.Header.Get("X-Guigo-Id")
+	name, err := url.PathUnescape(meta.rawName)
+	id := meta.id
 	if id == "" {
-		id = r.URL.Query().Get("id")
+		id = meta.queryID
 	}
 	if err != nil || name == "" || id == "" {
 		return nil, 0, true, rawMode, http.StatusBadRequest, nil
@@ -325,71 +456,23 @@ func resolveCallRequest(calls *callQueue, r *http.Request) (*pendingCall, int64,
 		}
 		return nil, 0, true, rawMode, http.StatusOK, &reply
 	}
-	if r.ContentLength > maxBinaryCallSize {
+	if meta.contentLength > maxBinaryCallSize {
 		calls.finish(call)
 		return nil, 0, true, rawMode, http.StatusBadRequest, nil
 	}
-	return call, r.ContentLength, true, rawMode, 0, nil
+	return call, meta.contentLength, true, rawMode, 0, nil
 }
 
-// buildCallRawResponse 将原始模式调用结果转换为HTTP状态码、响应头、响应体与释放回调
-// 入参: outcome 调用执行结果
-// 返回: int 状态码, http.Header 响应头, []byte 响应字节, func() 写完即释回调, func() 失败即释回调
-func buildCallRawResponse(outcome callOutcome) (int, http.Header, []byte, func(), func()) {
-	if outcome.reply.Error != "" {
-		invokeDiscard(outcome.discard)
-		headers := http.Header{"Content-Type": {"application/json"}, "Cache-Control": {"no-store"}, "X-Guigo-Error": {"1"}}
-		data, _ := marshalReply(outcome.reply)
-		headers.Set("Content-Length", strconv.Itoa(len(data)))
-		return http.StatusInternalServerError, headers, data, nil, nil
-	}
-	if outcome.raw {
-		headers := outcome.header.Clone()
-		if headers == nil {
-			headers = make(http.Header)
-		}
-		if outcome.contentType != "" {
-			headers.Set("Content-Type", outcome.contentType)
-		} else if headers.Get("Content-Type") == "" {
-			headers.Set("Content-Type", "application/octet-stream")
-		}
-		if headers.Get("Cache-Control") == "" {
-			headers.Set("Cache-Control", "no-store")
-		}
-		headers.Set("Content-Length", strconv.Itoa(len(outcome.rawBytes)))
-		return http.StatusOK, headers, outcome.rawBytes, outcome.discard, nil
-	}
-	data, ok := marshalJSONValue(outcome.reply.Value)
-	if !ok {
-		invokeDiscard(outcome.discard)
-		headers := http.Header{"Content-Type": {"application/json"}, "Cache-Control": {"no-store"}, "X-Guigo-Error": {"1"}}
-		errData, _ := marshalReply(envelope{ID: outcome.reply.ID, Type: "reply", Error: "result is not JSON encodable"})
-		headers.Set("Content-Length", strconv.Itoa(len(errData)))
-		return http.StatusInternalServerError, headers, errData, nil, nil
-	}
-	headers := outcome.header.Clone()
-	if headers == nil {
-		headers = make(http.Header)
-	}
-	headers.Set("Content-Type", "application/json")
-	if headers.Get("Cache-Control") == "" {
-		headers.Set("Cache-Control", "no-store")
-	}
-	headers.Set("Content-Length", strconv.Itoa(len(data)))
-	return http.StatusOK, headers, data, nil, outcome.discard
-}
-
-// resolveBinaryCall 解析单步直传或两步握手的二进制调用请求并提取合法长度
-// 入参: calls 页面调用队列, r HTTP请求
-// 返回: *pendingCall 待执行调用, int64 请求体长度, int 异常HTTP状态码, *envelope 协议级错误响应
-func resolveBinaryCall(calls *callQueue, r *http.Request) (*pendingCall, int64, int, *envelope) {
-	rawName := r.Header.Get("X-Guigo-Name")
+// resolveBinaryCallMeta 按协议头元信息解析单步直传或两步握手的二进制调用请求
+// 入参: calls 页面调用队列, meta 调用元信息, hasBody 是否携带请求体
+// 返回: *pendingCall 待执行调用, int64 请求体长度, int 异常状态码, *envelope 协议级错误响应
+func resolveBinaryCallMeta(calls *callQueue, meta callRequestMeta, hasBody bool) (*pendingCall, int64, int, *envelope) {
 	var call *pendingCall
-	if rawName != "" {
-		name, err := url.PathUnescape(rawName)
-		id := r.Header.Get("X-Guigo-Id")
+	if meta.rawName != "" {
+		name, err := url.PathUnescape(meta.rawName)
+		id := meta.id
 		if id == "" {
-			id = r.URL.Query().Get("id")
+			id = meta.queryID
 		}
 		if err != nil || name == "" || id == "" {
 			return nil, 0, http.StatusBadRequest, nil
@@ -404,18 +487,18 @@ func resolveBinaryCall(calls *callQueue, r *http.Request) (*pendingCall, int64, 
 			return nil, 0, http.StatusOK, &reply
 		}
 	} else {
-		call = calls.take(r.URL.Query().Get("id"))
+		call = calls.take(meta.queryID)
 		if call == nil {
 			return nil, 0, http.StatusGone, nil
 		}
 	}
-	if r.Body == nil {
+	if !hasBody {
 		calls.finish(call)
 		return nil, 0, http.StatusBadRequest, nil
 	}
-	size := r.ContentLength
-	if rawLength := r.Header.Get("X-Guigo-Length"); rawLength != "" {
-		parsed, err := strconv.ParseInt(rawLength, 10, 64)
+	size := meta.contentLength
+	if meta.rawLength != "" {
+		parsed, err := strconv.ParseInt(meta.rawLength, 10, 64)
 		if err != nil {
 			calls.finish(call)
 			return nil, 0, http.StatusBadRequest, nil
@@ -427,6 +510,84 @@ func resolveBinaryCall(calls *callQueue, r *http.Request) (*pendingCall, int64, 
 		return nil, 0, http.StatusBadRequest, nil
 	}
 	return call, size, 0, nil
+}
+
+// resolveCallRequest 解析HTTP调用请求，兼容二进制帧与JSON参数及callRaw原始直出模式
+// 入参: calls 页面调用队列, r HTTP请求
+// 返回: *pendingCall 待执行调用, int64 请求体长度, bool 是否JSON请求体, bool 是否原始响应模式, int 异常状态码, *envelope 协议级错误响应
+func resolveCallRequest(calls *callQueue, r *http.Request) (*pendingCall, int64, bool, bool, int, *envelope) {
+	return resolveCallMeta(calls, callMetaFromRequest(r), r.Body != nil)
+}
+
+// resolveBinaryCall 解析单步直传或两步握手的二进制调用请求并提取合法长度
+// 入参: calls 页面调用队列, r HTTP请求
+// 返回: *pendingCall 待执行调用, int64 请求体长度, int 异常HTTP状态码, *envelope 协议级错误响应
+func resolveBinaryCall(calls *callQueue, r *http.Request) (*pendingCall, int64, int, *envelope) {
+	return resolveBinaryCallMeta(calls, callMetaFromRequest(r), r.Body != nil)
+}
+
+// buildCallRawResource 将原始模式调用结果零拷贝封装为带扁平头与池回收回调的Resource
+// 入参: outcome 调用执行结果
+// 返回: *Resource 响应资源
+func buildCallRawResource(outcome callOutcome) *Resource {
+	if outcome.reply.Error != "" {
+		invokeDiscard(outcome.discard)
+		jb, data, _ := marshalReplyBuffer(outcome.reply)
+		return &Resource{
+			StatusCode:   http.StatusInternalServerError,
+			ContentType:  "application/json",
+			CacheControl: "no-store",
+			RawHeaders:   "X-Guigo-Error: 1\r\n",
+			Bytes:        data,
+			onDone:       func() { releaseJSONBuffer(jb) },
+		}
+	}
+	if outcome.raw {
+		ct := outcome.contentType
+		header := outcome.header
+		if header != nil && ct != "" && header.Get("Content-Type") != "" {
+			header = header.Clone()
+			header.Set("Content-Type", ct)
+		} else if ct == "" && (header == nil || header.Get("Content-Type") == "") {
+			ct = "application/octet-stream"
+		}
+		return &Resource{
+			StatusCode:   http.StatusOK,
+			Header:       header,
+			ContentType:  ct,
+			CacheControl: "no-store",
+			Bytes:        outcome.rawBytes,
+			Parts:        outcome.rawParts,
+			onDone:       outcome.discard,
+		}
+	}
+	jb, data, ok := marshalJSONValueBuffer(outcome.reply.Value)
+	if !ok {
+		invokeDiscard(outcome.discard)
+		errBuf, errData, _ := marshalReplyBuffer(envelope{ID: outcome.reply.ID, Type: "reply", Error: "result is not JSON encodable"})
+		return &Resource{
+			StatusCode:   http.StatusInternalServerError,
+			ContentType:  "application/json",
+			CacheControl: "no-store",
+			RawHeaders:   "X-Guigo-Error: 1\r\n",
+			Bytes:        errData,
+			onDone:       func() { releaseJSONBuffer(errBuf) },
+		}
+	}
+	header := outcome.header
+	if header != nil && header.Get("Content-Type") != "" {
+		header = header.Clone()
+		header.Set("Content-Type", "application/json")
+	}
+	return &Resource{
+		StatusCode:   http.StatusOK,
+		Header:       header,
+		ContentType:  "application/json",
+		CacheControl: "no-store",
+		Bytes:        data,
+		onDone:       func() { releaseJSONBuffer(jb) },
+		onFail:       outcome.discard,
+	}
 }
 
 // add 登记调用并限制待处理数量
@@ -567,10 +728,75 @@ func (q *callQueue) finish(call *pendingCall) {
 	invokeDiscard(discard)
 }
 
-// runCall 等待执行额度、解码请求参数并调用业务处理器，按需标记NeedAck或提取原始字节直出结果
+// enqueueNotify 非阻塞将页面单向通知投递至异步保序队列，队列满或页面取消时安全丢弃
+// 入参: name 通知名称, raw 原始JSON参数, handler 业务通知回调, onError 错误报告回调
+// 返回: bool 是否成功入队
+func (q *callQueue) enqueueNotify(name string, raw json.RawMessage, handler func(context.Context, string, any), onError func(error)) bool {
+	if name == "" || handler == nil {
+		return false
+	}
+	q.mu.Lock()
+	if q.ctx.Err() != nil {
+		q.mu.Unlock()
+		return false
+	}
+	ch := q.notifyCh
+	if ch == nil {
+		ch = make(chan notifyMessage, maxNotifyQueue)
+		q.notifyCh = ch
+		go q.runNotifyLoop(ch, handler, onError)
+	}
+	q.mu.Unlock()
+	select {
+	case ch <- notifyMessage{name: name, raw: raw}:
+		return true
+	default:
+		return false
+	}
+}
+
+// runNotifyLoop 在后台Goroutine按到达顺序解码并派发页面单向通知，页面上下文取消后自动退出
+// 入参: ch 通知队列, handler 业务通知回调, onError 错误报告回调
+func (q *callQueue) runNotifyLoop(ch chan notifyMessage, handler func(context.Context, string, any), onError func(error)) {
+	ctx := context.WithValue(q.ctx, pageContextKey{}, q.ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case msg := <-ch:
+			if ctx.Err() != nil {
+				return
+			}
+			value, err := decodeJSONArgs(msg.raw)
+			if err != nil {
+				if onError != nil {
+					onError(err)
+				}
+				continue
+			}
+			func() {
+				defer func() {
+					if v := recover(); v != nil && onError != nil {
+						onError(fmt.Errorf("OnNotify panic: %v", v))
+					}
+				}()
+				handler(ctx, msg.name, value)
+			}()
+		}
+	}
+}
+
+// runCall 等待执行额度、解码请求参数并调用业务处理器，按需标记NeedAck或提取原始直出结果
 // 入参: call 待执行调用, bindings 方法集合, body 请求流, size 请求长度, jsonBody 是否JSON参数, rawMode 是否原始响应模式
 // 返回: callOutcome 调用结果
 func (q *callQueue) runCall(call *pendingCall, bindings map[string]HandlerFunc, body io.Reader, size int64, jsonBody bool, rawMode bool) callOutcome {
+	return q.runCallData(call, bindings, body, nil, size, jsonBody, rawMode)
+}
+
+// runCallData 支持流式或内联内存切片参数解码，在后台Goroutine反序列化参数并调用业务处理器
+// 入参: call 待执行调用, bindings 方法集合, body 请求流, inlineBytes 已内联请求体字节, size 请求长度, jsonBody 是否JSON参数, rawMode 是否原始响应模式
+// 返回: callOutcome 调用结果
+func (q *callQueue) runCallData(call *pendingCall, bindings map[string]HandlerFunc, body io.Reader, inlineBytes []byte, size int64, jsonBody bool, rawMode bool) callOutcome {
 	delivered := false
 	defer func() {
 		if !delivered {
@@ -590,28 +816,35 @@ func (q *callQueue) runCall(call *pendingCall, bindings map[string]HandlerFunc, 
 	} else if err := call.ctx.Err(); err != nil {
 		return callOutcome{reply: envelope{ID: call.message.ID, Type: "reply", Error: err.Error(), ErrorName: "AbortError", Code: "canceled"}}
 	}
-	if body != nil {
-		var args any
-		var err error
+	var args any
+	var decodeErr error
+	if inlineBytes != nil {
 		if jsonBody {
-			args, err = readJSONCall(call.ctx, body, size)
+			args, decodeErr = decodeJSONArgs(inlineBytes)
 		} else {
-			args, err = readBinaryCall(call.ctx, body, size)
+			args, decodeErr = readBinaryCallBytes(call.ctx, inlineBytes)
 		}
-		if err != nil {
-			if ctxErr := call.ctx.Err(); ctxErr != nil {
-				return callOutcome{reply: envelope{ID: call.message.ID, Type: "reply", Error: ctxErr.Error(), ErrorName: "AbortError", Code: "canceled"}}
-			}
-			reply := envelope{ID: call.message.ID, Type: "reply", Error: err.Error()}
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				reply.ErrorName = "AbortError"
-				reply.Code = "canceled"
-			}
-			return callOutcome{reply: reply}
+	} else if body != nil {
+		if jsonBody {
+			args, decodeErr = readJSONCall(call.ctx, body, size)
+		} else {
+			args, decodeErr = readBinaryCall(call.ctx, body, size)
 		}
-		call.message.Args = args
+	} else if len(call.message.Args) > 0 {
+		args, decodeErr = decodeJSONArgs(call.message.Args)
 	}
-	reply := dispatch(call.ctx, bindings, call.message)
+	if decodeErr != nil {
+		if ctxErr := call.ctx.Err(); ctxErr != nil {
+			return callOutcome{reply: envelope{ID: call.message.ID, Type: "reply", Error: ctxErr.Error(), ErrorName: "AbortError", Code: "canceled"}}
+		}
+		reply := envelope{ID: call.message.ID, Type: "reply", Error: decodeErr.Error()}
+		if errors.Is(decodeErr, context.Canceled) || errors.Is(decodeErr, context.DeadlineExceeded) {
+			reply.ErrorName = "AbortError"
+			reply.Code = "canceled"
+		}
+		return callOutcome{reply: reply}
+	}
+	reply := dispatchWithArgs(call.ctx, bindings, call.message, args)
 	var result Result
 	var hasResult bool
 	switch value := reply.Value.(type) {
@@ -643,6 +876,10 @@ func (q *callQueue) runCall(call *pendingCall, bindings map[string]HandlerFunc, 
 			if result.RawBytes != nil {
 				outcome.raw = true
 				outcome.rawBytes = result.RawBytes
+				outcome.contentType = result.ContentType
+			} else if result.RawParts != nil {
+				outcome.raw = true
+				outcome.rawParts = result.RawParts
 				outcome.contentType = result.ContentType
 			}
 			outcome.header = result.Header

@@ -36,11 +36,11 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Windows宿主保留资源来源、待发事件上限、属性窗口定时标识与无响应探测超时
+// Windows宿主保留资源来源、池化缓冲上限、属性窗口定时标识与无响应探测超时
 const (
 	resourceOrigin      = "https://guigo.localhost"
-	maxPendingEvents    = 1024
 	maxPooledWideCap    = 2 << 20
+	maxPooledUTF8Cap    = 2 << 20
 	printerPropsTimerID = 0x5001
 	closeProbeTimeout   = 500 * time.Millisecond
 )
@@ -102,10 +102,16 @@ var (
 			return &wideBuffer{data: make([]uint16, 0, 4096)}
 		},
 	}
-	activeApp     atomic.Pointer[nativeApp]
-	hostCallback  = syscall.NewCallback(hostWindowProc)
-	wndCallback   = syscall.NewCallback(windowProc)
-	callbackTable = [4]uintptr{
+	utf8BufferPool = sync.Pool{
+		New: func() any {
+			return &utf8Buffer{data: make([]byte, 0, 4096)}
+		},
+	}
+	wideResourceOriginPrefix = utf16.Encode([]rune(resourceOrigin))
+	activeApp                atomic.Pointer[nativeApp]
+	hostCallback             = syscall.NewCallback(hostWindowProc)
+	wndCallback              = syscall.NewCallback(windowProc)
+	callbackTable            = [4]uintptr{
 		syscall.NewCallback(callbackQuery),
 		syscall.NewCallback(callbackAdd),
 		syscall.NewCallback(callbackRelease),
@@ -221,6 +227,7 @@ type nativeApp struct {
 	titleClassAtom            uintptr
 	mu                        sync.Mutex
 	queue                     []queuedCall
+	drain                     []queuedCall
 	queuePosted               bool
 	postMessage               func(uintptr, uintptr) error
 	topQueue                  []func()
@@ -253,62 +260,76 @@ type nativeApp struct {
 
 // nativeWindow 保存单个Windows窗口及WebView2运行状态
 type nativeWindow struct {
-	app              *nativeApp
-	handle           *Window
-	options          WindowOptions
-	bridgeToken      string
-	ctx              context.Context
-	cancel           context.CancelFunc
-	done             chan struct{}
-	hwnd             uintptr
-	contentWindow    uintptr
-	dragWindow       uintptr
-	dragRegions      []Rect
-	titleBarState    TitleBarInfo
-	titleBarDPI      uint32
-	titleBarEvents   chan TitleBarInfo
-	titleBarWG       sync.WaitGroup
-	titleBarReady    bool
-	titleBarPending  bool
-	titleBarLayout   bool
-	dpi              uint32
-	iconData         []byte
-	icons            [2]uintptr
-	envEntry         *windowsEnv
-	controller       *comObject
-	webview          *comObject
-	contextMenuView  *comObject
-	contextMenuToken int64
-	titleMenuPending atomic.Bool
-	printTrack       printTracker
-	callbacks        []*comCallback
-	eventTokens      []eventToken
-	generation       uint64
-	pageCtx          context.Context
-	pageCancel       context.CancelFunc
-	calls            *callQueue
-	pendingEvents    [][]uint16
-	resources        map[*comObject]resourceRequest
-	temporary        temporaryDirectory
-	initializing     bool
-	initialLoaded    bool
-	contentCommitted bool
-	ready            bool
-	shown            bool
-	hidden           bool
-	closing          bool
-	closePending     bool
-	closeProbing     bool
-	closeProbeTimer  *time.Timer
-	closeRequested   bool
-	unresponsive     bool
-	processFailing   bool
-	closed           atomic.Bool
-	initState        atomic.Int32
-	initDone         chan error
-	initOnce         sync.Once
-	probeTimeout     time.Duration
-	probeResponsive  func(func(bool)) error
+	app                 *nativeApp
+	handle              *Window
+	options             WindowOptions
+	bridgeToken         string
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	done                chan struct{}
+	hwnd                uintptr
+	contentWindow       uintptr
+	dragWindow          uintptr
+	dragRegions         []Rect
+	titleBarState       TitleBarInfo
+	titleBarDPI         uint32
+	titleBarEvents      chan TitleBarInfo
+	titleBarWG          sync.WaitGroup
+	titleBarReady       bool
+	titleBarPending     bool
+	titleBarLayout      bool
+	lastClientRect      rect
+	lastDPI             uint32
+	lastZoomed          bool
+	lastVisible         bool
+	titleBarCacheValid  bool
+	cachedTitleHeight   int32
+	cachedTitleBorder   int32
+	cachedTitleOffset   int32
+	cachedButtonsRect   rect
+	cachedButtonRects   [4]rect
+	cachedButtonsExact  bool
+	titleBarMu          sync.RWMutex
+	titleBarSnapshot    TitleBarInfo
+	titleBarSnapshotSet bool
+	dpi                 uint32
+	iconData            []byte
+	icons               [2]uintptr
+	envEntry            *windowsEnv
+	controller          *comObject
+	webview             *comObject
+	contextMenuView     *comObject
+	contextMenuToken    int64
+	titleMenuPending    atomic.Bool
+	printTrack          printTracker
+	callbacks           []*comCallback
+	eventTokens         []eventToken
+	generation          uint64
+	pageCtx             context.Context
+	pageCancel          context.CancelFunc
+	calls               *callQueue
+	events              eventQueue
+	resources           map[*comObject]resourceRequest
+	temporary           temporaryDirectory
+	initializing        bool
+	initialLoaded       bool
+	contentCommitted    bool
+	ready               bool
+	shown               bool
+	hidden              bool
+	closing             bool
+	closePending        bool
+	closeProbing        bool
+	closeProbeTimer     *time.Timer
+	closeRequested      bool
+	unresponsive        bool
+	processFailing      bool
+	closed              atomic.Bool
+	initState           atomic.Int32
+	initDone            chan error
+	initOnce            sync.Once
+	probeTimeout        time.Duration
+	probeResponsive     func(func(bool)) error
 }
 
 // queuedCall 保存主线程操作及关闭时的资源回收操作
@@ -320,6 +341,11 @@ type queuedCall struct {
 // wideBuffer 保存可池化复用的以零结尾UTF16编码缓冲
 type wideBuffer struct {
 	data []uint16
+}
+
+// utf8Buffer 保存可池化复用的UTF16解码UTF8字节缓冲
+type utf8Buffer struct {
+	data []byte
 }
 
 // appendWide 过滤空字符并将UTF8字符串编码为以零结尾的UTF16切片追加至目标缓冲
@@ -395,6 +421,19 @@ func acquireWideBytes(b []byte) *wideBuffer {
 	return buf
 }
 
+// acquireWideString 从缓冲池取得缓冲并将UTF8字符串编码为以零结尾的UTF16
+// 入参: s 字符串
+// 返回: *wideBuffer 池化UTF16缓冲
+func acquireWideString(s string) *wideBuffer {
+	buf := wideBufferPool.Get().(*wideBuffer)
+	if len(s) == 0 {
+		buf.data = append(buf.data[:0], 0)
+		return buf
+	}
+	buf.data = appendWide(buf.data[:0], s)
+	return buf
+}
+
 // releaseWideBuffer 将不超过容量上限的UTF16缓冲归还缓冲池
 // 入参: buf 池化UTF16缓冲
 func releaseWideBuffer(buf *wideBuffer) {
@@ -403,6 +442,158 @@ func releaseWideBuffer(buf *wideBuffer) {
 	}
 	buf.data = buf.data[:0]
 	wideBufferPool.Put(buf)
+}
+
+// acquireUTF8Buffer 从缓冲池取出已复位的UTF8解码缓冲
+// 返回: *utf8Buffer 池化UTF8缓冲
+func acquireUTF8Buffer() *utf8Buffer {
+	buf := utf8BufferPool.Get().(*utf8Buffer)
+	buf.data = buf.data[:0]
+	return buf
+}
+
+// releaseUTF8Buffer 将不超过容量上限的UTF8缓冲归还缓冲池
+// 入参: buf 池化UTF8缓冲
+func releaseUTF8Buffer(buf *utf8Buffer) {
+	if buf == nil || cap(buf.data) > maxPooledUTF8Cap {
+		return
+	}
+	buf.data = buf.data[:0]
+	utf8BufferPool.Put(buf)
+}
+
+// validWideURLTail 零分配校验UTF16路径、查询与片段部分不含控制字符且百分号转义合法
+// 入参: p 以零结尾的UTF16尾部指针
+// 返回: bool 是否合法
+func validWideURLTail(p *uint16) bool {
+	inQuery := false
+	for i := uintptr(0); ; i++ {
+		c := *(*uint16)(unsafe.Add(unsafe.Pointer(p), i*2))
+		if c == 0 {
+			return true
+		}
+		if c >= 0x20 && c < 0x7f && c != '%' && c != '?' && c != '#' {
+			continue
+		}
+		if c < 0x20 || c == 0x7f {
+			return false
+		}
+		if c == '?' {
+			inQuery = true
+		} else if c == '#' {
+			inQuery = false
+		} else if c == '%' && !inQuery {
+			c1 := *(*uint16)(unsafe.Add(unsafe.Pointer(p), (i+1)*2))
+			if c1 == 0 || c1 > 0x7f || !isHexByte(byte(c1)) {
+				return false
+			}
+			c2 := *(*uint16)(unsafe.Add(unsafe.Pointer(p), (i+2)*2))
+			if c2 == 0 || c2 > 0x7f || !isHexByte(byte(c2)) {
+				return false
+			}
+			i += 2
+		}
+	}
+}
+
+// wideIsLocalOrigin 直接从UTF16指针零分配校验前缀同源，非常规大小写或默认端口回退完整判定
+// 入参: p 以零结尾的UTF16地址指针
+// 返回: bool 是否属于宿主来源
+func wideIsLocalOrigin(p *uint16) bool {
+	if p == nil {
+		return false
+	}
+	plen := len(wideResourceOriginPrefix)
+	for i := 0; i < plen; i++ {
+		if *(*uint16)(unsafe.Add(unsafe.Pointer(p), uintptr(i)*2)) != wideResourceOriginPrefix[i] {
+			return localURL(windows.UTF16PtrToString(p))
+		}
+	}
+	tail := (*uint16)(unsafe.Add(unsafe.Pointer(p), uintptr(plen)*2))
+	next := *tail
+	if next == 0 {
+		return true
+	}
+	if next == '/' || next == '?' || next == '#' {
+		return validWideURLTail(tail)
+	}
+	return localURL(windows.UTF16PtrToString(p))
+}
+
+// decodeWidePtrToUTF8 将以零结尾的UTF16指针解码追加到复用UTF8字节缓冲
+// 入参: dst 复用目标缓冲, p 以零结尾的UTF16指针
+// 返回: []byte 解码后的UTF8切片
+func decodeWidePtrToUTF8(dst []byte, p *uint16) []byte {
+	if p == nil {
+		return dst[:0]
+	}
+	n := 0
+	for *(*uint16)(unsafe.Add(unsafe.Pointer(p), uintptr(n)*2)) != 0 {
+		n++
+	}
+	if n == 0 {
+		return dst[:0]
+	}
+	src := unsafe.Slice(p, n)
+	out := dst[:0]
+	if cap(out) < n {
+		out = make([]byte, 0, n)
+	}
+	for i := 0; i < len(src); {
+		c := src[i]
+		if c < 0x80 {
+			out = append(out, byte(c))
+			i++
+			continue
+		}
+		if c >= 0xd800 && c <= 0xdbff && i+1 < len(src) {
+			c2 := src[i+1]
+			if c2 >= 0xdc00 && c2 <= 0xdfff {
+				out = utf8.AppendRune(out, utf16.DecodeRune(rune(c), rune(c2)))
+				i += 2
+				continue
+			}
+		}
+		if c >= 0xd800 && c <= 0xdfff {
+			out = utf8.AppendRune(out, utf8.RuneError)
+		} else {
+			out = utf8.AppendRune(out, rune(c))
+		}
+		i++
+	}
+	return out
+}
+
+// comLocalURL 零分配读取COM字符串指针并校验是否属于宿主来源，随后释放COM内存
+// 入参: object 接口对象, index 方法索引
+// 返回: bool 是否同源, error 调用错误
+func comLocalURL(object *comObject, index int) (bool, error) {
+	var p *uint16
+	if err := hresult(com1(object, index, uintptr(unsafe.Pointer(&p)))); err != nil {
+		return false, err
+	}
+	if p == nil {
+		return false, nil
+	}
+	defer procCoTaskMemFree.Call(uintptr(unsafe.Pointer(p)))
+	return wideIsLocalOrigin(p), nil
+}
+
+// comUTF8Buffer 读取COM分配的UTF16字符串并直接解码到池化UTF8字节缓冲
+// 入参: object 接口对象, index 方法索引
+// 返回: *utf8Buffer 池化缓冲, []byte UTF8切片, error 调用错误
+func comUTF8Buffer(object *comObject, index int) (*utf8Buffer, []byte, error) {
+	var p *uint16
+	if err := hresult(com1(object, index, uintptr(unsafe.Pointer(&p)))); err != nil {
+		return nil, nil, err
+	}
+	buf := acquireUTF8Buffer()
+	if p == nil {
+		return buf, buf.data, nil
+	}
+	defer procCoTaskMemFree.Call(uintptr(unsafe.Pointer(p)))
+	buf.data = decodeWidePtrToUTF8(buf.data, p)
+	return buf, buf.data, nil
 }
 
 // wideSlice 过滤空字符并将字符串编码为以零结尾的UTF16切片
@@ -438,6 +629,18 @@ func com(object *comObject, index int, args ...uintptr) uintptr {
 	argv[0] = uintptr(unsafe.Pointer(object))
 	copy(argv[1:], args)
 	r, _, _ := syscall.SyscallN(fn, argv...)
+	runtime.KeepAlive(object)
+	return r
+}
+
+// com0 调用无参数COM虚函数，避免变参切片逃逸分配
+// 入参: object 接口对象, index 方法索引
+// 返回: uintptr 调用结果
+//
+//go:uintptrescapes
+func com0(object *comObject, index int) uintptr {
+	fn := *(*uintptr)(unsafe.Add(unsafe.Pointer(object.table), uintptr(index)*unsafe.Sizeof(uintptr(0))))
+	r, _, _ := syscall.SyscallN(fn, uintptr(unsafe.Pointer(object)))
 	runtime.KeepAlive(object)
 	return r
 }
@@ -478,6 +681,18 @@ func com3(object *comObject, index int, a1, a2, a3 uintptr) uintptr {
 	return r
 }
 
+// com5 调用五参数COM虚函数，避免变参切片在调用点逃逸分配
+// 入参: object 接口对象, index 方法索引, a1 第一参数, a2 第二参数, a3 第三参数, a4 第四参数, a5 第五参数
+// 返回: uintptr 调用结果
+//
+//go:uintptrescapes
+func com5(object *comObject, index int, a1, a2, a3, a4, a5 uintptr) uintptr {
+	fn := *(*uintptr)(unsafe.Add(unsafe.Pointer(object.table), uintptr(index)*unsafe.Sizeof(uintptr(0))))
+	r, _, _ := syscall.SyscallN(fn, uintptr(unsafe.Pointer(object)), a1, a2, a3, a4, a5)
+	runtime.KeepAlive(object)
+	return r
+}
+
 // hresult 检查HRESULT失败位
 // 入参: hr 原生返回值
 // 返回: error 调用错误
@@ -492,7 +707,7 @@ func hresult(hr uintptr) error {
 // 入参: p 接口对象
 func release(p *comObject) {
 	if p != nil {
-		com(p, 2)
+		com0(p, 2)
 	}
 }
 
@@ -813,6 +1028,7 @@ func runApp(parent context.Context, o AppOptions) error {
 		close(a.done)
 		queue := a.queue
 		a.queue = nil
+		a.drain = nil
 		a.queuePosted = false
 		a.topQueue = nil
 		var live []*nativeWindow
@@ -912,18 +1128,7 @@ func hostWindowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 			if a.pumpingExit > 0 {
 				return 0
 			}
-			a.mu.Lock()
-			q := a.queue
-			a.queue = nil
-			a.queuePosted = false
-			a.mu.Unlock()
-			for _, fn := range q {
-				if !a.closed {
-					fn.run()
-				} else if fn.discard != nil {
-					fn.discard()
-				}
-			}
+			a.drainQueue()
 			return 0
 		}
 	}
@@ -1009,7 +1214,7 @@ func windowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 			return 0
 		case 3:
 			if n.controller != nil {
-				com(n.controller, 23)
+				com0(n.controller, 23)
 			}
 		case 6:
 			if wparam&0xffff != 0 && a.options.Instance != nil {
@@ -1387,6 +1592,7 @@ func (a *nativeApp) newWindow(ctx context.Context, o WindowOptions) (*Window, er
 	}, func() {
 		n.failInit(ErrClosed)
 	}); err != nil {
+		n.events.close()
 		n.cancel()
 		return nil, err
 	}
@@ -1664,15 +1870,103 @@ func (a *nativeApp) enqueueCleanup(fn, discard func()) error {
 	return postErr
 }
 
+// drainQueue 使用双缓冲切片与单批条数时间预算平滑排空主线程队列，超出预算后重投唤醒
+func (a *nativeApp) drainQueue() {
+	a.mu.Lock()
+	var batch []queuedCall
+	if len(a.queue) > 0 {
+		if len(a.queue) <= maxQueuedDrainBatch {
+			batch = a.queue
+			a.queue = a.drain[:0]
+			a.drain = nil
+		} else {
+			batch = append(a.drain[:0], a.queue[:maxQueuedDrainBatch]...)
+			a.drain = nil
+			remain := copy(a.queue, a.queue[maxQueuedDrainBatch:])
+			clear(a.queue[remain:])
+			a.queue = a.queue[:remain]
+		}
+	}
+	a.queuePosted = false
+	a.mu.Unlock()
+	if len(batch) == 0 {
+		return
+	}
+	deadline := time.Now().Add(maxQueuedDrainTime)
+	executed := 0
+	for i := range batch {
+		if i > 0 && time.Now().After(deadline) {
+			break
+		}
+		fn := batch[i]
+		if !a.closed {
+			fn.run()
+		} else if fn.discard != nil {
+			fn.discard()
+		}
+		executed = i + 1
+	}
+	var drop []queuedCall
+	a.mu.Lock()
+	if executed < len(batch) {
+		leftover := batch[executed:]
+		if a.closed {
+			drop = append(drop, leftover...)
+		} else {
+			existing := len(a.queue)
+			total := len(leftover) + existing
+			if cap(a.queue) < total {
+				merged := make([]queuedCall, total)
+				copy(merged, leftover)
+				copy(merged[len(leftover):], a.queue)
+				a.queue = merged
+			} else {
+				a.queue = a.queue[:total]
+				copy(a.queue[len(leftover):], a.queue[:existing])
+				copy(a.queue, leftover)
+			}
+		}
+	}
+	clear(batch)
+	if a.drain == nil && cap(batch) <= 1024 {
+		a.drain = batch[:0]
+	}
+	if !a.closed && len(a.queue) > 0 && !a.queuePosted {
+		posted := false
+		for range 3 {
+			if a.postWakeMessage(0x8001) == nil {
+				posted = true
+				break
+			}
+		}
+		if posted {
+			a.queuePosted = true
+		} else {
+			drop = append(drop, a.queue...)
+			clear(a.queue)
+			a.queue = a.queue[:0]
+		}
+	}
+	a.mu.Unlock()
+	for _, call := range drop {
+		if call.discard != nil {
+			call.discard()
+		}
+	}
+}
+
 // invoke 等待应用STA线程执行操作完成或被关闭流程丢弃
 // 入参: fn 待执行操作
 // 返回: error 执行错误
 func (a *nativeApp) invoke(fn func() error) error {
-	result := make(chan error, 1)
+	result := acquireInvokeChan()
 	if err := a.enqueueCleanup(func() { result <- fn() }, func() { result <- ErrClosed }); err != nil {
+		releaseInvokeChan(result)
 		return err
 	}
-	return <-result
+	err := <-result
+	releaseInvokeChan(result)
+	return err
 }
 
 // failInit 记录窗口初始化失败并交付错误结果，阻止触发OnClose
@@ -1831,6 +2125,7 @@ func (n *nativeWindow) destroy() {
 	n.clearCloseProbeTimer()
 	n.closeProbing = false
 	n.closeRequested = false
+	n.events.close()
 	n.cancel()
 	if n.pageCancel != nil {
 		n.pageCancel()
@@ -1863,7 +2158,7 @@ func (n *nativeWindow) destroy() {
 		n.contextMenuToken = 0
 	}
 	if n.controller != nil {
-		com(n.controller, 24)
+		com0(n.controller, 24)
 	}
 	release(n.webview)
 	release(n.controller)
@@ -2052,11 +2347,14 @@ func (n *nativeWindow) enqueueCleanup(fn, discard func()) error {
 // 入参: fn 待执行操作
 // 返回: error 执行错误
 func (n *nativeWindow) invoke(fn func() error) error {
-	result := make(chan error, 1)
+	result := acquireInvokeChan()
 	if err := n.enqueueCleanup(func() { result <- fn() }, func() { result <- ErrClosed }); err != nil {
+		releaseInvokeChan(result)
 		return err
 	}
-	return <-result
+	err := <-result
+	releaseInvokeChan(result)
+	return err
 }
 
 // close 异步请求关闭窗口
@@ -2085,30 +2383,55 @@ func (n *nativeWindow) postReply(reply envelope) error {
 	return n.postWebMessage(msgBuf.data)
 }
 
-// emit 投递JSON消息
-// 入参: raw 消息字节
-// 返回: error 队列上限或投递错误
+// postEventBatch 在STA线程将一批积压事件合并为单条信封并执行一次UTF16转换与投递
+// 入参: batch 待发送事件切片
+func (n *nativeWindow) postEventBatch(batch [][]byte) {
+	if len(batch) == 0 || n.webview == nil {
+		return
+	}
+	jb, raw := buildEventBatchBuffer(batch)
+	msgBuf := acquireWideBytes(raw)
+	releaseJSONBuffer(jb)
+	defer releaseWideBuffer(msgBuf)
+	if err := n.postWebMessage(msgBuf.data); err != nil {
+		n.reportError(err)
+	}
+}
+
+// flushEvents 在STA线程排空待发事件队列并按批合并发送
+func (n *nativeWindow) flushEvents() {
+	if n.closed.Load() || n.webview == nil {
+		return
+	}
+	batch := n.events.drainBatch()
+	if len(batch) == 0 {
+		return
+	}
+	n.postEventBatch(batch)
+	clear(batch)
+}
+
+// emit 非阻塞将已编码事件入队并合并唤醒STA线程
+// 入参: raw 已编码事件项字节
+// 返回: error 队列上限或关闭错误
 func (n *nativeWindow) emit(raw []byte) error {
 	if n.isClosed() {
 		return ErrClosed
 	}
-	msgBuf := acquireWideBytes(raw)
-	defer releaseWideBuffer(msgBuf)
-	return n.invoke(func() error {
-		if n.webview == nil {
-			return errors.New("webview not ready")
-		}
-		if !n.ready {
-			if len(n.pendingEvents) >= maxPendingEvents {
-				return errors.New("too many pending events")
+	needWake, err := n.events.push(raw)
+	if err != nil {
+		return err
+	}
+	if needWake {
+		if err := n.enqueue(n.flushEvents); err != nil {
+			n.events.clearScheduled()
+			if errors.Is(err, ErrClosed) {
+				return ErrClosed
 			}
-			copied := make([]uint16, len(msgBuf.data))
-			copy(copied, msgBuf.data)
-			n.pendingEvents = append(n.pendingEvents, copied)
-			return nil
+			return err
 		}
-		return n.postWebMessage(msgBuf.data)
-	})
+	}
+	return nil
 }
 
 // setTitle 设置原生标题
@@ -2417,6 +2740,7 @@ func (n *nativeWindow) setup(createCtx context.Context) error {
 		n.pageCtx, n.pageCancel = context.WithCancel(n.ctx)
 		n.calls = newCallQueue(n.pageCtx, n.options.MaxConcurrentCalls, n.options.DirectCalls)
 		n.ready = false
+		n.events.setReady(false)
 		n.markResponsive()
 		n.contentCommitted = true
 		return 0
@@ -2479,11 +2803,11 @@ func (n *nativeWindow) setup(createCtx context.Context) error {
 		if n.closed.Load() || n.webview == nil || args == nil {
 			return 0
 		}
-		source, err := comString(args, 3)
-		if err != nil || !localURL(source) {
+		okOrigin, err := comLocalURL(args, 3)
+		if err != nil || !okOrigin {
 			return 0
 		}
-		raw, err := comString(args, 4)
+		utf8Buf, rawBytes, err := comUTF8Buffer(args, 4)
 		if err != nil {
 			return 0
 		}
@@ -2492,7 +2816,9 @@ func (n *nativeWindow) setup(createCtx context.Context) error {
 			envelope
 			Token string `json:"token"`
 		}
-		if json.Unmarshal([]byte(raw), &received) != nil || subtle.ConstantTimeCompare([]byte(received.Token), []byte(n.bridgeToken)) != 1 {
+		unmarshalErr := json.Unmarshal(rawBytes, &received)
+		releaseUTF8Buffer(utf8Buf)
+		if unmarshalErr != nil || subtle.ConstantTimeCompare([]byte(received.Token), []byte(n.bridgeToken)) != 1 {
 			return 0
 		}
 		n.markResponsive()
@@ -2503,6 +2829,12 @@ func (n *nativeWindow) setup(createCtx context.Context) error {
 		}
 		calls := n.calls
 		if calls == nil {
+			return 0
+		}
+		if message.Type == "notify" {
+			if n.options.OnNotify != nil && message.Name != "" {
+				calls.enqueueNotify(message.Name, message.Args, n.options.OnNotify, n.reportError)
+			}
 			return 0
 		}
 		if message.Type == "cancel" {
@@ -2625,10 +2957,10 @@ func (n *nativeWindow) setup(createCtx context.Context) error {
 		n.contentCommitted = false
 		if !n.ready {
 			n.ready = true
-			for _, event := range n.pendingEvents {
-				_ = n.postWebMessage(event)
+			if batch := n.events.setReady(true); len(batch) > 0 {
+				n.postEventBatch(batch)
+				clear(batch)
 			}
-			n.pendingEvents = nil
 		}
 		if !n.shown && !n.hidden {
 			n.show()

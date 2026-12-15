@@ -51,8 +51,10 @@ func (n *nativeWindow) setWindowMaterial(material WindowMaterial) error {
 		}
 		previous := n.options.WindowMaterial
 		n.options.WindowMaterial = material
+		n.invalidateTitleBarCache()
 		if err := n.applyWindowMaterial(); err != nil {
 			n.options.WindowMaterial = previous
+			n.invalidateTitleBarCache()
 			return errors.Join(err, n.applyWindowMaterial())
 		}
 		n.publishTitleBarChange(false)
@@ -70,7 +72,7 @@ func (n *nativeWindow) applyWindowBackdrop() error {
 	case WindowAcrylic:
 		material = 3
 	}
-	hr, _, _ := dwmapi.NewProc("DwmSetWindowAttribute").Call(n.hwnd, 38, uintptr(unsafe.Pointer(&material)), unsafe.Sizeof(material))
+	hr, _, _ := procDwmSetWindowAttribute.Call(n.hwnd, 38, uintptr(unsafe.Pointer(&material)), unsafe.Sizeof(material))
 	return hresult(hr)
 }
 
@@ -117,12 +119,19 @@ func (n *nativeWindow) applyWindowBackground() error {
 // extendWindowFrame 将系统材质延伸到客户区，纯色模式恢复原有标题栏范围
 // 返回: error 系统边框设置错误
 func (n *nativeWindow) extendWindowFrame() error {
+	return n.extendWindowFrameWith(n.titleBarOffset(), n.titleBarBorder())
+}
+
+// extendWindowFrameWith 使用已测算的偏移与顶边框厚度延伸系统窗口边框
+// 入参: offset 最大化纵向偏移, border 顶边框厚度
+// 返回: error 系统边框设置错误
+func (n *nativeWindow) extendWindowFrameWith(offset, border int32) error {
 	var margins [4]int32
 	if n.options.WindowMaterial != WindowSolid {
 		margins = [4]int32{-1, -1, -1, -1}
 	} else if n.options.TitleBar == TitleBarContent {
-		margins[2] = n.titleBarMetric(4) + n.titleBarBorder() + n.titleBarOffset()
+		margins[2] = n.titleBarMetric(4) + border + offset
 	}
-	hr, _, _ := dwmapi.NewProc("DwmExtendFrameIntoClientArea").Call(n.hwnd, uintptr(unsafe.Pointer(&margins)))
+	hr, _, _ := procDwmExtendFrameIntoClientArea.Call(n.hwnd, uintptr(unsafe.Pointer(&margins)))
 	return hresult(hr)
 }

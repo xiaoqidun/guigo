@@ -27,15 +27,20 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-// requestBodyChunkSize 定义单次在STA线程读取原生请求流的块尺寸，减少跨线程切换频次
-const requestBodyChunkSize = 1 << 20
+// Windows资源请求流块尺寸、STA内联小请求体上限与同步纯内存流上限
+const (
+	requestBodyChunkSize   = 1 << 20
+	windowsMemStreamLimit  = 256 << 10
+	inlineRequestBodyLimit = 256 << 10
+)
 
-// requestCopyPool 复用requestBody.WriteTo与小流直出使用的1MiB拷贝缓冲，宽字符头名供同步快路径零分配查询
+// 池化拷贝缓冲、响应头编码缓冲、预缓存状态文本与协议头UTF16名称表
 var (
 	requestCopyPool = sync.Pool{
 		New: func() any {
@@ -43,8 +48,30 @@ var (
 			return &b
 		},
 	}
+	smallBodyPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, inlineRequestBodyLimit)
+			return &b
+		},
+	}
+	headerBufPool = sync.Pool{
+		New: func() any {
+			b := &bytes.Buffer{}
+			b.Grow(512)
+			return b
+		},
+	}
+	wideEmpty             = wide("")
+	wideStatusTexts       [600]*uint16
 	wideHeaderRange       = wide("Range")
 	wideHeaderIfNoneMatch = wide("If-None-Match")
+	wideHeaderToken       = wide("X-Guigo-Token")
+	wideHeaderID          = wide("X-Guigo-Id")
+	wideHeaderName        = wide("X-Guigo-Name")
+	wideHeaderRaw         = wide("X-Guigo-Raw")
+	wideHeaderFormat      = wide("X-Guigo-Format")
+	wideHeaderLength      = wide("X-Guigo-Length")
+	wideHeaderContentType = wide("Content-Type")
 )
 
 // resourceRequest 保存异步资源请求、所属线程请求流及单请求取消状态
@@ -55,12 +82,22 @@ type resourceRequest struct {
 	delivered bool
 }
 
-// requestBody 按块在窗口线程读取请求内容
+// requestBody 按块在窗口线程读取请求内容，closed避免重复投递关闭释放
 type requestBody struct {
 	mu     sync.Mutex
+	closed atomic.Bool
 	window *nativeWindow
 	ctx    context.Context
 	object *comObject
+}
+
+// pooledReader 使用1MiB池化缓冲批量预读大请求体，减少小片段多次切STA
+type pooledReader struct {
+	r      io.Reader
+	bufPtr *[]byte
+	buf    []byte
+	pos    int
+	end    int
 }
 
 // memoryResource 提供内存响应的寻址和关闭操作
@@ -83,6 +120,51 @@ type resourceWriter struct {
 	direct     io.ReadSeekCloser
 	directSize int64
 	err        error
+}
+
+// init 预缓存标准HTTP状态码对应的UTF16只读文本指针表
+func init() {
+	for code := 200; code < len(wideStatusTexts); code++ {
+		if text := http.StatusText(code); text != "" {
+			wideStatusTexts[code] = wide(text)
+		}
+	}
+}
+
+// wideStatusText 查表返回状态码对应的预缓存UTF16文本指针
+// 入参: status 已规范化状态码
+// 返回: *uint16 UTF16状态文本指针
+func wideStatusText(status int) *uint16 {
+	if status >= 0 && status < len(wideStatusTexts) && wideStatusTexts[status] != nil {
+		return wideStatusTexts[status]
+	}
+	return wideEmpty
+}
+
+// acquireHeaderBuf 从缓冲池取得已复位的响应头拼接缓冲
+// 返回: *bytes.Buffer 字节缓冲
+func acquireHeaderBuf() *bytes.Buffer {
+	b := headerBufPool.Get().(*bytes.Buffer)
+	b.Reset()
+	return b
+}
+
+// releaseHeaderBuf 归还不超容量上限的响应头拼接缓冲
+// 入参: b 字节缓冲
+func releaseHeaderBuf(b *bytes.Buffer) {
+	if b == nil || b.Cap() > 64<<10 {
+		return
+	}
+	b.Reset()
+	headerBufPool.Put(b)
+}
+
+// acquirePooledReader 包装大请求流以复用1MiB读缓冲减少跨线程往返
+// 入参: r 底层请求流
+// 返回: *pooledReader 池化预读包装器
+func acquirePooledReader(r io.Reader) *pooledReader {
+	bufPtr := requestCopyPool.Get().(*[]byte)
+	return &pooledReader{r: r, bufPtr: bufPtr, buf: *bufPtr}
 }
 
 // normalizeHTTPStatus 规范化HTTP响应状态码
@@ -127,6 +209,138 @@ func comRequestHeader(headers *comObject, name *uint16) string {
 	}
 	defer procCoTaskMemFree.Call(uintptr(unsafe.Pointer(p)))
 	return windows.UTF16PtrToString(p)
+}
+
+// writeResourceHeaders 将Resource的Header与扁平头直接序列化至目标缓冲，免分配http.Header映射
+// 入参: dst 输出字节缓冲, res 响应资源, contentLength 待补齐长度，负值不补齐, omitLength 是否剔除Content-Length
+func writeResourceHeaders(dst *bytes.Buffer, res *Resource, contentLength int64, omitLength bool) {
+	hasCT, hasCC, hasETag, hasLength := false, false, false, false
+	for key, values := range res.Header {
+		if !validHeaderKey(key) {
+			continue
+		}
+		if strings.EqualFold(key, "Content-Length") {
+			if omitLength {
+				continue
+			}
+			hasLength = true
+		} else if strings.EqualFold(key, "Content-Type") {
+			hasCT = true
+		} else if strings.EqualFold(key, "Cache-Control") {
+			hasCC = true
+		} else if strings.EqualFold(key, "ETag") {
+			hasETag = true
+		}
+		for _, value := range values {
+			if validHeaderValue(value) {
+				dst.WriteString(key)
+				dst.WriteString(": ")
+				dst.WriteString(value)
+				dst.WriteString("\r\n")
+			}
+		}
+	}
+	if res.RawHeaders != "" {
+		iterateRawHeaders(res.RawHeaders, func(key, value string) {
+			if strings.EqualFold(key, "Content-Length") {
+				if omitLength {
+					return
+				}
+				hasLength = true
+			} else if strings.EqualFold(key, "Content-Type") {
+				hasCT = true
+			} else if strings.EqualFold(key, "Cache-Control") {
+				hasCC = true
+			} else if strings.EqualFold(key, "ETag") {
+				hasETag = true
+			}
+			dst.WriteString(key)
+			dst.WriteString(": ")
+			dst.WriteString(value)
+			dst.WriteString("\r\n")
+		})
+	}
+	if !hasCT && res.ContentType != "" && validHeaderValue(res.ContentType) {
+		dst.WriteString("Content-Type: ")
+		dst.WriteString(res.ContentType)
+		dst.WriteString("\r\n")
+	}
+	if !hasCC && res.CacheControl != "" && validHeaderValue(res.CacheControl) {
+		dst.WriteString("Cache-Control: ")
+		dst.WriteString(res.CacheControl)
+		dst.WriteString("\r\n")
+	}
+	if !hasETag && res.ETag != "" && validHeaderValue(res.ETag) {
+		dst.WriteString("ETag: ")
+		dst.WriteString(res.ETag)
+		dst.WriteString("\r\n")
+	}
+	if !omitLength && !hasLength && contentLength >= 0 {
+		var numBuf [24]byte
+		dst.WriteString("Content-Length: ")
+		dst.Write(strconv.AppendInt(numBuf[:0], contentLength, 10))
+		dst.WriteString("\r\n")
+	}
+}
+
+// formatResourceHeaders 序列化Resource响应头及扁平头为HTTP响应头文本
+// 入参: res 响应资源, contentLength 待补齐长度，负值不补齐, omitLength 是否剔除Content-Length
+// 返回: string HTTP响应头文本
+func formatResourceHeaders(res *Resource, contentLength int64, omitLength bool) string {
+	buf := acquireHeaderBuf()
+	writeResourceHeaders(buf, res, contentLength, omitLength)
+	text := buf.String()
+	releaseHeaderBuf(buf)
+	return text
+}
+
+// readInlineStream 在STA线程一次将不超过256KiB的原生请求流读入池化缓冲，读满即停不二次读EOF
+// 入参: content 原生IStream对象, size 已知流长度
+// 返回: *[]byte 池化缓冲指针, int 已读字节数, error 读取错误
+func readInlineStream(content *comObject, size int64) (*[]byte, int, error) {
+	if size <= 0 {
+		return nil, 0, nil
+	}
+	bufPtr := smallBodyPool.Get().(*[]byte)
+	buf := (*bufPtr)[:int(size)]
+	total := 0
+	sr := streamReader{object: content}
+	for total < len(buf) {
+		n, err := sr.Read(buf[total:])
+		total += n
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			smallBodyPool.Put(bufPtr)
+			return nil, 0, err
+		}
+	}
+	return bufPtr, total, nil
+}
+
+// createMemStreamParts 将总长不超过256KiB的多段只读切片构造为进程内纯内存IStream
+// 入参: parts 多段切片, total 总字节数, single 唯一非空分片
+// 返回: *comObject 原生IStream对象, error 创建错误
+func createMemStreamParts(parts [][]byte, total int64, single []byte) (*comObject, error) {
+	if total == 0 {
+		return createMemStream(nil)
+	}
+	if single != nil && int64(len(single)) == total {
+		return createMemStream(single)
+	}
+	bufPtr := smallBodyPool.Get().(*[]byte)
+	dst := (*bufPtr)[:int(total)]
+	off := 0
+	for _, part := range parts {
+		if len(part) == 0 {
+			continue
+		}
+		off += copy(dst[off:], part)
+	}
+	stream, err := createMemStream(dst)
+	smallBodyPool.Put(bufPtr)
+	return stream, err
 }
 
 // formatHeadersWithLength 序列化安全的HTTP响应头文本，并按需补齐或剔除Content-Length
@@ -207,13 +421,53 @@ func (r *requestBody) WriteTo(w io.Writer) (int64, error) {
 	return io.CopyBuffer(struct{ io.Writer }{w}, struct{ io.Reader }{r}, *bufPtr)
 }
 
-// Close 在窗口线程释放请求流
+// Close 在窗口线程释放请求流，已释放时直接返回避免冗余enqueue
 // 返回: error 关闭错误
 func (r *requestBody) Close() error {
+	if !r.closed.CompareAndSwap(false, true) {
+		return nil
+	}
 	return r.window.enqueue(func() {
 		release(r.object)
 		r.object = nil
 	})
+}
+
+// Read 优先从池化缓冲返回已预读字节，大块读取直接直通底层流
+// 入参: p 输出缓冲区
+// 返回: int 读取字节数, error 读取错误
+func (p *pooledReader) Read(dst []byte) (int, error) {
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	if p.pos < p.end {
+		n := copy(dst, p.buf[p.pos:p.end])
+		p.pos += n
+		return n, nil
+	}
+	if len(dst) >= len(p.buf) {
+		return p.r.Read(dst)
+	}
+	n, err := p.r.Read(p.buf)
+	if n > 0 {
+		copied := copy(dst, p.buf[:n])
+		p.pos = copied
+		p.end = n
+		if copied == n {
+			return copied, err
+		}
+		return copied, nil
+	}
+	return 0, err
+}
+
+// release 将池化预读缓冲归还对象池
+func (p *pooledReader) release() {
+	if p.bufPtr != nil {
+		requestCopyPool.Put(p.bufPtr)
+		p.bufPtr = nil
+		p.buf = nil
+	}
 }
 
 // Read 读取原生流并传播HRESULT
@@ -326,49 +580,55 @@ func (w *resourceWriter) Write(b []byte) (int, error) {
 	return n, err
 }
 
-// callResource 校验凭据后执行二进制调用或callRaw原始直出调用并直接返回纯内存响应
-// 入参: calls 页面调用队列, r 资源请求
+// callResourceMeta 校验凭据后按协议元信息执行调用，复用池化缓冲零复制构造Resource
+// 入参: calls 页面调用队列, meta 调用协议元信息, inlineBytes 已内联请求体字节, body 流式请求体, hasBody 是否携带请求体
 // 返回: *Resource 调用响应, error 请求错误
-func (n *nativeWindow) callResource(calls *callQueue, r *http.Request) (*Resource, error) {
-	if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Guigo-Token")), []byte(n.bridgeToken)) != 1 {
+func (n *nativeWindow) callResourceMeta(calls *callQueue, meta callRequestMeta, inlineBytes []byte, body io.Reader, hasBody bool) (*Resource, error) {
+	if subtle.ConstantTimeCompare([]byte(meta.token), []byte(n.bridgeToken)) != 1 {
 		return &Resource{StatusCode: 403, Bytes: []byte{}}, nil
 	}
-	if r.Method != http.MethodPost {
+	if meta.method != http.MethodPost {
 		return &Resource{StatusCode: http.StatusMethodNotAllowed, Bytes: []byte{}}, nil
 	}
 	if calls == nil {
 		return &Resource{StatusCode: http.StatusGone, Bytes: []byte{}}, nil
 	}
-	call, size, jsonBody, rawMode, status, replyErr := resolveCallRequest(calls, r)
+	call, size, jsonBody, rawMode, status, replyErr := resolveCallMeta(calls, meta, hasBody)
 	if replyErr != nil {
-		data, _ := marshalReply(*replyErr)
+		jb, data, _ := marshalReplyBuffer(*replyErr)
 		if rawMode {
 			return &Resource{
-				StatusCode: http.StatusInternalServerError,
-				Header:     http.Header{"Content-Type": {"application/json"}, "Cache-Control": {"no-store"}, "X-Guigo-Error": {"1"}},
-				Bytes:      data,
+				StatusCode:   http.StatusInternalServerError,
+				ContentType:  "application/json",
+				CacheControl: "no-store",
+				RawHeaders:   "X-Guigo-Error: 1\r\n",
+				Bytes:        data,
+				onDone:       func() { releaseJSONBuffer(jb) },
 			}, nil
 		}
-		return &Resource{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}, "Cache-Control": {"no-store"}}, Bytes: data}, nil
+		return &Resource{
+			StatusCode:   http.StatusOK,
+			ContentType:  "application/json",
+			CacheControl: "no-store",
+			Bytes:        data,
+			onDone:       func() { releaseJSONBuffer(jb) },
+		}, nil
 	}
 	if status != 0 {
 		return &Resource{StatusCode: status, Bytes: []byte{}}, nil
 	}
-	if body, ok := r.Body.(*requestBody); ok {
-		body.ctx = call.ctx
+	if rb, ok := body.(*requestBody); ok {
+		rb.ctx = call.ctx
+	} else if pr, ok := body.(*pooledReader); ok {
+		if rb, ok := pr.r.(*requestBody); ok {
+			rb.ctx = call.ctx
+		}
 	}
-	outcome := calls.runCall(call, n.options.Bindings, r.Body, size, jsonBody, rawMode)
+	outcome := calls.runCallData(call, n.options.Bindings, body, inlineBytes, size, jsonBody, rawMode)
 	if rawMode {
-		code, headers, data, discardOnFinish, discardOnFail := buildCallRawResponse(outcome)
-		return &Resource{
-			StatusCode: code,
-			Header:     headers,
-			Bytes:      data,
-			onDone:     discardOnFinish,
-			onFail:     discardOnFail,
-		}, nil
+		return buildCallRawResource(outcome), nil
 	}
-	data, ok := marshalReply(outcome.reply)
+	jb, data, ok := marshalReplyBuffer(outcome.reply)
 	var onFail func()
 	if outcome.reply.NeedAck {
 		if !ok {
@@ -378,14 +638,23 @@ func (n *nativeWindow) callResource(calls *callQueue, r *http.Request) (*Resourc
 		}
 	}
 	return &Resource{
-		StatusCode: 200,
-		Header:     http.Header{"Content-Type": {"application/json"}, "Cache-Control": {"no-store"}},
-		Bytes:      data,
-		onFail:     onFail,
+		StatusCode:   http.StatusOK,
+		ContentType:  "application/json",
+		CacheControl: "no-store",
+		Bytes:        data,
+		onDone:       func() { releaseJSONBuffer(jb) },
+		onFail:       onFail,
 	}, nil
 }
 
-// tryRespondFast 在STA线程同步完成纯内存或无体资源响应，跳过Deferral与Goroutine调度
+// callResource 校验凭据后执行二进制调用或callRaw原始直出调用并直接返回纯内存响应
+// 入参: calls 页面调用队列, r 资源请求
+// 返回: *Resource 调用响应, error 请求错误
+func (n *nativeWindow) callResource(calls *callQueue, r *http.Request) (*Resource, error) {
+	return n.callResourceMeta(calls, callMetaFromRequest(r), nil, r.Body, r.Body != nil)
+}
+
+// tryRespondFast 在STA线程同步完成不超过256KiB的纯内存、多段或无体资源响应，跳过Deferral与Goroutine调度
 // 入参: args 请求参数, method 请求方法, res 同步命中资源
 // 返回: bool 是否已同步完成响应
 func (n *nativeWindow) tryRespondFast(args *comObject, method string, res *Resource) bool {
@@ -398,23 +667,33 @@ func (n *nativeWindow) tryRespondFast(args *comObject, method string, res *Resou
 		if res.Body != nil {
 			_ = res.Body.Close()
 		}
-		headerText := formatHeadersWithLength(res.Header, -1, true)
-		if !n.setResponse(args, nil, status, headerText) {
+		hdrBuf := acquireHeaderBuf()
+		writeResourceHeaders(hdrBuf, res, -1, true)
+		hdrWide := acquireWideBytes(hdrBuf.Bytes())
+		releaseHeaderBuf(hdrBuf)
+		ok := n.setResponseWide(args, nil, status, hdrWide)
+		releaseWideBuffer(hdrWide)
+		if !ok {
 			invokeDiscard(res.onFail)
 		}
 		invokeDiscard(res.onDone)
 		return true
 	}
 	if res.Bytes != nil {
-		if len(res.Bytes) > maxMemStreamSize {
+		if len(res.Bytes) > windowsMemStreamLimit {
 			return false
 		}
 		if res.Body != nil {
 			_ = res.Body.Close()
 		}
-		headerText := formatHeadersWithLength(res.Header, int64(len(res.Bytes)), false)
+		hdrBuf := acquireHeaderBuf()
+		writeResourceHeaders(hdrBuf, res, int64(len(res.Bytes)), false)
+		hdrWide := acquireWideBytes(hdrBuf.Bytes())
+		releaseHeaderBuf(hdrBuf)
 		if method == http.MethodHead {
-			if !n.setResponse(args, nil, status, headerText) {
+			ok := n.setResponseWide(args, nil, status, hdrWide)
+			releaseWideBuffer(hdrWide)
+			if !ok {
 				invokeDiscard(res.onFail)
 			}
 			invokeDiscard(res.onDone)
@@ -423,13 +702,54 @@ func (n *nativeWindow) tryRespondFast(args *comObject, method string, res *Resou
 		stream, err := createMemStream(res.Bytes)
 		invokeDiscard(res.onDone)
 		if err != nil {
+			releaseWideBuffer(hdrWide)
 			invokeDiscard(res.onFail)
 			n.reportError(err)
 			n.setResponse(args, nil, 500, "")
 			return true
 		}
 		defer release(stream)
-		if !n.setResponse(args, stream, status, headerText) {
+		ok := n.setResponseWide(args, stream, status, hdrWide)
+		releaseWideBuffer(hdrWide)
+		if !ok {
+			invokeDiscard(res.onFail)
+		}
+		return true
+	}
+	if res.Parts != nil {
+		total, _, single := resourcePartsInfo(res.Parts)
+		if total > windowsMemStreamLimit {
+			return false
+		}
+		if res.Body != nil {
+			_ = res.Body.Close()
+		}
+		hdrBuf := acquireHeaderBuf()
+		writeResourceHeaders(hdrBuf, res, total, false)
+		hdrWide := acquireWideBytes(hdrBuf.Bytes())
+		releaseHeaderBuf(hdrBuf)
+		if method == http.MethodHead {
+			ok := n.setResponseWide(args, nil, status, hdrWide)
+			releaseWideBuffer(hdrWide)
+			if !ok {
+				invokeDiscard(res.onFail)
+			}
+			invokeDiscard(res.onDone)
+			return true
+		}
+		stream, err := createMemStreamParts(res.Parts, total, single)
+		invokeDiscard(res.onDone)
+		if err != nil {
+			releaseWideBuffer(hdrWide)
+			invokeDiscard(res.onFail)
+			n.reportError(err)
+			n.setResponse(args, nil, 500, "")
+			return true
+		}
+		defer release(stream)
+		ok := n.setResponseWide(args, stream, status, hdrWide)
+		releaseWideBuffer(hdrWide)
+		if !ok {
 			invokeDiscard(res.onFail)
 		}
 		return true
@@ -444,10 +764,17 @@ func (n *nativeWindow) tryRespondFast(args *comObject, method string, res *Resou
 	return false
 }
 
-// deliverResource 异步交付Resource对象，优先走SHCreateMemStream纯内存快路径
+// deliverResource 异步交付Resource对象，小体走SHCreateMemStream，大Bytes与多段Parts走零拷贝只读IStream
 // 入参: args 请求参数, req HTTP请求, reqCancel 请求取消函数, resource 响应资源
 // 返回: bool 取消函数所有权是否已转交responseSpool
 func (n *nativeWindow) deliverResource(args *comObject, req *http.Request, reqCancel context.CancelFunc, resource *Resource) bool {
+	return n.deliverResourceMethod(args, req.Method, req.Context(), reqCancel, resource)
+}
+
+// deliverResourceMethod 按请求方法与上下文异步交付Resource，大Bytes与多段Parts零拷贝直出
+// 入参: args 请求参数, method HTTP方法, reqCtx 请求上下文, reqCancel 请求取消函数, resource 响应资源
+// 返回: bool 取消函数所有权是否已转交responseSpool
+func (n *nativeWindow) deliverResourceMethod(args *comObject, method string, reqCtx context.Context, reqCancel context.CancelFunc, resource *Resource) bool {
 	rawStatus := resource.StatusCode
 	if rawStatus == 0 {
 		rawStatus = http.StatusOK
@@ -457,7 +784,7 @@ func (n *nativeWindow) deliverResource(args *comObject, req *http.Request, reqCa
 		if resource.Body != nil {
 			_ = resource.Body.Close()
 		}
-		headerText := formatHeadersWithLength(resource.Header, -1, true)
+		headerText := formatResourceHeaders(resource, -1, true)
 		invokeDiscard(resource.onDone)
 		n.deliverNativeStream(args, nil, status, headerText, resource.onFail)
 		return false
@@ -466,18 +793,18 @@ func (n *nativeWindow) deliverResource(args *comObject, req *http.Request, reqCa
 		if resource.Body != nil {
 			_ = resource.Body.Close()
 		}
-		headerText := formatHeadersWithLength(resource.Header, int64(len(resource.Bytes)), false)
-		if req.Method == http.MethodHead {
+		headerText := formatResourceHeaders(resource, int64(len(resource.Bytes)), false)
+		if method == http.MethodHead {
 			invokeDiscard(resource.onDone)
 			n.deliverNativeStream(args, nil, status, headerText, resource.onFail)
 			return false
 		}
-		if len(resource.Bytes) <= maxMemStreamSize {
+		if len(resource.Bytes) <= windowsMemStreamLimit {
 			stream, err := createMemStream(resource.Bytes)
 			invokeDiscard(resource.onDone)
 			if err != nil {
 				invokeDiscard(resource.onFail)
-				if req.Context().Err() == nil {
+				if reqCtx.Err() == nil {
 					n.reportError(err)
 				}
 				_ = n.enqueue(func() {
@@ -489,13 +816,40 @@ func (n *nativeWindow) deliverResource(args *comObject, req *http.Request, reqCa
 			n.deliverNativeStream(args, stream, status, headerText, resource.onFail)
 			return false
 		}
-		var body io.ReadSeekCloser
-		if resource.onDone != nil {
-			body = &discardReadSeekCloser{Reader: bytes.NewReader(resource.Bytes), discard: resource.onDone}
-		} else {
-			body = &memoryResource{bytes.NewReader(resource.Bytes)}
+		direct := &responseSpool{memory: resource.Bytes, size: int64(len(resource.Bytes)), immutable: true, complete: true, refs: 1, cancel: reqCancel, pool: n.app.mta, onDone: resource.onDone}
+		defer direct.drop()
+		n.deliverWithFail(args, direct, status, headerText, resource.onFail)
+		return true
+	}
+	if resource.Parts != nil {
+		if resource.Body != nil {
+			_ = resource.Body.Close()
 		}
-		direct := &responseSpool{file: body, size: int64(len(resource.Bytes)), complete: true, refs: 1, cancel: reqCancel, pool: n.app.mta}
+		total, _, single := resourcePartsInfo(resource.Parts)
+		headerText := formatResourceHeaders(resource, total, false)
+		if method == http.MethodHead {
+			invokeDiscard(resource.onDone)
+			n.deliverNativeStream(args, nil, status, headerText, resource.onFail)
+			return false
+		}
+		if total <= windowsMemStreamLimit {
+			stream, err := createMemStreamParts(resource.Parts, total, single)
+			invokeDiscard(resource.onDone)
+			if err != nil {
+				invokeDiscard(resource.onFail)
+				if reqCtx.Err() == nil {
+					n.reportError(err)
+				}
+				_ = n.enqueue(func() {
+					n.respond(args, nil, 500, "")
+					n.finishResource(args)
+				})
+				return false
+			}
+			n.deliverNativeStream(args, stream, status, headerText, resource.onFail)
+			return false
+		}
+		direct := &responseSpool{parts: resource.Parts, size: total, immutable: true, complete: true, refs: 1, cancel: reqCancel, pool: n.app.mta, onDone: resource.onDone}
 		defer direct.drop()
 		n.deliverWithFail(args, direct, status, headerText, resource.onFail)
 		return true
@@ -503,7 +857,7 @@ func (n *nativeWindow) deliverResource(args *comObject, req *http.Request, reqCa
 	if resource.Body == nil {
 		invokeDiscard(resource.onDone)
 		invokeDiscard(resource.onFail)
-		if req.Context().Err() == nil {
+		if reqCtx.Err() == nil {
 			n.reportError(errors.New("missing resource body"))
 		}
 		_ = n.enqueue(func() {
@@ -517,7 +871,7 @@ func (n *nativeWindow) deliverResource(args *comObject, req *http.Request, reqCa
 		_ = resource.Body.Close()
 		invokeDiscard(resource.onDone)
 		invokeDiscard(resource.onFail)
-		if req.Context().Err() == nil {
+		if reqCtx.Err() == nil {
 			if e != nil {
 				n.reportError(e)
 			} else {
@@ -530,20 +884,168 @@ func (n *nativeWindow) deliverResource(args *comObject, req *http.Request, reqCa
 		})
 		return false
 	}
-	headerText := formatHeadersWithLength(resource.Header, size, false)
-	if req.Method == http.MethodHead {
+	headerText := formatResourceHeaders(resource, size, false)
+	if method == http.MethodHead {
 		_ = resource.Body.Close()
 		invokeDiscard(resource.onDone)
 		n.deliverNativeStream(args, nil, status, headerText, resource.onFail)
 		return false
 	}
-	direct := &responseSpool{file: resource.Body, size: size, complete: true, refs: 1, cancel: reqCancel, pool: n.app.mta}
+	direct := &responseSpool{file: resource.Body, size: size, immutable: true, complete: true, refs: 1, cancel: reqCancel, pool: n.app.mta, onDone: resource.onDone}
 	defer direct.drop()
 	n.deliverWithFail(args, direct, status, headerText, resource.onFail)
 	return true
 }
 
-// resource 拦截请求，优先执行同源校验与FastResourceHandler同步快路径，未命中时移交后台Goroutine
+// resourceCallFast 在STA快速直查/__guigo/call协议头并在小请求体时一次内联读入池化缓冲，跳过http.Request与Header迭代器
+// 入参: args 请求参数, request WebView2请求对象, method HTTP方法, queryID 查询参数id
+func (n *nativeWindow) resourceCallFast(args, request *comObject, method, queryID string) {
+	var rawHeaders *comObject
+	var token string
+	if hresult(com1(request, 9, uintptr(unsafe.Pointer(&rawHeaders)))) == nil && rawHeaders != nil {
+		defer release(rawHeaders)
+		token = comRequestHeader(rawHeaders, wideHeaderToken)
+	}
+	if subtle.ConstantTimeCompare([]byte(token), []byte(n.bridgeToken)) != 1 {
+		n.setResponse(args, nil, 403, "")
+		return
+	}
+	if method != http.MethodPost {
+		n.setResponse(args, nil, http.StatusMethodNotAllowed, "")
+		return
+	}
+	calls := n.calls
+	if calls == nil {
+		n.setResponse(args, nil, http.StatusGone, "")
+		return
+	}
+	meta := callRequestMeta{
+		method:        method,
+		token:         token,
+		queryID:       queryID,
+		contentLength: -1,
+	}
+	if rawHeaders != nil {
+		meta.id = comRequestHeader(rawHeaders, wideHeaderID)
+		meta.rawName = comRequestHeader(rawHeaders, wideHeaderName)
+		meta.rawMode = comRequestHeader(rawHeaders, wideHeaderRaw) == "1"
+		meta.format = comRequestHeader(rawHeaders, wideHeaderFormat)
+		meta.rawLength = comRequestHeader(rawHeaders, wideHeaderLength)
+		meta.contentType = comRequestHeader(rawHeaders, wideHeaderContentType)
+	}
+	var content *comObject
+	if err := hresult(com1(request, 7, uintptr(unsafe.Pointer(&content)))); err != nil {
+		n.reportError(err)
+		n.setResponse(args, nil, 500, "")
+		return
+	}
+	defer release(content)
+	parentContext := n.pageCtx
+	if parentContext == nil {
+		parentContext = n.ctx
+	}
+	reqCtx, reqCancel := context.WithCancel(parentContext)
+	var inlineBufPtr *[]byte
+	var inlineBytes []byte
+	var body *requestBody
+	hasBody := content != nil
+	if content != nil {
+		var stat streamStat
+		if hresult(com2(content, 12, uintptr(unsafe.Pointer(&stat)), 1)) == nil && int64(stat.Size) >= 0 {
+			meta.contentLength = int64(stat.Size)
+		}
+		if meta.contentLength >= 0 && meta.contentLength <= inlineRequestBodyLimit {
+			bufPtr, count, readErr := readInlineStream(content, meta.contentLength)
+			if readErr != nil {
+				reqCancel()
+				n.reportError(readErr)
+				n.setResponse(args, nil, 500, "")
+				return
+			}
+			inlineBufPtr = bufPtr
+			if count > 0 {
+				inlineBytes = (*bufPtr)[:count]
+			} else {
+				inlineBytes = []byte{}
+			}
+		} else {
+			body = &requestBody{window: n, ctx: reqCtx, object: content}
+		}
+	}
+	var deferral *comObject
+	if err := hresult(com1(args, 6, uintptr(unsafe.Pointer(&deferral)))); err != nil {
+		if inlineBufPtr != nil {
+			smallBodyPool.Put(inlineBufPtr)
+		}
+		reqCancel()
+		n.reportError(err)
+		n.setResponse(args, nil, 500, "")
+		return
+	}
+	com0(args, 1)
+	if n.resources == nil {
+		n.resources = make(map[*comObject]resourceRequest)
+	}
+	if body != nil {
+		com0(content, 1)
+	}
+	n.resources[args] = resourceRequest{deferral: deferral, body: body, cancel: reqCancel}
+	go func() {
+		cancelTransferred := false
+		defer func() {
+			if !cancelTransferred {
+				reqCancel()
+			}
+		}()
+		if inlineBufPtr != nil {
+			defer smallBodyPool.Put(inlineBufPtr)
+		}
+		var reader io.Reader
+		if body != nil {
+			pr := acquirePooledReader(body)
+			defer pr.release()
+			defer body.Close()
+			reader = pr
+		}
+		var resource *Resource
+		var handlerErr error
+		func() {
+			defer func() {
+				if v := recover(); v != nil {
+					handlerErr = fmt.Errorf("resource handler panic: %v", v)
+				}
+			}()
+			resource, handlerErr = n.callResourceMeta(calls, meta, inlineBytes, reader, hasBody)
+		}()
+		if handlerErr != nil {
+			if resource != nil {
+				if resource.Body != nil {
+					_ = resource.Body.Close()
+				}
+				invokeDiscard(resource.onDone)
+				invokeDiscard(resource.onFail)
+			}
+			if reqCtx.Err() == nil {
+				n.reportError(handlerErr)
+			}
+			_ = n.enqueue(func() {
+				n.respond(args, nil, 500, "")
+				n.finishResource(args)
+			})
+			return
+		}
+		if resource != nil {
+			cancelTransferred = n.deliverResourceMethod(args, method, reqCtx, reqCancel, resource)
+			return
+		}
+		_ = n.enqueue(func() {
+			n.respond(args, nil, 500, "")
+			n.finishResource(args)
+		})
+	}()
+}
+
+// resource 拦截请求，优先执行同源校验、/__guigo/call快速分支与FastResourceHandler同步快路径，未命中时移交后台Goroutine
 // 入参: args 资源请求参数
 func (n *nativeWindow) resource(args *comObject) {
 	var request *comObject
@@ -567,6 +1069,10 @@ func (n *nativeWindow) resource(args *comObject) {
 	}
 	if !localURL(uri) {
 		n.setResponse(args, nil, 403, "")
+		return
+	}
+	if isCall, queryID := isCallLocalURL(parsedResourceOrigin, uri); isCall {
+		n.resourceCallFast(args, request, method, queryID)
 		return
 	}
 	var preloaded *Resource
@@ -669,12 +1175,12 @@ func (n *nativeWindow) resource(args *comObject) {
 		n.setResponse(args, nil, 500, "")
 		return
 	}
-	com(args, 1)
+	com0(args, 1)
 	if n.resources == nil {
 		n.resources = make(map[*comObject]resourceRequest)
 	}
 	if content != nil {
-		com(content, 1)
+		com0(content, 1)
 	}
 	n.resources[args] = resourceRequest{deferral: deferral, body: body, cancel: reqCancel}
 	go func() {
@@ -811,7 +1317,7 @@ func (n *nativeWindow) resource(args *comObject) {
 				})
 				return
 			}
-			direct := &responseSpool{file: w.direct, size: w.directSize, complete: true, refs: 1, cancel: reqCancel, pool: n.app.mta}
+			direct := &responseSpool{file: w.direct, size: w.directSize, immutable: true, complete: true, refs: 1, cancel: reqCancel, pool: n.app.mta}
 			cancelTransferred = true
 			defer direct.drop()
 			n.deliverWithFail(args, direct, w.status, headerText, nil)
@@ -829,7 +1335,7 @@ func (n *nativeWindow) resource(args *comObject) {
 				n.deliverNativeStream(args, stream, w.status, headerText, nil)
 				return
 			}
-			empty := &responseSpool{complete: true, refs: 1, cancel: reqCancel, pool: n.app.mta}
+			empty := &responseSpool{immutable: true, complete: true, refs: 1, cancel: reqCancel, pool: n.app.mta}
 			cancelTransferred = true
 			defer empty.drop()
 			n.deliverWithFail(args, empty, w.status, headerText, nil)
@@ -918,39 +1424,59 @@ func (n *nativeWindow) finishResource(args *comObject) {
 			request.cancel()
 		}
 		if request.body != nil {
+			request.body.closed.Store(true)
 			release(request.body.object)
 			request.body.object = nil
 		}
-		com(request.deferral, 3)
+		com0(request.deferral, 3)
 		release(request.deferral)
 		release(args)
 	}
 }
 
-// setResponse 为单次WebView2资源请求写入原生响应
-// 入参: args 请求参数, stream 响应流, status 状态码, headers 响应头文本
+// setResponseWide 使用预缓存状态文本与已编码UTF16响应头缓冲写入单次WebView2资源响应
+// 入参: args 请求参数, stream 响应流, status 状态码, headers 池化UTF16响应头缓冲
 // 返回: bool 是否成功交付原生响应
-func (n *nativeWindow) setResponse(args, stream *comObject, status int, headers string) bool {
+func (n *nativeWindow) setResponseWide(args, stream *comObject, status int, headers *wideBuffer) bool {
 	env := n.env()
 	if env == nil {
 		return false
 	}
 	status = normalizeHTTPStatus(status)
+	hdrPtr := wideEmpty
+	if headers != nil && len(headers.data) > 0 {
+		hdrPtr = &headers.data[0]
+	}
 	var response *comObject
-	if err := hresult(com(env, 4, uintptr(unsafe.Pointer(stream)), uintptr(status), uintptr(unsafe.Pointer(wide(http.StatusText(status)))), uintptr(unsafe.Pointer(wide(headers))), uintptr(unsafe.Pointer(&response)))); err != nil {
+	hr := com5(env, 4, uintptr(unsafe.Pointer(stream)), uintptr(status), uintptr(unsafe.Pointer(wideStatusText(status))), uintptr(unsafe.Pointer(hdrPtr)), uintptr(unsafe.Pointer(&response)))
+	runtime.KeepAlive(headers)
+	if err := hresult(hr); err != nil {
 		if n.ctx.Err() == nil {
 			n.reportError(err)
 		}
 		return false
 	}
 	defer release(response)
-	if err := hresult(com(args, 5, uintptr(unsafe.Pointer(response)))); err != nil {
+	if err := hresult(com1(args, 5, uintptr(unsafe.Pointer(response)))); err != nil {
 		if n.ctx.Err() == nil {
 			n.reportError(err)
 		}
 		return false
 	}
 	return true
+}
+
+// setResponse 为单次WebView2资源请求写入原生响应，使用预缓存状态文本与池化UTF16头缓冲
+// 入参: args 请求参数, stream 响应流, status 状态码, headers 响应头文本
+// 返回: bool 是否成功交付原生响应
+func (n *nativeWindow) setResponse(args, stream *comObject, status int, headers string) bool {
+	if headers == "" {
+		return n.setResponseWide(args, stream, status, nil)
+	}
+	hdrBuf := acquireWideString(headers)
+	ok := n.setResponseWide(args, stream, status, hdrBuf)
+	releaseWideBuffer(hdrBuf)
+	return ok
 }
 
 // respond 创建WebView2资源响应
