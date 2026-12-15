@@ -182,174 +182,6 @@ func newMTAPool(maxWorkers int) *mtaPool {
 	}
 }
 
-// startWorker 启动单个锁定MTA的OS工作线程，遇到被污染的STA线程时销毁重试
-// 返回: chan mtaTask 工作线程任务队列, error 初始化错误
-func (p *mtaPool) startWorker() (chan mtaTask, error) {
-	var lastErr error
-	for range 8 {
-		ready := make(chan uintptr, 1)
-		queue := make(chan mtaTask, mtaWorkerQueueSize)
-		p.wg.Add(1)
-		go func() {
-			runtime.LockOSThread()
-			hr, _, _ := procCoInitializeEx.Call(0, 0)
-			if hresult(hr) != nil {
-				p.wg.Done()
-				ready <- hr
-				return
-			}
-			ready <- hr
-			defer func() {
-				procCoUninitialize.Call()
-				runtime.UnlockOSThread()
-				p.wg.Done()
-			}()
-			p.workerLoop(queue)
-		}()
-		hr := <-ready
-		err := hresult(hr)
-		if err == nil {
-			return queue, nil
-		}
-		lastErr = err
-		if uint32(hr) != 0x80010106 {
-			break
-		}
-	}
-	return nil, lastErr
-}
-
-// ensureReady 首次使用时初始化分片MTA工作线程池
-// 返回: error 全部工作线程初始化失败时返回错误
-func (p *mtaPool) ensureReady() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed {
-		return ErrClosed
-	}
-	if p.ready.Load() {
-		return nil
-	}
-	workers := make([]mtaWorker, 0, p.maxWorkers)
-	var lastErr error
-	for range p.maxWorkers {
-		queue, err := p.startWorker()
-		if err != nil {
-			lastErr = err
-			if len(workers) == 0 {
-				return lastErr
-			}
-			break
-		}
-		workers = append(workers, mtaWorker{tasks: queue})
-	}
-	p.sendMu.Lock()
-	p.workers = workers
-	p.ready.Store(true)
-	p.sendMu.Unlock()
-	return nil
-}
-
-// workerLoop 在锁定MTA线程上持续排空并处理专属分片队列中的全部任务
-// 入参: queue 工作线程独占任务队列
-func (p *mtaPool) workerLoop(queue chan mtaTask) {
-	for task := range queue {
-		p.exec(task)
-	}
-}
-
-// exec 在MTA线程执行单次任务并隔离异常
-// 入参: task 待执行任务
-func (p *mtaPool) exec(task mtaTask) {
-	var err error
-	func() {
-		defer func() {
-			if v := recover(); v != nil {
-				err = fmt.Errorf("MTA task panic: %v", v)
-			}
-		}()
-		if task.fn != nil {
-			err = task.fn()
-		} else {
-			hr, _, _ := procCoCreateFreeThreadedMarshaler.Call(task.ftmObj, uintptr(unsafe.Pointer(task.ftmOut)))
-			err = hresult(hr)
-		}
-	}()
-	task.done <- err
-}
-
-// submit 在状态锁保护下将任务投递到分片MTA工作线程，一旦入队必然等待执行完成
-// 入参: task 待执行任务
-// 返回: error 初始化或执行错误
-func (p *mtaPool) submit(task mtaTask) error {
-	for {
-		if p.closing.Load() {
-			return ErrClosed
-		}
-		if !p.ready.Load() {
-			if err := p.ensureReady(); err != nil {
-				return err
-			}
-		}
-		p.sendMu.RLock()
-		if p.closing.Load() {
-			p.sendMu.RUnlock()
-			return ErrClosed
-		}
-		workers := p.workers
-		stop := p.stop
-		if len(workers) == 0 {
-			p.sendMu.RUnlock()
-			continue
-		}
-		idx := p.next.Add(1) % uint64(len(workers))
-		queue := workers[idx].tasks
-		done := mtaDonePool.Get().(chan error)
-		task.done = done
-		select {
-		case queue <- task:
-			p.sendMu.RUnlock()
-			err := <-done
-			mtaDonePool.Put(done)
-			return err
-		case <-stop:
-			p.sendMu.RUnlock()
-			mtaDonePool.Put(done)
-			return ErrClosed
-		}
-	}
-}
-
-// createFTM 在MTA工作池以零闭包方式创建自由线程封送器
-// 入参: obj 外部COM对象指针, out 封送器输出地址
-// 返回: error 创建错误
-func (p *mtaPool) createFTM(obj uintptr, out **comObject) error {
-	return p.submit(mtaTask{ftmObj: obj, ftmOut: out})
-}
-
-// close 停止接收新任务，等待全部已入队任务完成并释放所有MTA工作线程
-func (p *mtaPool) close() {
-	p.mu.Lock()
-	already := p.closed
-	if !already {
-		p.closed = true
-		p.closing.Store(true)
-		close(p.stop)
-	}
-	p.mu.Unlock()
-	if !already {
-		p.sendMu.Lock()
-		workers := p.workers
-		p.workers = nil
-		p.ready.Store(false)
-		p.sendMu.Unlock()
-		for _, w := range workers {
-			close(w.tasks)
-		}
-	}
-	p.wg.Wait()
-}
-
 // newResponseSpool 创建内存优先并在超限时溢出到临时文件的响应存储
 // 入参: ctx 运行上下文, directory 临时目录, pool 所属MTA工作池
 // 返回: *responseSpool 响应存储
@@ -760,6 +592,174 @@ func streamRevert(self uintptr) uintptr {
 // 返回: uintptr HRESULT结果
 func streamRegion(self uintptr, offset, count uint64, kind uint32) uintptr {
 	return 0x80030001
+}
+
+// startWorker 启动单个锁定MTA的OS工作线程，遇到被污染的STA线程时销毁重试
+// 返回: chan mtaTask 工作线程任务队列, error 初始化错误
+func (p *mtaPool) startWorker() (chan mtaTask, error) {
+	var lastErr error
+	for range 8 {
+		ready := make(chan uintptr, 1)
+		queue := make(chan mtaTask, mtaWorkerQueueSize)
+		p.wg.Add(1)
+		go func() {
+			runtime.LockOSThread()
+			hr, _, _ := procCoInitializeEx.Call(0, 0)
+			if hresult(hr) != nil {
+				p.wg.Done()
+				ready <- hr
+				return
+			}
+			ready <- hr
+			defer func() {
+				procCoUninitialize.Call()
+				runtime.UnlockOSThread()
+				p.wg.Done()
+			}()
+			p.workerLoop(queue)
+		}()
+		hr := <-ready
+		err := hresult(hr)
+		if err == nil {
+			return queue, nil
+		}
+		lastErr = err
+		if uint32(hr) != 0x80010106 {
+			break
+		}
+	}
+	return nil, lastErr
+}
+
+// ensureReady 首次使用时初始化分片MTA工作线程池
+// 返回: error 全部工作线程初始化失败时返回错误
+func (p *mtaPool) ensureReady() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return ErrClosed
+	}
+	if p.ready.Load() {
+		return nil
+	}
+	workers := make([]mtaWorker, 0, p.maxWorkers)
+	var lastErr error
+	for range p.maxWorkers {
+		queue, err := p.startWorker()
+		if err != nil {
+			lastErr = err
+			if len(workers) == 0 {
+				return lastErr
+			}
+			break
+		}
+		workers = append(workers, mtaWorker{tasks: queue})
+	}
+	p.sendMu.Lock()
+	p.workers = workers
+	p.ready.Store(true)
+	p.sendMu.Unlock()
+	return nil
+}
+
+// workerLoop 在锁定MTA线程上持续排空并处理专属分片队列中的全部任务
+// 入参: queue 工作线程独占任务队列
+func (p *mtaPool) workerLoop(queue chan mtaTask) {
+	for task := range queue {
+		p.exec(task)
+	}
+}
+
+// exec 在MTA线程执行单次任务并隔离异常
+// 入参: task 待执行任务
+func (p *mtaPool) exec(task mtaTask) {
+	var err error
+	func() {
+		defer func() {
+			if v := recover(); v != nil {
+				err = fmt.Errorf("MTA task panic: %v", v)
+			}
+		}()
+		if task.fn != nil {
+			err = task.fn()
+		} else {
+			hr, _, _ := procCoCreateFreeThreadedMarshaler.Call(task.ftmObj, uintptr(unsafe.Pointer(task.ftmOut)))
+			err = hresult(hr)
+		}
+	}()
+	task.done <- err
+}
+
+// submit 在状态锁保护下将任务投递到分片MTA工作线程，一旦入队必然等待执行完成
+// 入参: task 待执行任务
+// 返回: error 初始化或执行错误
+func (p *mtaPool) submit(task mtaTask) error {
+	for {
+		if p.closing.Load() {
+			return ErrClosed
+		}
+		if !p.ready.Load() {
+			if err := p.ensureReady(); err != nil {
+				return err
+			}
+		}
+		p.sendMu.RLock()
+		if p.closing.Load() {
+			p.sendMu.RUnlock()
+			return ErrClosed
+		}
+		workers := p.workers
+		stop := p.stop
+		if len(workers) == 0 {
+			p.sendMu.RUnlock()
+			continue
+		}
+		idx := p.next.Add(1) % uint64(len(workers))
+		queue := workers[idx].tasks
+		done := mtaDonePool.Get().(chan error)
+		task.done = done
+		select {
+		case queue <- task:
+			p.sendMu.RUnlock()
+			err := <-done
+			mtaDonePool.Put(done)
+			return err
+		case <-stop:
+			p.sendMu.RUnlock()
+			mtaDonePool.Put(done)
+			return ErrClosed
+		}
+	}
+}
+
+// createFTM 在MTA工作池以零闭包方式创建自由线程封送器
+// 入参: obj 外部COM对象指针, out 封送器输出地址
+// 返回: error 创建错误
+func (p *mtaPool) createFTM(obj uintptr, out **comObject) error {
+	return p.submit(mtaTask{ftmObj: obj, ftmOut: out})
+}
+
+// close 停止接收新任务，等待全部已入队任务完成并释放所有MTA工作线程
+func (p *mtaPool) close() {
+	p.mu.Lock()
+	already := p.closed
+	if !already {
+		p.closed = true
+		p.closing.Store(true)
+		close(p.stop)
+	}
+	p.mu.Unlock()
+	if !already {
+		p.sendMu.Lock()
+		workers := p.workers
+		p.workers = nil
+		p.ready.Store(false)
+		p.sendMu.Unlock()
+		for _, w := range workers {
+			close(w.tasks)
+		}
+	}
+	p.wg.Wait()
 }
 
 // Close 关闭临时文件并回收已停用的空目录

@@ -29,24 +29,6 @@ import (
 	"github.com/ebitengine/purego"
 )
 
-// linuxStandardPaper 描述GTK支持的标准纸张名称与未旋转毫米尺寸
-type linuxStandardPaper struct {
-	name          string
-	width, height float64
-}
-
-// linuxPrintOperation 持有底层消费内容期间的打印对象与取消状态
-type linuxPrintOperation struct {
-	owner            *nativeWindow
-	token            *printToken
-	operation        uintptr
-	result           chan error
-	err              error
-	failed, finished uint64
-	started          bool
-	canceled         atomic.Bool
-}
-
 // 原生打印作业表、标准纸张规格表与GTK打印信号回调地址
 var (
 	linuxPrintOperations       sync.Map
@@ -67,6 +49,24 @@ var (
 		{name: "na_ledger", width: 279.4, height: 431.8},
 	}
 )
+
+// linuxStandardPaper 描述GTK支持的标准纸张名称与未旋转毫米尺寸
+type linuxStandardPaper struct {
+	name          string
+	width, height float64
+}
+
+// linuxPrintOperation 持有底层消费内容期间的打印对象与取消状态
+type linuxPrintOperation struct {
+	owner            *nativeWindow
+	token            *printToken
+	operation        uintptr
+	result           chan error
+	err              error
+	failed, finished uint64
+	started          bool
+	canceled         atomic.Bool
+}
 
 // linuxPrintFailed 保留底层错误，finished随后统一释放原生对象
 // 入参: operation 原生打印对象, failure 底层错误, _ 信号用户数据

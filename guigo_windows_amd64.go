@@ -260,81 +260,82 @@ type nativeApp struct {
 
 // nativeWindow 保存单个Windows窗口及WebView2运行状态
 type nativeWindow struct {
-	app                 *nativeApp
-	handle              *Window
-	options             WindowOptions
-	bridgeToken         string
-	ctx                 context.Context
-	cancel              context.CancelFunc
-	done                chan struct{}
-	hwnd                uintptr
-	contentWindow       uintptr
-	dragWindow          uintptr
-	dragRegions         []Rect
-	titleBarState       TitleBarInfo
-	titleBarDPI         uint32
-	titleBarEvents      chan TitleBarInfo
-	titleBarWG          sync.WaitGroup
-	titleBarReady       bool
-	titleBarPending     bool
-	titleBarLayout      bool
-	lastClientRect      rect
-	lastDPI             uint32
-	lastZoomed          bool
-	lastVisible         bool
-	titleBarCacheValid  bool
-	appliedClientRect   rect
-	appliedDPI          uint32
-	appliedZoomed       bool
-	appliedVisible      bool
-	titleBarApplied     bool
-	cachedTitleHeight   int32
-	cachedTitleBorder   int32
-	cachedTitleOffset   int32
-	cachedButtonsRect   rect
-	cachedButtonRects   [4]rect
-	cachedButtonsExact  bool
-	titleBarMu          sync.RWMutex
-	titleBarSnapshot    TitleBarInfo
-	titleBarSnapshotSet bool
-	dpi                 uint32
-	iconData            []byte
-	icons               [2]uintptr
-	envEntry            *windowsEnv
-	controller          *comObject
-	webview             *comObject
-	contextMenuView     *comObject
-	contextMenuToken    int64
-	titleMenuPending    atomic.Bool
-	printTrack          printTracker
-	callbacks           []*comCallback
-	eventTokens         []eventToken
-	generation          uint64
-	pageCtx             context.Context
-	pageCancel          context.CancelFunc
-	calls               *callQueue
-	events              eventQueue
-	resources           map[*comObject]resourceRequest
-	temporary           temporaryDirectory
-	initializing        bool
-	initialLoaded       bool
-	contentCommitted    bool
-	ready               bool
-	shown               bool
-	hidden              bool
-	closing             bool
-	closePending        bool
-	closeProbing        bool
-	closeProbeTimer     *time.Timer
-	closeRequested      bool
-	unresponsive        bool
-	processFailing      bool
-	closed              atomic.Bool
-	initState           atomic.Int32
-	initDone            chan error
-	initOnce            sync.Once
-	probeTimeout        time.Duration
-	probeResponsive     func(func(bool)) error
+	app                  *nativeApp
+	handle               *Window
+	options              WindowOptions
+	bridgeToken          string
+	ctx                  context.Context
+	cancel               context.CancelFunc
+	done                 chan struct{}
+	hwnd                 uintptr
+	contentWindow        uintptr
+	dragWindow           uintptr
+	dragRegions          []Rect
+	titleBarState        TitleBarInfo
+	titleBarDPI          uint32
+	titleBarEvents       chan TitleBarInfo
+	titleBarWG           sync.WaitGroup
+	titleBarReady        bool
+	titleBarPending      bool
+	titleBarLayout       bool
+	lastClientRect       rect
+	lastDPI              uint32
+	lastZoomed           bool
+	lastVisible          bool
+	titleBarCacheValid   bool
+	appliedClientRect    rect
+	appliedDPI           uint32
+	appliedZoomed        bool
+	appliedVisible       bool
+	titleBarApplied      bool
+	cachedTitleHeight    int32
+	cachedTitleBorder    int32
+	cachedTitleOffset    int32
+	cachedButtonsRect    rect
+	cachedButtonRects    [4]rect
+	cachedButtonsExact   bool
+	cachedButtonsRetried bool
+	titleBarMu           sync.RWMutex
+	titleBarSnapshot     TitleBarInfo
+	titleBarSnapshotSet  bool
+	dpi                  uint32
+	iconData             []byte
+	icons                [2]uintptr
+	envEntry             *windowsEnv
+	controller           *comObject
+	webview              *comObject
+	contextMenuView      *comObject
+	contextMenuToken     int64
+	titleMenuPending     atomic.Bool
+	printTrack           printTracker
+	callbacks            []*comCallback
+	eventTokens          []eventToken
+	generation           uint64
+	pageCtx              context.Context
+	pageCancel           context.CancelFunc
+	calls                *callQueue
+	events               eventQueue
+	resources            map[*comObject]resourceRequest
+	temporary            temporaryDirectory
+	initializing         bool
+	initialLoaded        bool
+	contentCommitted     bool
+	ready                bool
+	shown                bool
+	hidden               bool
+	closing              bool
+	closePending         bool
+	closeProbing         bool
+	closeProbeTimer      *time.Timer
+	closeRequested       bool
+	unresponsive         bool
+	processFailing       bool
+	closed               atomic.Bool
+	initState            atomic.Int32
+	initDone             chan error
+	initOnce             sync.Once
+	probeTimeout         time.Duration
+	probeResponsive      func(func(bool)) error
 }
 
 // queuedCall 保存主线程操作及关闭时的资源回收操作
@@ -1846,8 +1847,6 @@ func (a *nativeApp) enqueue(fn func()) error {
 // 入参: fn 待执行操作, discard 取消清理操作
 // 返回: error 投递错误
 func (a *nativeApp) enqueueCleanup(fn, discard func()) error {
-	var drop []queuedCall
-	var postErr error
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
@@ -1856,23 +1855,16 @@ func (a *nativeApp) enqueueCleanup(fn, discard func()) error {
 	a.queue = append(a.queue, queuedCall{run: fn, discard: discard})
 	if !a.queuePosted {
 		if err := a.postWakeMessage(0x8001); err != nil {
-			a.queue = a.queue[:len(a.queue)-1]
-			if len(a.queue) > 0 {
-				drop = a.queue
-				a.queue = nil
-			}
-			postErr = err
-		} else {
-			a.queuePosted = true
+			last := len(a.queue) - 1
+			a.queue[last] = queuedCall{}
+			a.queue = a.queue[:last]
+			a.mu.Unlock()
+			return err
 		}
+		a.queuePosted = true
 	}
 	a.mu.Unlock()
-	for _, call := range drop {
-		if call.discard != nil {
-			call.discard()
-		}
-	}
-	return postErr
+	return nil
 }
 
 // drainQueue 使用双缓冲切片与单批条数时间预算平滑排空主线程队列，超出预算后重投唤醒
@@ -2413,7 +2405,7 @@ func (n *nativeWindow) flushEvents() {
 		return
 	}
 	n.postEventBatch(batch)
-	clear(batch)
+	n.events.recycleBatch(batch)
 }
 
 // emit 非阻塞将已编码事件入队并合并唤醒STA线程
@@ -2964,7 +2956,7 @@ func (n *nativeWindow) setup(createCtx context.Context) error {
 			n.ready = true
 			if batch := n.events.setReady(true); len(batch) > 0 {
 				n.postEventBatch(batch)
-				clear(batch)
+				n.events.recycleBatch(batch)
 			}
 		}
 		if !n.shown && !n.hidden {

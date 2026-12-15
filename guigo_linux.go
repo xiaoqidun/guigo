@@ -702,7 +702,7 @@ func linuxLoadedPage(view uintptr, event int32, data uintptr) {
 		n.ready = true
 		if batch := n.events.setReady(true); len(batch) > 0 {
 			n.evaluateEventBatch(batch)
-			clear(batch)
+			n.events.recycleBatch(batch)
 		}
 	}
 }
@@ -1155,70 +1155,6 @@ func (a *nativeApp) releaseSession(entry *linuxWebSession) {
 	releaseSessionNative(entry)
 }
 
-// startExternalFilter 为共享会话启动一次性外网拦截过滤器加载，缺失加载接口时回退编译保存
-func (s *linuxWebSession) startExternalFilter() {
-	s.filterStore = webkit.FilterStoreNew(filepath.Join(s.dir, "filters"))
-	if s.filterStore == 0 {
-		s.finishFilter(0, nil)
-		return
-	}
-	s.filterLoading = true
-	s.filterCancel = glib.CancelNew()
-	if webkit.FilterLoad != nil && webkit.FilterLoadFinish != nil {
-		webkit.FilterLoad(s.filterStore, linuxBlockExternalFilterID, s.filterCancel, linuxCallbacks.filterLoaded, s.id)
-		return
-	}
-	s.saveExternalFilter()
-}
-
-// saveExternalFilter 编译并持久化会话级外网拦截规则过滤器
-func (s *linuxWebSession) saveExternalFilter() {
-	rules := []byte(linuxBlockExternalRules)
-	bytesObj := glib.BytesNew(unsafe.Pointer(&rules[0]), uintptr(len(rules)))
-	runtime.KeepAlive(rules)
-	if bytesObj == 0 {
-		s.finishFilter(0, nil)
-		return
-	}
-	webkit.FilterSave(s.filterStore, linuxBlockExternalFilterID, bytesObj, s.filterCancel, linuxCallbacks.filterSaved, s.id)
-	glib.BytesUnref(bytesObj)
-}
-
-// finishFilter 保存会话级共享过滤器并通知全部等待中的窗口完成安装与首次加载
-// 入参: filter 已就绪的过滤器对象, err 非取消失败错误
-func (s *linuxWebSession) finishFilter(filter uintptr, err error) {
-	s.filterLoading = false
-	s.filterReady = true
-	if filter != 0 {
-		if s.filter != 0 {
-			webkit.FilterUnref(s.filter)
-		}
-		s.filter = filter
-	}
-	if s.filterCancel != 0 {
-		glib.Unref(s.filterCancel)
-		s.filterCancel = 0
-	}
-	if s.filterStore != 0 {
-		glib.Unref(s.filterStore)
-		s.filterStore = 0
-	}
-	waiters := s.filterWaiters
-	s.filterWaiters = nil
-	for _, w := range waiters {
-		if w.isClosed() {
-			continue
-		}
-		if s.filter != 0 {
-			webkit.AddFilter(w.manager, s.filter)
-		} else if err != nil {
-			w.reportError(err)
-		}
-		w.filterDone = true
-		w.maybeLoadEntry()
-	}
-}
-
 // quit 请求退出应用主循环
 // 返回: error 投递错误
 func (a *nativeApp) quit() error {
@@ -1528,6 +1464,70 @@ func (a *nativeApp) reportError(err error) {
 			defer func() { _ = recover() }()
 			a.options.OnError(err)
 		}()
+	}
+}
+
+// startExternalFilter 为共享会话启动一次性外网拦截过滤器加载，缺失加载接口时回退编译保存
+func (s *linuxWebSession) startExternalFilter() {
+	s.filterStore = webkit.FilterStoreNew(filepath.Join(s.dir, "filters"))
+	if s.filterStore == 0 {
+		s.finishFilter(0, nil)
+		return
+	}
+	s.filterLoading = true
+	s.filterCancel = glib.CancelNew()
+	if webkit.FilterLoad != nil && webkit.FilterLoadFinish != nil {
+		webkit.FilterLoad(s.filterStore, linuxBlockExternalFilterID, s.filterCancel, linuxCallbacks.filterLoaded, s.id)
+		return
+	}
+	s.saveExternalFilter()
+}
+
+// saveExternalFilter 编译并持久化会话级外网拦截规则过滤器
+func (s *linuxWebSession) saveExternalFilter() {
+	rules := []byte(linuxBlockExternalRules)
+	bytesObj := glib.BytesNew(unsafe.Pointer(&rules[0]), uintptr(len(rules)))
+	runtime.KeepAlive(rules)
+	if bytesObj == 0 {
+		s.finishFilter(0, nil)
+		return
+	}
+	webkit.FilterSave(s.filterStore, linuxBlockExternalFilterID, bytesObj, s.filterCancel, linuxCallbacks.filterSaved, s.id)
+	glib.BytesUnref(bytesObj)
+}
+
+// finishFilter 保存会话级共享过滤器并通知全部等待中的窗口完成安装与首次加载
+// 入参: filter 已就绪的过滤器对象, err 非取消失败错误
+func (s *linuxWebSession) finishFilter(filter uintptr, err error) {
+	s.filterLoading = false
+	s.filterReady = true
+	if filter != 0 {
+		if s.filter != 0 {
+			webkit.FilterUnref(s.filter)
+		}
+		s.filter = filter
+	}
+	if s.filterCancel != 0 {
+		glib.Unref(s.filterCancel)
+		s.filterCancel = 0
+	}
+	if s.filterStore != 0 {
+		glib.Unref(s.filterStore)
+		s.filterStore = 0
+	}
+	waiters := s.filterWaiters
+	s.filterWaiters = nil
+	for _, w := range waiters {
+		if w.isClosed() {
+			continue
+		}
+		if s.filter != 0 {
+			webkit.AddFilter(w.manager, s.filter)
+		} else if err != nil {
+			w.reportError(err)
+		}
+		w.filterDone = true
+		w.maybeLoadEntry()
 	}
 }
 
@@ -1879,7 +1879,7 @@ func (n *nativeWindow) flushEvents() {
 		return
 	}
 	n.evaluateEventBatch(batch)
-	clear(batch)
+	n.events.recycleBatch(batch)
 }
 
 // emit 非阻塞将已编码事件入队并合并唤醒原生主线程

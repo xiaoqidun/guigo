@@ -37,6 +37,33 @@ const (
 	maxWindowBindHold      = 5 * time.Second
 )
 
+// 窗口单实例序列号、枚举上下文表及原生枚举回调
+var (
+	windowInstanceSequence atomic.Uint32
+	instanceWindowSearches sync.Map
+	enumInstanceWindows    = syscall.NewCallback(func(hwnd, parameter uintptr) (result uintptr) {
+		defer func() {
+			if recover() != nil {
+				result = 1
+			}
+		}()
+		value, ok := instanceWindowSearches.Load(parameter)
+		if !ok {
+			return 1
+		}
+		search := value.(*instanceWindowSearch)
+		id, _, _ := user32.NewProc("GetPropW").Call(hwnd, uintptr(unsafe.Pointer(search.property)))
+		if id == 0 || !instanceOnCurrentDesktop(search.manager, hwnd) {
+			return 1
+		}
+		var pid uint32
+		user32.NewProc("GetWindowThreadProcessId").Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+		activated, _, _ := user32.NewProc("GetPropW").Call(hwnd, uintptr(unsafe.Pointer(search.activeProperty)))
+		search.windows = append(search.windows, instanceWindow{hwnd: hwnd, id: id, address: fmt.Sprintf("%s.%d.%d", search.address, pid, id), activated: activated})
+		return 1
+	})
+)
+
 // windowInstance 将管道入口与实时应用及多窗口绑定，不保存启动时的虚拟桌面编号
 type windowInstance struct {
 	instanceListener
@@ -66,33 +93,6 @@ type instanceWindowSearch struct {
 	manager        *comObject
 	windows        []instanceWindow
 }
-
-// 窗口单实例序列号、枚举上下文表及原生枚举回调
-var (
-	windowInstanceSequence atomic.Uint32
-	instanceWindowSearches sync.Map
-	enumInstanceWindows    = syscall.NewCallback(func(hwnd, parameter uintptr) (result uintptr) {
-		defer func() {
-			if recover() != nil {
-				result = 1
-			}
-		}()
-		value, ok := instanceWindowSearches.Load(parameter)
-		if !ok {
-			return 1
-		}
-		search := value.(*instanceWindowSearch)
-		id, _, _ := user32.NewProc("GetPropW").Call(hwnd, uintptr(unsafe.Pointer(search.property)))
-		if id == 0 || !instanceOnCurrentDesktop(search.manager, hwnd) {
-			return 1
-		}
-		var pid uint32
-		user32.NewProc("GetWindowThreadProcessId").Call(hwnd, uintptr(unsafe.Pointer(&pid)))
-		activated, _, _ := user32.NewProc("GetPropW").Call(hwnd, uintptr(unsafe.Pointer(search.activeProperty)))
-		search.windows = append(search.windows, instanceWindow{hwnd: hwnd, id: id, address: fmt.Sprintf("%s.%d.%d", search.address, pid, id), activated: activated})
-		return 1
-	})
-)
 
 // openWindowInstance 串行选择当前桌面的接收端，新入口在有界时间窗内等待登记后释放选择锁
 // 入参: ctx 生命周期上下文, options 归一化实例配置, receive 接收回调

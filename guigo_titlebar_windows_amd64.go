@@ -185,6 +185,7 @@ func (n *nativeWindow) invalidateTitleBarCache() {
 	n.titleBarCacheValid = false
 	n.titleBarApplied = false
 	n.cachedButtonsExact = false
+	n.cachedButtonsRetried = false
 }
 
 // titleBarInfo 优先通过短读锁返回标题栏缓存快照免切STA线程，未就绪时回退STA查询
@@ -276,9 +277,9 @@ func (n *nativeWindow) titleBarOffset() int32 {
 }
 
 // computeTitleBarMetrics 一次测算标题栏高度、按钮保留区及各系统按钮的相对客户区矩形
-// 入参: client 顶层窗口客户区, zoomed 是否最大化, visible 是否可见, iconic 是否最小化
+// 入参: client 顶层窗口客户区, zoomed 是否最大化, visible 是否可见
 // 返回: int32 标题栏高度, int32 顶边框厚度, int32 最大化纵向偏移, rect 按钮保留区, [4]rect 按钮相对矩形, bool 是否精确测量
-func (n *nativeWindow) computeTitleBarMetrics(client rect, zoomed, visible, iconic bool) (int32, int32, int32, rect, [4]rect, bool) {
+func (n *nativeWindow) computeTitleBarMetrics(client rect, zoomed, visible bool) (int32, int32, int32, rect, [4]rect, bool) {
 	border := n.titleBarBorder()
 	offset := int32(0)
 	if zoomed {
@@ -290,7 +291,7 @@ func (n *nativeWindow) computeTitleBarMetrics(client rect, zoomed, visible, icon
 	width := 3 * max(n.pixels(46), n.titleBarMetric(30))
 	var buttonRects [4]rect
 	exact := false
-	if visible && !iconic {
+	if visible {
 		origin := point{}
 		procClientToScreen.Call(n.hwnd, uintptr(unsafe.Pointer(&origin)))
 		origin.Y += offset
@@ -334,20 +335,20 @@ func (n *nativeWindow) applyTitleBarMetricsSnapshot(client rect, zoomed, visible
 	n.titleBarCacheValid = true
 }
 
-// refreshTitleBarCache 从系统重新测量并更新标题栏布局缓存
-// 返回: rect 可见内容客户区, bool 是否最大化
-func (n *nativeWindow) refreshTitleBarCache() (rect, bool) {
+// refreshTitleBarCache 从系统重新测量并更新标题栏布局缓存，最小化期间保留已有有效测量值
+func (n *nativeWindow) refreshTitleBarCache() {
+	iconicVal, _, _ := procIsIconic.Call(n.hwnd)
+	if iconicVal != 0 {
+		return
+	}
 	var client rect
 	procGetClientRect.Call(n.hwnd, uintptr(unsafe.Pointer(&client)))
 	zoomedVal, _, _ := procIsZoomed.Call(n.hwnd)
 	visibleVal, _, _ := procIsWindowVisible.Call(n.hwnd)
-	iconicVal, _, _ := procIsIconic.Call(n.hwnd)
 	zoomed := zoomedVal != 0
 	visible := visibleVal != 0
-	iconic := iconicVal != 0
-	height, border, offset, buttons, buttonRects, exact := n.computeTitleBarMetrics(client, zoomed, visible, iconic)
+	height, border, offset, buttons, buttonRects, exact := n.computeTitleBarMetrics(client, zoomed, visible)
 	n.applyTitleBarMetricsSnapshot(client, zoomed, visible, height, border, offset, buttons, buttonRects, exact)
-	return rect{Right: max(0, client.Right), Bottom: max(0, client.Bottom-offset)}, zoomed
 }
 
 // cachedButtonHit 直接查询缓存的按钮相对矩形返回原生命中代码，零WM_GETTITLEBARINFOEX调用
@@ -374,7 +375,11 @@ func (n *nativeWindow) currentTitleBarInfo() TitleBarInfo {
 		if !n.titleBarCacheValid || n.lastDPI != n.dpi || n.lastZoomed != zoomed {
 			n.refreshTitleBarCache()
 		}
-		scale := float64(n.dpi) / 96
+		scaleDPI := n.lastDPI
+		if scaleDPI == 0 {
+			scaleDPI = n.dpi
+		}
+		scale := float64(scaleDPI) / 96
 		info.Height = float64(n.cachedTitleHeight) / scale
 		info.Right = float64(n.cachedButtonsRect.Right-n.cachedButtonsRect.Left) / scale
 	}
@@ -492,8 +497,10 @@ func (n *nativeWindow) layoutTitleBar() error {
 	if n.titleBarApplied && n.appliedClientRect == client && n.appliedDPI == n.dpi && n.appliedZoomed == zoomed && n.appliedVisible == visible {
 		return nil
 	}
+	n.titleBarApplied = false
 	if !n.titleBarCacheValid || n.lastClientRect != client || n.lastDPI != n.dpi || n.lastZoomed != zoomed || n.lastVisible != visible {
-		height, border, offset, buttons, buttonRects, exact := n.computeTitleBarMetrics(client, zoomed, visible, false)
+		n.cachedButtonsRetried = false
+		height, border, offset, buttons, buttonRects, exact := n.computeTitleBarMetrics(client, zoomed, visible)
 		n.applyTitleBarMetricsSnapshot(client, zoomed, visible, height, border, offset, buttons, buttonRects, exact)
 	}
 	border, offset, buttons := n.cachedTitleBorder, n.cachedTitleOffset, n.cachedButtonsRect
@@ -524,6 +531,11 @@ func (n *nativeWindow) layoutTitleBar() error {
 	}
 	if err := n.layoutDragRegionsWith(bounds, buttons, zoomed, border); err != nil {
 		return err
+	}
+	if n.controller != nil {
+		var r rect
+		procGetClientRect.Call(n.contentWindow, uintptr(unsafe.Pointer(&r)))
+		com(n.controller, 6, uintptr(unsafe.Pointer(&r)))
 	}
 	n.appliedClientRect = client
 	n.appliedDPI = n.dpi
@@ -612,9 +624,11 @@ func (n *nativeWindow) titleBarProc(hwnd, msg, wparam, lparam uintptr) (uintptr,
 	}
 	if n.hwnd != 0 {
 		if n.options.TitleBarColors != (TitleBarColors{}) && (msg == 0x86 || msg == 0x31a || msg == 0x31e) {
-			focused := n.currentTitleBarInfo().Active
+			var focused bool
 			if msg == 0x86 {
 				focused = wparam != 0
+			} else {
+				focused = n.currentTitleBarInfo().Active
 			}
 			if err := n.applyTitleBarColors(focused); err != nil {
 				n.reportError(err)
@@ -670,7 +684,8 @@ func (n *nativeWindow) titleBarProc(hwnd, msg, wparam, lparam uintptr) (uintptr,
 			}
 			buttons := n.cachedButtonsRect
 			if p.X >= buttons.Left && p.Y < buttons.Bottom {
-				if !n.cachedButtonsExact {
+				if !n.cachedButtonsExact && !n.cachedButtonsRetried {
+					n.cachedButtonsRetried = true
 					n.refreshTitleBarCache()
 				}
 				return n.cachedButtonHit(p), true

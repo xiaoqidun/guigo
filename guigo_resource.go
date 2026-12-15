@@ -186,6 +186,26 @@ func validHeaderValue(value string) bool {
 	return !strings.ContainsAny(value, "\r\n\x00")
 }
 
+// headerHasValidKey 大小写不敏感判断响应头映射中是否包含指定键的合法值
+// 入参: h 响应头映射, key 目标头键名
+// 返回: bool 是否存在合法同名头值
+func headerHasValidKey(h http.Header, key string) bool {
+	if len(h) == 0 {
+		return false
+	}
+	for k, values := range h {
+		if !validHeaderKey(k) || !strings.EqualFold(k, key) {
+			continue
+		}
+		for _, v := range values {
+			if validHeaderValue(v) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // iterateRawHeaders 逐行解析扁平RawHeaders文本并回调合法键值对
 // 入参: raw 原始头文本, fn 键值回调
 func iterateRawHeaders(raw string, fn func(key, value string)) {

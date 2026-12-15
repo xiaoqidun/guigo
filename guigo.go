@@ -416,19 +416,6 @@ func validateDialog(o DialogOptions) error {
 	return nil
 }
 
-// dispatch 校验调用、解码参数并隔离业务处理器异常
-// 入参: ctx 调用上下文, bindings 方法集合, call 已解码请求
-// 返回: envelope 调用结果
-func dispatch(ctx context.Context, bindings map[string]HandlerFunc, call envelope) envelope {
-	var args any
-	if len(call.Args) > 0 {
-		if err := json.Unmarshal(call.Args, &args); err != nil {
-			return envelope{ID: call.ID, Type: "reply", Error: err.Error()}
-		}
-	}
-	return dispatchWithArgs(ctx, bindings, call, args)
-}
-
 // dispatchWithArgs 使用已解码参数调用业务处理器并隔离异常
 // 入参: ctx 调用上下文, bindings 方法集合, call 请求头信封, args 已解码参数
 // 返回: envelope 调用结果
@@ -590,20 +577,6 @@ func marshalReplyBuffer(reply envelope) (jb *jsonBuffer, data []byte, ok bool) {
 	reply.Error = "result is not JSON encodable"
 	jb, data, _ = marshalJSONBuffer(reply)
 	return jb, data, false
-}
-
-// marshalReply 编码调用结果并保留编码错误的响应标识
-// 入参: reply 调用结果
-// 返回: []byte 响应数据, bool 是否正常编码而未触发错误降级
-func marshalReply(reply envelope) ([]byte, bool) {
-	buf, raw, ok := marshalReplyBuffer(reply)
-	if buf == nil {
-		return nil, false
-	}
-	out := make([]byte, len(raw))
-	copy(out, raw)
-	releaseJSONBuffer(buf)
-	return out, ok
 }
 
 // validateAppID 检查应用标识及目录字符限制
@@ -1147,7 +1120,7 @@ func (q *eventQueue) clearScheduled() {
 	q.mu.Unlock()
 }
 
-// setReady 切换页面就绪状态并在由未就绪转为就绪时原子换出全部积压事件
+// setReady 切换页面就绪状态并在由未就绪转为就绪时移交全部积压事件独占所有权
 // 入参: ready 页面是否已就绪
 // 返回: [][]byte 待发送事件批，仅在转为就绪且存在积压时非空
 func (q *eventQueue) setReady(ready bool) [][]byte {
@@ -1159,11 +1132,13 @@ func (q *eventQueue) setReady(ready bool) [][]byte {
 		return nil
 	}
 	q.scheduled = false
-	q.items, q.drain = q.drain[:0], q.items
-	return q.drain
+	batch := q.items
+	q.items = q.drain[:0]
+	q.drain = nil
+	return batch
 }
 
-// drainBatch 在主线程原子换出当前全部待发事件并复用底层切片
+// drainBatch 在主线程移交当前全部待发事件独占所有权，消费后通过recycleBatch归还复用
 // 返回: [][]byte 待发送事件批
 func (q *eventQueue) drainBatch() [][]byte {
 	q.mu.Lock()
@@ -1172,8 +1147,24 @@ func (q *eventQueue) drainBatch() [][]byte {
 	if q.closed || !q.ready || len(q.items) == 0 {
 		return nil
 	}
-	q.items, q.drain = q.drain[:0], q.items
-	return q.drain
+	batch := q.items
+	q.items = q.drain[:0]
+	q.drain = nil
+	return batch
+}
+
+// recycleBatch 清空已消费事件批引用并在队列未关闭且容量未超限时归还复用槽
+// 入参: batch 已消费完毕的事件批
+func (q *eventQueue) recycleBatch(batch [][]byte) {
+	if batch == nil {
+		return
+	}
+	q.mu.Lock()
+	clear(batch)
+	if !q.closed && q.drain == nil && cap(batch) <= maxPendingEvents {
+		q.drain = batch[:0]
+	}
+	q.mu.Unlock()
 }
 
 // close 关闭事件队列并释放所有缓存字节引用

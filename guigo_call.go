@@ -519,11 +519,31 @@ func resolveCallRequest(calls *callQueue, r *http.Request) (*pendingCall, int64,
 	return resolveCallMeta(calls, callMetaFromRequest(r), r.Body != nil)
 }
 
-// resolveBinaryCall 解析单步直传或两步握手的二进制调用请求并提取合法长度
-// 入参: calls 页面调用队列, r HTTP请求
-// 返回: *pendingCall 待执行调用, int64 请求体长度, int 异常HTTP状态码, *envelope 协议级错误响应
-func resolveBinaryCall(calls *callQueue, r *http.Request) (*pendingCall, int64, int, *envelope) {
-	return resolveBinaryCallMeta(calls, callMetaFromRequest(r), r.Body != nil)
+// replaceHeaderKey 大小写不敏感检查响应头是否存在目标键，存在时克隆删除全部同名键再写入新值
+// 入参: h 原始响应头, key 规范头键名, value 新头值
+// 返回: http.Header 替换后的响应头，未命中时原样返回
+func replaceHeaderKey(h http.Header, key, value string) http.Header {
+	if len(h) == 0 {
+		return h
+	}
+	found := false
+	for k := range h {
+		if strings.EqualFold(k, key) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return h
+	}
+	cloned := h.Clone()
+	for k := range cloned {
+		if strings.EqualFold(k, key) {
+			delete(cloned, k)
+		}
+	}
+	cloned.Set(key, value)
+	return cloned
 }
 
 // buildCallRawResource 将原始模式调用结果零拷贝封装为带扁平头与池回收回调的Resource
@@ -545,11 +565,15 @@ func buildCallRawResource(outcome callOutcome) *Resource {
 	if outcome.raw {
 		ct := outcome.contentType
 		header := outcome.header
-		if header != nil && ct != "" && header.Get("Content-Type") != "" {
-			header = header.Clone()
-			header.Set("Content-Type", ct)
-		} else if ct == "" && (header == nil || header.Get("Content-Type") == "") {
+		if ct != "" {
+			header = replaceHeaderKey(header, "Content-Type", ct)
+		} else if !headerHasValidKey(header, "Content-Type") {
 			ct = "application/octet-stream"
+		}
+		var onDone func()
+		if outcome.discard != nil {
+			discard := outcome.discard
+			onDone = func() { go invokeDiscard(discard) }
 		}
 		return &Resource{
 			StatusCode:   http.StatusOK,
@@ -558,7 +582,7 @@ func buildCallRawResource(outcome callOutcome) *Resource {
 			CacheControl: "no-store",
 			Bytes:        outcome.rawBytes,
 			Parts:        outcome.rawParts,
-			onDone:       outcome.discard,
+			onDone:       onDone,
 		}
 	}
 	jb, data, ok := marshalJSONValueBuffer(outcome.reply.Value)
@@ -574,10 +598,11 @@ func buildCallRawResource(outcome callOutcome) *Resource {
 			onDone:       func() { releaseJSONBuffer(errBuf) },
 		}
 	}
-	header := outcome.header
-	if header != nil && header.Get("Content-Type") != "" {
-		header = header.Clone()
-		header.Set("Content-Type", "application/json")
+	header := replaceHeaderKey(outcome.header, "Content-Type", "application/json")
+	var onFail func()
+	if outcome.discard != nil {
+		discard := outcome.discard
+		onFail = func() { go invokeDiscard(discard) }
 	}
 	return &Resource{
 		StatusCode:   http.StatusOK,
@@ -586,7 +611,7 @@ func buildCallRawResource(outcome callOutcome) *Resource {
 		CacheControl: "no-store",
 		Bytes:        data,
 		onDone:       func() { releaseJSONBuffer(jb) },
-		onFail:       outcome.discard,
+		onFail:       onFail,
 	}
 }
 

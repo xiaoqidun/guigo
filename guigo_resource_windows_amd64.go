@@ -100,9 +100,6 @@ type pooledReader struct {
 	end    int
 }
 
-// memoryResource 提供内存响应的寻址和关闭操作
-type memoryResource struct{ *bytes.Reader }
-
 // streamReader 在所属COM线程读取原生IStream
 type streamReader struct {
 	object *comObject
@@ -219,29 +216,37 @@ func writeResourceHeaders(dst *bytes.Buffer, res *Resource, contentLength int64,
 		if !validHeaderKey(key) {
 			continue
 		}
-		if strings.EqualFold(key, "Content-Length") {
-			if omitLength {
+		isLength := strings.EqualFold(key, "Content-Length")
+		if isLength && omitLength {
+			continue
+		}
+		isCT := strings.EqualFold(key, "Content-Type")
+		isCC := strings.EqualFold(key, "Cache-Control")
+		isETag := strings.EqualFold(key, "ETag")
+		for _, value := range values {
+			if !validHeaderValue(value) {
 				continue
 			}
-			hasLength = true
-		} else if strings.EqualFold(key, "Content-Type") {
-			hasCT = true
-		} else if strings.EqualFold(key, "Cache-Control") {
-			hasCC = true
-		} else if strings.EqualFold(key, "ETag") {
-			hasETag = true
-		}
-		for _, value := range values {
-			if validHeaderValue(value) {
-				dst.WriteString(key)
-				dst.WriteString(": ")
-				dst.WriteString(value)
-				dst.WriteString("\r\n")
+			if isLength {
+				hasLength = true
+			} else if isCT {
+				hasCT = true
+			} else if isCC {
+				hasCC = true
+			} else if isETag {
+				hasETag = true
 			}
+			dst.WriteString(key)
+			dst.WriteString(": ")
+			dst.WriteString(value)
+			dst.WriteString("\r\n")
 		}
 	}
 	if res.RawHeaders != "" {
 		iterateRawHeaders(res.RawHeaders, func(key, value string) {
+			if headerHasValidKey(res.Header, key) {
+				return
+			}
 			if strings.EqualFold(key, "Content-Length") {
 				if omitLength {
 					return
@@ -294,6 +299,21 @@ func formatResourceHeaders(res *Resource, contentLength int64, omitLength bool) 
 	return text
 }
 
+// trustInlineStreamLength 判断IStream统计长度是否可信，避免Stat报零但X-Guigo-Length为正时跳过流读取
+// 入参: statSize Stat返回的字节长度, rawLength 请求头X-Guigo-Length文本
+// 返回: bool 是否可信任该统计长度走内联读取
+func trustInlineStreamLength(statSize int64, rawLength string) bool {
+	if statSize < 0 {
+		return false
+	}
+	if statSize == 0 && rawLength != "" {
+		if declared, err := strconv.ParseInt(rawLength, 10, 64); err == nil && declared > 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // readInlineStream 在STA线程一次将不超过256KiB的原生请求流读入池化缓冲，读满即停不二次读EOF
 // 入参: content 原生IStream对象, size 已知流长度
 // 返回: *[]byte 池化缓冲指针, int 已读字节数, error 读取错误
@@ -319,18 +339,30 @@ func readInlineStream(content *comObject, size int64) (*[]byte, int, error) {
 	return bufPtr, total, nil
 }
 
-// createMemStreamParts 将总长不超过256KiB的多段只读切片构造为进程内纯内存IStream
+// createMemStreamParts 将多段只读切片构造为进程内纯内存IStream，未超池化上限时复用小缓冲
 // 入参: parts 多段切片, total 总字节数, single 唯一非空分片
 // 返回: *comObject 原生IStream对象, error 创建错误
 func createMemStreamParts(parts [][]byte, total int64, single []byte) (*comObject, error) {
-	if total == 0 {
+	if total <= 0 {
 		return createMemStream(nil)
 	}
 	if single != nil && int64(len(single)) == total {
 		return createMemStream(single)
 	}
-	bufPtr := smallBodyPool.Get().(*[]byte)
-	dst := (*bufPtr)[:int(total)]
+	var dst []byte
+	var bufPtr *[]byte
+	if total <= inlineRequestBodyLimit {
+		bufPtr = smallBodyPool.Get().(*[]byte)
+		if int(total) <= cap(*bufPtr) {
+			dst = (*bufPtr)[:int(total)]
+		} else {
+			smallBodyPool.Put(bufPtr)
+			bufPtr = nil
+		}
+	}
+	if dst == nil {
+		dst = make([]byte, int(total))
+	}
 	off := 0
 	for _, part := range parts {
 		if len(part) == 0 {
@@ -339,7 +371,9 @@ func createMemStreamParts(parts [][]byte, total int64, single []byte) (*comObjec
 		off += copy(dst[off:], part)
 	}
 	stream, err := createMemStream(dst)
-	smallBodyPool.Put(bufPtr)
+	if bufPtr != nil {
+		smallBodyPool.Put(bufPtr)
+	}
 	return stream, err
 }
 
@@ -350,22 +384,24 @@ func formatHeadersWithLength(headers http.Header, contentLength int64, omitLengt
 	var header strings.Builder
 	hasLength := false
 	for key, values := range headers {
-		if key == "" || strings.ContainsAny(key, " \t\r\n:\x00") {
+		if !validHeaderKey(key) {
 			continue
 		}
-		if strings.EqualFold(key, "Content-Length") {
-			if omitLength {
-				continue
-			}
-			hasLength = true
+		isLength := strings.EqualFold(key, "Content-Length")
+		if isLength && omitLength {
+			continue
 		}
 		for _, value := range values {
-			if !strings.ContainsAny(value, "\r\n\x00") {
-				header.WriteString(key)
-				header.WriteString(": ")
-				header.WriteString(value)
-				header.WriteString("\r\n")
+			if !validHeaderValue(value) {
+				continue
 			}
+			if isLength {
+				hasLength = true
+			}
+			header.WriteString(key)
+			header.WriteString(": ")
+			header.WriteString(value)
+			header.WriteString("\r\n")
 		}
 	}
 	if !omitLength && !hasLength && contentLength >= 0 {
@@ -382,10 +418,6 @@ func formatHeadersWithLength(headers http.Header, contentLength int64, omitLengt
 func formatHeaders(headers http.Header) string {
 	return formatHeadersWithLength(headers, -1, false)
 }
-
-// Close 结束内存响应读取
-// 返回: error 关闭错误
-func (r *memoryResource) Close() error { return nil }
 
 // Read 按需读取请求内容并在块间归还窗口线程
 // 入参: b 输出缓冲区
@@ -951,7 +983,7 @@ func (n *nativeWindow) resourceCallFast(args, request *comObject, method, queryI
 	hasBody := content != nil
 	if content != nil {
 		var stat streamStat
-		if hresult(com2(content, 12, uintptr(unsafe.Pointer(&stat)), 1)) == nil && int64(stat.Size) >= 0 {
+		if hresult(com2(content, 12, uintptr(unsafe.Pointer(&stat)), 1)) == nil && trustInlineStreamLength(int64(stat.Size), meta.rawLength) {
 			meta.contentLength = int64(stat.Size)
 		}
 		if meta.contentLength >= 0 && meta.contentLength <= inlineRequestBodyLimit {

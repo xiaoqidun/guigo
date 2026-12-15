@@ -39,6 +39,14 @@ const (
 	linuxThemeRetryInterval = 5 * time.Second
 )
 
+// 系统外观探测所需的GIO与GLib函数入口、加载状态与共享监听实例
+var (
+	linuxTheme      linuxThemeAPI
+	linuxThemeOnce  sync.Once
+	linuxThemeErr   error
+	linuxThemeState linuxThemeMonitor
+)
+
 // linuxThemeAPI 保存通过门户读取及监听外观偏好的定长参数入口
 type linuxThemeAPI struct {
 	Address          func(int32, uintptr, **linuxError) *byte                                                                      `symbol:"g_dbus_address_get_for_bus_sync"`
@@ -83,14 +91,6 @@ type linuxThemeMonitor struct {
 	closedCallback uintptr
 	callbacksOnce  sync.Once
 }
-
-// 系统外观探测所需的GIO与GLib函数入口、加载状态与共享监听实例
-var (
-	linuxTheme      linuxThemeAPI
-	linuxThemeOnce  sync.Once
-	linuxThemeErr   error
-	linuxThemeState linuxThemeMonitor
-)
 
 // systemDark 检测Linux桌面环境是否偏好深色外观
 // 返回: bool 是否偏好深色外观
@@ -258,6 +258,79 @@ func releaseDetached(api *linuxThemeAPI, conn uintptr, sub uint32, closedHandler
 		api.Unsubscribe(conn, sub)
 	}
 	api.ObjectUnref(conn)
+}
+
+// linuxPortalDark 通过复用的XDG桌面门户连接查询并缓存系统色彩偏好
+// 返回: bool 是否偏好深色外观, bool 是否获得明确结果
+func linuxPortalDark() (bool, bool) {
+	if !linuxPortalAvailable() {
+		return false, false
+	}
+	if err := loadLinuxTheme(); err != nil {
+		return false, false
+	}
+	return linuxThemeState.query(&linuxTheme, activeApp.Load() != nil)
+}
+
+// linuxGTKSettingsDark 读取用户GTK配置文件回退判断深色偏好
+// 返回: bool 是否偏好深色外观
+func linuxGTKSettingsDark() bool {
+	configDir := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME"))
+	if configDir == "" {
+		dir, err := os.UserConfigDir()
+		if err != nil {
+			return false
+		}
+		configDir = dir
+	}
+	for _, sub := range []string{"gtk-4.0", "gtk-3.0"} {
+		data, err := os.ReadFile(filepath.Join(configDir, sub, "settings.ini"))
+		if err != nil {
+			continue
+		}
+		inSettings := false
+		hasPreferDark := false
+		preferDark := false
+		hasTheme := false
+		themeDark := false
+		for _, line := range strings.Split(string(data), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+				continue
+			}
+			if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+				inSettings = strings.EqualFold(strings.TrimSpace(line[1:len(line)-1]), "settings")
+				continue
+			}
+			if !inSettings {
+				continue
+			}
+			key, val, ok := strings.Cut(line, "=")
+			if !ok {
+				continue
+			}
+			key = strings.ToLower(strings.TrimSpace(key))
+			val = strings.ToLower(strings.TrimSpace(val))
+			if key == "gtk-application-prefer-dark-theme" {
+				hasPreferDark = true
+				preferDark = val == "1" || val == "true"
+			} else if key == "gtk-theme-name" && val != "" {
+				hasTheme = true
+				if strings.Contains(val, ":light") {
+					themeDark = false
+				} else {
+					themeDark = strings.Contains(val, "dark")
+				}
+			}
+		}
+		if hasPreferDark {
+			return preferDark
+		}
+		if hasTheme {
+			return themeDark
+		}
+	}
+	return false
 }
 
 // initCallbacks 延迟初始化进程复用的GDBus信号与断连回调入口
@@ -460,77 +533,4 @@ func (m *linuxThemeMonitor) handleClosed(api *linuxThemeAPI, conn uintptr) {
 	staleConn, staleSub, staleClosed := m.detachLocked(conn)
 	m.mu.Unlock()
 	releaseDetached(api, staleConn, staleSub, staleClosed)
-}
-
-// linuxPortalDark 通过复用的XDG桌面门户连接查询并缓存系统色彩偏好
-// 返回: bool 是否偏好深色外观, bool 是否获得明确结果
-func linuxPortalDark() (bool, bool) {
-	if !linuxPortalAvailable() {
-		return false, false
-	}
-	if err := loadLinuxTheme(); err != nil {
-		return false, false
-	}
-	return linuxThemeState.query(&linuxTheme, activeApp.Load() != nil)
-}
-
-// linuxGTKSettingsDark 读取用户GTK配置文件回退判断深色偏好
-// 返回: bool 是否偏好深色外观
-func linuxGTKSettingsDark() bool {
-	configDir := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME"))
-	if configDir == "" {
-		dir, err := os.UserConfigDir()
-		if err != nil {
-			return false
-		}
-		configDir = dir
-	}
-	for _, sub := range []string{"gtk-4.0", "gtk-3.0"} {
-		data, err := os.ReadFile(filepath.Join(configDir, sub, "settings.ini"))
-		if err != nil {
-			continue
-		}
-		inSettings := false
-		hasPreferDark := false
-		preferDark := false
-		hasTheme := false
-		themeDark := false
-		for _, line := range strings.Split(string(data), "\n") {
-			line = strings.TrimSpace(line)
-			if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
-				continue
-			}
-			if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
-				inSettings = strings.EqualFold(strings.TrimSpace(line[1:len(line)-1]), "settings")
-				continue
-			}
-			if !inSettings {
-				continue
-			}
-			key, val, ok := strings.Cut(line, "=")
-			if !ok {
-				continue
-			}
-			key = strings.ToLower(strings.TrimSpace(key))
-			val = strings.ToLower(strings.TrimSpace(val))
-			if key == "gtk-application-prefer-dark-theme" {
-				hasPreferDark = true
-				preferDark = val == "1" || val == "true"
-			} else if key == "gtk-theme-name" && val != "" {
-				hasTheme = true
-				if strings.Contains(val, ":light") {
-					themeDark = false
-				} else {
-					themeDark = strings.Contains(val, "dark")
-				}
-			}
-		}
-		if hasPreferDark {
-			return preferDark
-		}
-		if hasTheme {
-			return themeDark
-		}
-	}
-	return false
 }

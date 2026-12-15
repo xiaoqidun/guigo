@@ -254,17 +254,17 @@ const bridgeScriptCore = `(() => {
 					if (closed) throw new Error("document closed");
 					signal?.throwIfAborted();
 					const controller = new AbortController();
-					let finished = false;
+					let awaitingHead = true;
+					const unbind = () => signal?.removeEventListener("abort", abort);
 					const cleanup = () => {
-						if (finished) return;
-						finished = true;
+						awaitingHead = false;
 						pending.delete(id);
-						signal?.removeEventListener("abort", abort);
+						unbind();
 					};
 					const abort = () => {
-						const active = !finished;
+						const sendCancel = awaitingHead;
 						cleanup();
-						if (active) cancel(id);
+						if (sendCancel) cancel(id);
 						controller.abort(signal.reason);
 					};
 					pending.set(id, {cleanup, reject:reason => { cancel(id); controller.abort(reason); }});
@@ -286,8 +286,10 @@ const bridgeScriptCore = `(() => {
 							abort();
 							throw signal.reason;
 						}
+						awaitingHead = false;
+						pending.delete(id);
 						if (!response.body || response.status === 204 || response.status === 205 || response.status === 304) {
-							cleanup();
+							unbind();
 							return response;
 						}
 						const reader = response.body.getReader();
@@ -296,30 +298,28 @@ const bridgeScriptCore = `(() => {
 								try {
 									const chunk = await reader.read();
 									if (chunk.done) {
-										cleanup();
+										unbind();
 										ctrl.close();
 									} else {
 										ctrl.enqueue(chunk.value);
 									}
 								} catch (err) {
-									cleanup();
+									unbind();
 									ctrl.error(err);
 								}
 							},
 							async cancel(reason) {
-								const active = !finished;
-								cleanup();
-								if (active) cancel(id);
+								unbind();
 								try { await reader.cancel(reason); } catch {}
 							}
 						});
 						return new Response(stream, {status:response.status, statusText:response.statusText, headers:response.headers});
 					} catch (error) {
-						const active = !finished;
+						const sendCancel = awaitingHead;
 						cleanup();
 						if (signal?.aborted) throw signal.reason;
 						if (closed) throw new Error("document closed");
-						if (active) cancel(id);
+						if (sendCancel) cancel(id);
 						throw error;
 					}
 				} finally { release?.(); }

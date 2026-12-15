@@ -34,15 +34,6 @@ var (
 	taskbarCreatedID   uintptr
 )
 
-// taskbarCreatedMessage 惰性注册系统任务栏重建通知消息编号，避免纯命令行导入加载user32
-// 返回: uintptr 消息编号
-func taskbarCreatedMessage() uintptr {
-	taskbarCreatedOnce.Do(func() {
-		taskbarCreatedID, _, _ = user32.NewProc("RegisterWindowMessageW").Call(uintptr(unsafe.Pointer(wide("TaskbarCreated"))))
-	})
-	return taskbarCreatedID
-}
-
 // notifyIconData 对应Windows通知区域图标结构
 type notifyIconData struct {
 	Size                uint32
@@ -67,6 +58,15 @@ type windowsTray struct {
 	data        notifyIconData
 	revision    uint64
 	menuPending atomic.Bool
+}
+
+// taskbarCreatedMessage 惰性注册系统任务栏重建通知消息编号，避免纯命令行导入加载user32
+// 返回: uintptr 消息编号
+func taskbarCreatedMessage() uintptr {
+	taskbarCreatedOnce.Do(func() {
+		taskbarCreatedID, _, _ = user32.NewProc("RegisterWindowMessageW").Call(uintptr(unsafe.Pointer(wide("TaskbarCreated"))))
+	})
+	return taskbarCreatedID
 }
 
 // newTray 在应用STA线程创建独立托盘，不依赖WebView窗口
@@ -158,6 +158,44 @@ func (a *nativeApp) trayIcon(data []byte) (uintptr, error) {
 		return 0, err
 	}
 	return icon, nil
+}
+
+// trayProc 处理任务栏恢复、激活及菜单选择，回调交给后台Goroutine
+// 入参: msg 窗口消息, wparam 坐标参数, lparam 通知数据
+// 返回: bool 是否已处理
+func (a *nativeApp) trayProc(msg, wparam, lparam uintptr) bool {
+	if len(a.trays) > 0 && msg == taskbarCreatedMessage() {
+		for _, t := range a.trays {
+			available := t.register()
+			t.handle.available.Store(available)
+			if !available {
+				t.notifyUnavailable()
+			}
+		}
+		return true
+	}
+	if msg != trayMessage {
+		return false
+	}
+	t := a.trays[uint32(lparam>>16)]
+	if t == nil || !t.handle.Available() {
+		return true
+	}
+	switch lparam & 0xffff {
+	case 0x400, 0x401:
+		if t.options.MenuOnActivate {
+			t.queueMenu(wparam)
+		} else if fn := t.options.OnActivate; fn != nil {
+			t.runTrayCallback(fn)
+		}
+	case 0x208:
+		if fn := t.options.OnSecondaryActivate; fn != nil {
+			t.runTrayCallback(fn)
+		}
+	case 0x7b:
+		t.queueMenu(wparam)
+	}
+	return true
 }
 
 // setTip 写入悬停提示，按UTF-16编码单元截断并保留结尾零，不切分代理对
@@ -269,44 +307,6 @@ func (t *windowsTray) runTrayCallback(fn func()) {
 		}()
 		fn()
 	}()
-}
-
-// trayProc 处理任务栏恢复、激活及菜单选择，回调交给后台Goroutine
-// 入参: msg 窗口消息, wparam 坐标参数, lparam 通知数据
-// 返回: bool 是否已处理
-func (a *nativeApp) trayProc(msg, wparam, lparam uintptr) bool {
-	if len(a.trays) > 0 && msg == taskbarCreatedMessage() {
-		for _, t := range a.trays {
-			available := t.register()
-			t.handle.available.Store(available)
-			if !available {
-				t.notifyUnavailable()
-			}
-		}
-		return true
-	}
-	if msg != trayMessage {
-		return false
-	}
-	t := a.trays[uint32(lparam>>16)]
-	if t == nil || !t.handle.Available() {
-		return true
-	}
-	switch lparam & 0xffff {
-	case 0x400, 0x401:
-		if t.options.MenuOnActivate {
-			t.queueMenu(wparam)
-		} else if fn := t.options.OnActivate; fn != nil {
-			t.runTrayCallback(fn)
-		}
-	case 0x208:
-		if fn := t.options.OnSecondaryActivate; fn != nil {
-			t.runTrayCallback(fn)
-		}
-	case 0x7b:
-		t.queueMenu(wparam)
-	}
-	return true
 }
 
 // queueMenu 将菜单显示排到最外层消息循环，合并尚未执行的打开请求并确保释放标志

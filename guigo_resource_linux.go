@@ -191,26 +191,34 @@ func applyLinuxHeaderSpecToMap(dst http.Header, spec linuxHeaderSpec) {
 		if !validHeaderKey(key) {
 			continue
 		}
-		if strings.EqualFold(key, "Content-Length") {
-			if spec.omitLength {
+		isLength := strings.EqualFold(key, "Content-Length")
+		if isLength && spec.omitLength {
+			continue
+		}
+		isCT := strings.EqualFold(key, "Content-Type")
+		isCC := strings.EqualFold(key, "Cache-Control")
+		isETag := strings.EqualFold(key, "ETag")
+		for _, v := range values {
+			if !validHeaderValue(v) {
 				continue
 			}
-			hasLength = true
-		} else if strings.EqualFold(key, "Content-Type") {
-			hasCT = true
-		} else if strings.EqualFold(key, "Cache-Control") {
-			hasCC = true
-		} else if strings.EqualFold(key, "ETag") {
-			hasETag = true
-		}
-		for _, v := range values {
-			if validHeaderValue(v) {
-				dst.Add(key, v)
+			if isLength {
+				hasLength = true
+			} else if isCT {
+				hasCT = true
+			} else if isCC {
+				hasCC = true
+			} else if isETag {
+				hasETag = true
 			}
+			dst.Add(key, v)
 		}
 	}
 	if spec.rawHeaders != "" {
 		iterateRawHeaders(spec.rawHeaders, func(key, value string) {
+			if headerHasValidKey(spec.header, key) {
+				return
+			}
 			if strings.EqualFold(key, "Content-Length") {
 				if spec.omitLength {
 					return
@@ -238,50 +246,6 @@ func applyLinuxHeaderSpecToMap(dst http.Header, spec linuxHeaderSpec) {
 	if !spec.omitLength && !hasLength && spec.contentLength >= 0 {
 		dst.Set("Content-Length", strconv.FormatInt(spec.contentLength, 10))
 	}
-}
-
-// writeLinuxBinaryReply 写入已编码的二进制调用响应，写入失败时立即完成调用并触发Discard清理未交付资源
-// 入参: w 响应写入器, calls 调用队列, call 当前调用, data 已编码响应字节
-func writeLinuxBinaryReply(w http.ResponseWriter, calls *callQueue, call *pendingCall, data []byte) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-	_, err := w.Write(data)
-	if err != nil && call != nil {
-		calls.finish(call)
-	}
-}
-
-// writeLinuxCallRawResource 向标准响应写入器写出callRaw结果Resource并管理Discard与池回收生命周期
-// 入参: w 响应写入器, res 响应资源
-// 返回: error 写入错误
-func writeLinuxCallRawResource(w http.ResponseWriter, res *Resource) error {
-	defer invokeDiscard(res.onDone)
-	var total int64
-	if res.Bytes != nil {
-		total = int64(len(res.Bytes))
-	} else if res.Parts != nil {
-		total, _, _ = resourcePartsInfo(res.Parts)
-	}
-	applyLinuxHeaderSpecToMap(w.Header(), linuxHeaderSpecFromResource(res, total, false))
-	w.WriteHeader(normalizeLinuxStatus(res.StatusCode))
-	var err error
-	if res.Bytes != nil {
-		_, err = w.Write(res.Bytes)
-	} else if res.Parts != nil {
-		for _, part := range res.Parts {
-			if len(part) == 0 {
-				continue
-			}
-			if _, err = w.Write(part); err != nil {
-				break
-			}
-		}
-	}
-	if err != nil {
-		invokeDiscard(res.onFail)
-	}
-	return err
 }
 
 // normalizeLinuxStatus 规范化Linux原生HTTP响应状态码
@@ -907,6 +871,9 @@ func (n *nativeWindow) sendResponseSpec(request, stream uintptr, size int64, sta
 	}
 	if spec.rawHeaders != "" {
 		iterateRawHeaders(spec.rawHeaders, func(key, value string) {
+			if headerHasValidKey(spec.header, key) {
+				return
+			}
 			if strings.EqualFold(key, "Content-Length") {
 				if spec.omitLength {
 					return
