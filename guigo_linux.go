@@ -2217,6 +2217,27 @@ func (n *nativeWindow) setWindowMaterial(material WindowMaterial) error {
 	return n.invoke(func() error { return nil })
 }
 
+// setBackgroundColor 在GTK主线程更新WebKit视图背景色，空值恢复默认纯白底色
+// 入参: color 已校验的CSS十六进制颜色或空值
+// 返回: error 调度错误
+func (n *nativeWindow) setBackgroundColor(color string) error {
+	return n.invoke(func() error {
+		if n.options.BackgroundColor == color {
+			return nil
+		}
+		n.options.BackgroundColor = color
+		if color == "" {
+			if n.view != 0 && webkit.SetBackgroundColor != nil {
+				rgba := linuxRGBA{Red: 1, Green: 1, Blue: 1, Alpha: 1}
+				webkit.SetBackgroundColor(n.view, &rgba)
+			}
+			return nil
+		}
+		n.applyBackgroundColor()
+		return nil
+	})
+}
+
 // setDragRegions 将已校验的逻辑像素区域交给GTK原生WindowHandle处理真实输入事件，区域未变直接短路
 // 入参: regions 客户区拖动矩形，空切片清除全部区域
 // 返回: error 模式或关闭错误

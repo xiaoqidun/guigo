@@ -41,7 +41,7 @@ func systemDark() bool {
 	return err == nil && value == 0
 }
 
-// setWindowMaterial 在宿主线程切换材质，失败时恢复当前窗口外观
+// setWindowMaterial 在宿主线程切换材质并同步标题栏裁剪，失败时恢复当前窗口外观
 // 入参: material 已校验的窗口材质
 // 返回: error 系统材质或WebView错误
 func (n *nativeWindow) setWindowMaterial(material WindowMaterial) error {
@@ -55,11 +55,58 @@ func (n *nativeWindow) setWindowMaterial(material WindowMaterial) error {
 		if err := n.applyWindowMaterial(); err != nil {
 			n.options.WindowMaterial = previous
 			n.invalidateTitleBarCache()
-			return errors.Join(err, n.applyWindowMaterial())
+			return errors.Join(err, n.applyWindowMaterial(), n.layoutTitleBarWith(true))
+		}
+		if err := n.layoutTitleBarWith(true); err != nil {
+			n.options.WindowMaterial = previous
+			n.invalidateTitleBarCache()
+			return errors.Join(err, n.applyWindowMaterial(), n.layoutTitleBarWith(true))
 		}
 		n.publishTitleBarChange(false)
 		return nil
 	})
+}
+
+// setBackgroundColor 在宿主线程更新纯色模式窗口画刷与WebView默认背景色
+// 入参: color 已校验的CSS十六进制颜色或空值
+// 返回: error 背景设置错误
+func (n *nativeWindow) setBackgroundColor(color string) error {
+	return n.invoke(func() error {
+		if n.options.BackgroundColor == color {
+			return nil
+		}
+		previous := n.options.BackgroundColor
+		n.options.BackgroundColor = color
+		n.updateBackgroundBrush()
+		if n.options.WindowMaterial == WindowSolid {
+			if n.controller != nil {
+				if err := n.applyWindowBackground(); err != nil {
+					n.options.BackgroundColor = previous
+					n.updateBackgroundBrush()
+					return err
+				}
+			}
+			if n.hwnd != 0 {
+				procRedrawWindow.Call(n.hwnd, 0, 0, 0x5)
+			}
+		}
+		return nil
+	})
+}
+
+// updateBackgroundBrush 按当前BackgroundColor重建纯色背景GDI画刷并释放旧句柄
+func (n *nativeWindow) updateBackgroundBrush() {
+	if n.bgBrush != 0 {
+		procDeleteObject.Call(n.bgBrush)
+		n.bgBrush = 0
+	}
+	if n.options.BackgroundColor == "" {
+		return
+	}
+	if c, ok := parseHexColor(n.options.BackgroundColor); ok && c.a != 0 {
+		colorRef := uintptr(uint32(c.r) | uint32(c.g)<<8 | uint32(c.b)<<16)
+		n.bgBrush, _, _ = procCreateSolidBrush.Call(colorRef)
+	}
 }
 
 // applyWindowBackdrop 设置当前窗口的DWM背景材质
@@ -137,6 +184,23 @@ func (n *nativeWindow) applyWindowBackground() error {
 	return hresult(com1(controller, 27, color))
 }
 
+// titleBarFrameTop 返回纯色内容标题栏模式下顶部DWM延伸区的物理高度
+// 返回: int32 顶部延伸物理高度
+func (n *nativeWindow) titleBarFrameTop() int32 {
+	return n.titleBarFrameTopWith(n.titleBarOffset(), n.titleBarBorder())
+}
+
+// titleBarFrameTopWith 使用已测算的偏移与顶边框厚度计算顶部DWM延伸区物理高度
+// 入参: offset 最大化纵向偏移, border 顶边框厚度
+// 返回: int32 顶部延伸物理高度
+func (n *nativeWindow) titleBarFrameTopWith(offset, border int32) int32 {
+	top := n.titleBarMetric(4) + border + offset
+	if n.titleBarCacheValid && n.lastDPI == n.dpi && n.lastZoomed == (offset != 0) {
+		top = max(top, n.cachedTitleHeight+offset)
+	}
+	return top
+}
+
 // extendWindowFrame 将系统材质延伸到客户区，纯色模式恢复原有标题栏范围
 // 返回: error 系统边框设置错误
 func (n *nativeWindow) extendWindowFrame() error {
@@ -151,7 +215,7 @@ func (n *nativeWindow) extendWindowFrameWith(offset, border int32) error {
 	if n.options.WindowMaterial != WindowSolid {
 		margins = [4]int32{-1, -1, -1, -1}
 	} else if n.options.TitleBar == TitleBarContent {
-		margins[2] = n.titleBarMetric(4) + border + offset
+		margins[2] = n.titleBarFrameTopWith(offset, border)
 	}
 	hr, _, _ := procDwmExtendFrameIntoClientArea.Call(n.hwnd, uintptr(unsafe.Pointer(&margins)))
 	return hresult(hr)

@@ -166,7 +166,7 @@ type AppOptions struct {
 // WindowOptions 定义单个WebView窗口的几何、外观、内容资源及生命周期回调，路径前缀/__guigo/由宿主保留
 // UserDataDir与LibraryPath为空时沿用AppOptions配置，若均为空则按AppID使用默认数据目录
 // TitleBarColors非零时需启用TitleBarContent并提供全部四种颜色；WindowMaterial非纯色需系统支持，否则返回ErrUnsupportedPlatform
-// BackgroundColor使用CSS十六进制颜色(#RGB/#RGBA/#RRGGBB/#RRGGBBAA)预设原生背景色以消除冷启动闪白
+// BackgroundColor使用CSS十六进制颜色(#RGB/#RGBA/#RRGGBB/#RRGGBBAA)预设原生背景色以消除冷启动闪白，运行期可用SetBackgroundColor更新
 // Icon与IconPath互斥且为空时沿用应用默认图标；Hidden为真时首屏加载完成后保持隐藏，可用Activate恢复
 // Width/Height零值默认1024x768，Min/Max零值不限，FixedSize生效时忽略Maximized
 // Handler非空时忽略FS；FastResourceHandler在原生UI线程同步调用，不可阻塞或重入窗口方法，命中纯内存或无体响应时免后台调度直出，未命中时依次回退ResourceHandler、Handler或FS
@@ -1075,6 +1075,19 @@ func (w *Window) SetWindowMaterial(material WindowMaterial) error {
 		return ErrUnsupportedPlatform
 	}
 	return w.native.setWindowMaterial(material)
+}
+
+// SetBackgroundColor 更新窗口纯色模式原生背景色，空值恢复默认底色，非纯色材质下仅记录配置并在切回纯色时生效
+// 入参: color CSS十六进制颜色(#RGB/#RGBA/#RRGGBB/#RRGGBBAA)或空值
+// 返回: error 颜色校验或窗口错误
+func (w *Window) SetBackgroundColor(color string) error {
+	if w == nil || w.native == nil {
+		return ErrClosed
+	}
+	if err := validateBackgroundColor(color); err != nil {
+		return err
+	}
+	return w.native.setBackgroundColor(color)
 }
 
 // SetDragRegions 替换内容标题栏的原生拖动区域，空切片清除区域，系统模式返回错误

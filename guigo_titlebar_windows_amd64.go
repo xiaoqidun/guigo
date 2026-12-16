@@ -479,6 +479,13 @@ func (n *nativeWindow) applyTitleBarColors(focused bool) error {
 // layoutTitleBar 更新自有窗口的裁剪、层次和DWM原生按钮区域，尺寸DPI与状态未变时直接短路
 // 返回: error 布局错误
 func (n *nativeWindow) layoutTitleBar() error {
+	return n.layoutTitleBarWith(false)
+}
+
+// layoutTitleBarWith 更新自有窗口的裁剪、层次和DWM原生按钮区域，recheck为真时复测系统按钮以修正最大化过渡帧误差
+// 入参: recheck 是否强制复测系统标题栏几何
+// 返回: error 布局错误
+func (n *nativeWindow) layoutTitleBarWith(recheck bool) error {
 	if n.contentWindow == 0 || n.dragWindow == 0 || n.titleBarLayout {
 		return nil
 	}
@@ -494,19 +501,38 @@ func (n *nativeWindow) layoutTitleBar() error {
 	visibleVal, _, _ := procIsWindowVisible.Call(n.hwnd)
 	zoomed := zoomedVal != 0
 	visible := visibleVal != 0
-	if n.titleBarApplied && n.appliedClientRect == client && n.appliedDPI == n.dpi && n.appliedZoomed == zoomed && n.appliedVisible == visible {
+	if !recheck && n.titleBarApplied && n.appliedClientRect == client && n.appliedDPI == n.dpi && n.appliedZoomed == zoomed && n.appliedVisible == visible {
 		return nil
 	}
-	n.titleBarApplied = false
-	if !n.titleBarCacheValid || n.lastClientRect != client || n.lastDPI != n.dpi || n.lastZoomed != zoomed || n.lastVisible != visible {
+	frameExtended := false
+	var extendedTop int32
+	if recheck || !n.titleBarCacheValid || n.lastClientRect != client || n.lastDPI != n.dpi || n.lastZoomed != zoomed || n.lastVisible != visible {
+		if !n.titleBarApplied || n.appliedDPI != n.dpi || n.appliedZoomed != zoomed {
+			border := n.titleBarBorder()
+			offset := int32(0)
+			if zoomed {
+				offset = border
+			}
+			extendedTop = n.titleBarFrameTopWith(offset, border)
+			if err := n.extendWindowFrameWith(offset, border); err != nil {
+				return err
+			}
+			frameExtended = true
+		}
 		n.cachedButtonsRetried = false
 		height, border, offset, buttons, buttonRects, exact := n.computeTitleBarMetrics(client, zoomed, visible)
 		n.applyTitleBarMetricsSnapshot(client, zoomed, visible, height, border, offset, buttons, buttonRects, exact)
 	}
+	if n.titleBarApplied && n.appliedClientRect == client && n.appliedDPI == n.dpi && n.appliedZoomed == zoomed && n.appliedVisible == visible && n.appliedTitleHeight == n.cachedTitleHeight && n.appliedButtonsRect == n.cachedButtonsRect {
+		return nil
+	}
+	n.titleBarApplied = false
 	border, offset, buttons := n.cachedTitleBorder, n.cachedTitleOffset, n.cachedButtonsRect
 	bounds := rect{Right: max(0, client.Right), Bottom: max(0, client.Bottom-offset)}
-	if err := n.extendWindowFrameWith(offset, border); err != nil {
-		return err
+	if !frameExtended || extendedTop != n.titleBarFrameTopWith(offset, border) {
+		if err := n.extendWindowFrameWith(offset, border); err != nil {
+			return err
+		}
 	}
 	for _, hwnd := range []uintptr{n.contentWindow, n.dragWindow} {
 		flags := uintptr(0x14)
@@ -541,6 +567,8 @@ func (n *nativeWindow) layoutTitleBar() error {
 	n.appliedDPI = n.dpi
 	n.appliedZoomed = zoomed
 	n.appliedVisible = visible
+	n.appliedTitleHeight = n.cachedTitleHeight
+	n.appliedButtonsRect = n.cachedButtonsRect
 	n.titleBarApplied = true
 	return nil
 }
@@ -592,7 +620,7 @@ func (n *nativeWindow) layoutDragRegionsWith(bounds, buttons rect, zoomed bool, 
 func (n *nativeWindow) titleBarProc(hwnd, msg, wparam, lparam uintptr) (uintptr, bool) {
 	if msg == 0x8003 {
 		n.titleBarPending = false
-		if err := n.layoutTitleBar(); err != nil {
+		if err := n.layoutTitleBarWith(true); err != nil {
 			n.reportError(err)
 		}
 		n.publishTitleBarChange(false)

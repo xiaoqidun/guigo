@@ -246,3 +246,10 @@ func (n *nativeWindow) setTitleBarColors(colors TitleBarColors) error {
 func (n *nativeWindow) setWindowMaterial(material WindowMaterial) error {
 	return ErrUnsupportedPlatform
 }
+
+// setBackgroundColor 返回未适配平台错误
+// 入参: color 窗口背景色
+// 返回: error 平台错误
+func (n *nativeWindow) setBackgroundColor(color string) error {
+	return ErrUnsupportedPlatform
+}

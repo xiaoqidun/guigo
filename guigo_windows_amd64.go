@@ -288,6 +288,8 @@ type nativeWindow struct {
 	appliedDPI           uint32
 	appliedZoomed        bool
 	appliedVisible       bool
+	appliedTitleHeight   int32
+	appliedButtonsRect   rect
 	titleBarApplied      bool
 	cachedTitleHeight    int32
 	cachedTitleBorder    int32
@@ -1238,6 +1240,19 @@ func windowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 			if n.bgBrush != 0 {
 				var bounds rect
 				procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&bounds)))
+				if n.options.TitleBar == TitleBarContent {
+					top := min(bounds.Bottom, n.titleBarFrameTop())
+					if top > 0 {
+						topRect := rect{Left: bounds.Left, Top: bounds.Top, Right: bounds.Right, Bottom: top}
+						brush, _, _ := procGetStockObject.Call(4)
+						procFillRect.Call(wparam, uintptr(unsafe.Pointer(&topRect)), brush)
+					}
+					if top < bounds.Bottom {
+						bodyRect := rect{Left: bounds.Left, Top: top, Right: bounds.Right, Bottom: bounds.Bottom}
+						procFillRect.Call(wparam, uintptr(unsafe.Pointer(&bodyRect)), n.bgBrush)
+					}
+					return 1
+				}
 				procFillRect.Call(wparam, uintptr(unsafe.Pointer(&bounds)), n.bgBrush)
 				return 1
 			}
@@ -2165,12 +2180,7 @@ func (n *nativeWindow) createController(ctx context.Context) {
 // 入参: ctx 创建上下文
 // 返回: error 同步阶段初始化错误
 func (n *nativeWindow) start(ctx context.Context) error {
-	if n.options.WindowMaterial == WindowSolid && n.options.BackgroundColor != "" {
-		if c, ok := parseHexColor(n.options.BackgroundColor); ok && c.a != 0 {
-			colorRef := uintptr(uint32(c.r) | uint32(c.g)<<8 | uint32(c.b)<<16)
-			n.bgBrush, _, _ = procCreateSolidBrush.Call(colorRef)
-		}
-	}
+	n.updateBackgroundBrush()
 	var envReady, windowReady bool
 	var envErr error
 	n.initializing = true
@@ -2411,6 +2421,12 @@ func (n *nativeWindow) show() {
 	}
 	n.shown = true
 	procShowWindow.Call(n.hwnd, show)
+	if n.contentWindow != 0 {
+		if err := n.layoutTitleBarWith(true); err != nil {
+			n.reportError(err)
+		}
+		n.publishTitleBarChange(false)
+	}
 }
 
 // hide 隐藏窗口并保留首次加载前的显隐意图
