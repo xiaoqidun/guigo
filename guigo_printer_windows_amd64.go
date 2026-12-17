@@ -509,7 +509,7 @@ func (a *nativeApp) cancelPrinterProperties() {
 	a.closePrinterProperties()
 	if !a.activePrinterPropsClosing {
 		a.activePrinterPropsClosing = true
-		user32.NewProc("SetTimer").Call(a.hostHWND, printerPropsTimerID, 50, 0)
+		procSetTimer.Call(a.hostHWND, printerPropsTimerID, 50, 0)
 	}
 }
 
@@ -567,7 +567,7 @@ func (a *nativeApp) showPrinterProperties(ctx context.Context, owner *nativeWind
 		defer func() {
 			stop()
 			if a.activePrinterPropsClosing {
-				user32.NewProc("KillTimer").Call(a.hostHWND, printerPropsTimerID)
+				procKillTimer.Call(a.hostHWND, printerPropsTimerID)
 			}
 			a.activePrinterProps = false
 			a.activePrinterPropsClosing = false

@@ -135,7 +135,7 @@ func (n *nativeWindow) applyWindowMaterial() error {
 	if err := n.applyWindowBackground(); err != nil {
 		return err
 	}
-	return n.applyTitleBarColors(n.currentTitleBarInfo().Active)
+	return n.applyTitleBarColors(n.isActive())
 }
 
 // windowsBackgroundColor 将已校验的CSS十六进制底色编码为COREWEBVIEW2_COLOR寄存器值

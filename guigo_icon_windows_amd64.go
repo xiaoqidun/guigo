@@ -38,7 +38,7 @@ func (n *nativeWindow) updateIcons() error {
 	}
 	var icons [2]uintptr
 	for i, metric := range []uintptr{49, 11} {
-		size, _, _ := user32.NewProc("GetSystemMetricsForDpi").Call(metric, uintptr(n.dpi))
+		size, _, _ := procGetSystemMetricsForDpi.Call(metric, uintptr(n.dpi))
 		if size == 0 {
 			destroyIcons(icons)
 			return errors.New("cannot determine icon size")
@@ -54,7 +54,7 @@ func (n *nativeWindow) updateIcons() error {
 		icons[i] = handle
 	}
 	for i, icon := range icons {
-		user32.NewProc("SendMessageW").Call(n.hwnd, 0x80, uintptr(i), icon)
+		procSendMessageW.Call(n.hwnd, 0x80, uintptr(i), icon)
 	}
 	destroyIcons(n.icons)
 	n.icons = icons

@@ -1292,13 +1292,17 @@ func windowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 			if err := n.updateIcons(); err != nil {
 				n.reportError(err)
 			}
-			n.resize()
+			if n.contentWindow == 0 || !n.titleBarApplied {
+				n.resize()
+			} else {
+				n.scheduleTitleBarChange()
+			}
 			if n.options.TitleBar == TitleBarContent {
-				if err := n.applyTitleBarColors(n.currentTitleBarInfo().Active); err != nil {
+				if err := n.applyTitleBarColors(n.isActive()); err != nil {
 					n.reportError(err)
 				}
 			}
-			if n.controller != nil {
+			if n.controller != nil && lparam == 0 {
 				com0(n.controller, 23)
 			}
 			return 0
@@ -2356,6 +2360,7 @@ func (n *nativeWindow) destroy() {
 		delete(n.app.dragWindows, n.dragWindow)
 	}
 	if n.hwnd != 0 {
+		n.titleBarInSizeMove = false
 		n.clearTitleBarRecheckTimer()
 		if n.app.options.AppID != "" {
 			_ = n.setAppID("")
@@ -2448,6 +2453,8 @@ func (n *nativeWindow) show() {
 func (n *nativeWindow) hide() error {
 	return n.enqueue(func() {
 		n.hidden = true
+		n.titleBarInSizeMove = false
+		n.clearTitleBarRecheckTimer()
 		procShowWindow.Call(n.hwnd, 0)
 	})
 }
@@ -2973,7 +2980,7 @@ func (n *nativeWindow) setClientSize(w, h int) error {
 	return nil
 }
 
-// syncDPI 从系统核准窗口当前所在显示器DPI并返回是否发生变化
+// syncDPI 从系统核准窗口当前所在显示器DPI并在变化时同步窗口图标
 // 返回: bool DPI是否发生变化
 func (n *nativeWindow) syncDPI() bool {
 	if n.hwnd == 0 || procGetDpiForWindow.Find() != nil {
@@ -2984,12 +2991,19 @@ func (n *nativeWindow) syncDPI() bool {
 		return false
 	}
 	n.dpi = uint32(dpi)
+	if err := n.updateIcons(); err != nil {
+		n.reportError(err)
+	}
 	return true
 }
 
-// syncControllerBounds 按当前宿主页客户区同步WebView2视口尺寸并通知父窗口位置变更
+// syncControllerBounds 按当前宿主客户区同步WebView2视口尺寸并通知父窗口位置变更
 func (n *nativeWindow) syncControllerBounds() {
-	if n.controller == nil {
+	if n.controller == nil || n.hwnd == 0 {
+		return
+	}
+	iconic, _, _ := procIsIconic.Call(n.hwnd)
+	if iconic != 0 {
 		return
 	}
 	var r rect
@@ -2998,7 +3012,7 @@ func (n *nativeWindow) syncControllerBounds() {
 		hwnd = n.contentWindow
 	}
 	procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&r)))
-	com(n.controller, 6, uintptr(unsafe.Pointer(&r)))
+	com1(n.controller, 6, uintptr(unsafe.Pointer(&r)))
 	com0(n.controller, 23)
 }
 
@@ -3008,15 +3022,13 @@ func (n *nativeWindow) resize() {
 		if err := n.layoutTitleBar(); err != nil {
 			n.reportError(err)
 		}
-	}
-	if n.controller != nil {
-		var r rect
-		hwnd := n.hwnd
-		if n.contentWindow != 0 {
-			hwnd = n.contentWindow
+	} else if n.controller != nil {
+		iconic, _, _ := procIsIconic.Call(n.hwnd)
+		if iconic == 0 {
+			var r rect
+			procGetClientRect.Call(n.hwnd, uintptr(unsafe.Pointer(&r)))
+			com1(n.controller, 6, uintptr(unsafe.Pointer(&r)))
 		}
-		procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&r)))
-		com(n.controller, 6, uintptr(unsafe.Pointer(&r)))
 	}
 	n.scheduleTitleBarChange()
 }

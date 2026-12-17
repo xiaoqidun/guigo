@@ -27,6 +27,9 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// titleBarRecheckTimerID 跨显示器DPI切换后的标题栏复测定时器标识
+const titleBarRecheckTimerID = 0x5002
+
 // DWM与GDI延迟加载库、预缓存过程入口及内容标题栏子窗口回调
 var (
 	dwmapi                           = windows.NewLazySystemDLL("dwmapi.dll")
@@ -55,9 +58,6 @@ var (
 	titleBarCallback                 = syscall.NewCallback(titleBarChildProc)
 	titleBarButtonHits               = [4]uintptr{8, 9, 21, 20}
 )
-
-// titleBarRecheckTimerID 跨显示器DPI切换后的标题栏复测定时器标识
-const titleBarRecheckTimerID = 0x5002
 
 // titleBarButtonInfo 保存系统标题栏各元素的状态及屏幕坐标
 type titleBarButtonInfo struct {
@@ -226,9 +226,9 @@ func (n *nativeWindow) setTitleBarColors(colors TitleBarColors) error {
 		}
 		previous := n.options.TitleBarColors
 		n.options.TitleBarColors = colors
-		if err := n.applyTitleBarColors(n.currentTitleBarInfo().Active); err != nil {
+		if err := n.applyTitleBarColors(n.isActive()); err != nil {
 			n.options.TitleBarColors = previous
-			_ = n.applyTitleBarColors(n.currentTitleBarInfo().Active)
+			_ = n.applyTitleBarColors(n.isActive())
 			return err
 		}
 		n.publishTitleBarChange(false)
@@ -281,6 +281,57 @@ func (n *nativeWindow) titleBarOffset() int32 {
 	return 0
 }
 
+// isActive 返回顶层窗口当前是否为系统前台激活窗口
+// 返回: bool 是否处于激活态
+func (n *nativeWindow) isActive() bool {
+	if n.hwnd == 0 {
+		return false
+	}
+	foreground, _, _ := procGetForegroundWindow.Call()
+	return foreground == n.hwnd
+}
+
+// validateTitleBarButtons 校验系统标题栏按钮测量矩形在当前DPI与窗口状态下是否合理，并在提供DWM按钮区时执行双向交叉核验
+// 入参: visW 可见客户区宽度, border 顶边框厚度, offset 最大化纵向偏移, caption 标题栏基础高度, minBtnW 单按钮最小宽度, maxBtnW 单按钮最大宽度, visibleCount 可见按钮数, left 最左按钮左缘, right 最右按钮右缘, bottom 按钮底缘, zoomed 是否最大化, dwmBtns DWM按钮区矩形, hasDWM 是否提供DWM按钮区
+// 返回: bool 测量矩形是否有效
+func validateTitleBarButtons(visW, border, offset, caption, minBtnW, maxBtnW int32, visibleCount int, left, right, bottom int32, zoomed bool, dwmBtns rect, hasDWM bool) bool {
+	if visibleCount <= 0 || left < 0 || left >= visW || right < visW-border || right > visW+border {
+		return false
+	}
+	measuredW := visW - left
+	minW := min(int32(visibleCount)*minBtnW, visW)
+	maxW := int32(visibleCount) * maxBtnW
+	if measuredW < minW || measuredW > maxW {
+		return false
+	}
+	minH := max(int32(1), caption-2)
+	maxH := caption + border + max(int32(2), border/2)
+	if zoomed {
+		maxH = caption + max(int32(2), border)
+	}
+	if bottom < minH || bottom > maxH {
+		return false
+	}
+	if hasDWM && dwmBtns.Right > dwmBtns.Left && dwmBtns.Bottom > dwmBtns.Top {
+		dwmW := dwmBtns.Right - dwmBtns.Left
+		dwmH := dwmBtns.Bottom - dwmBtns.Top
+		tolH := max(int32(4), border/2)
+		matchH := bottom >= dwmH-tolH && bottom <= dwmH+tolH
+		if !matchH && zoomed && dwmH > offset {
+			adjH := dwmH - offset
+			matchH = bottom >= adjH-tolH && bottom <= adjH+tolH
+		}
+		if !matchH {
+			return false
+		}
+		tolW := max(border, minBtnW/4)
+		if measuredW < dwmW-tolW || measuredW > dwmW+tolW {
+			return false
+		}
+	}
+	return true
+}
+
 // computeTitleBarMetrics 一次测算标题栏高度、按钮保留区及各系统按钮的相对客户区矩形
 // 入参: client 顶层窗口客户区, zoomed 是否最大化, visible 是否可见
 // 返回: int32 标题栏高度, int32 顶边框厚度, int32 最大化纵向偏移, rect 按钮保留区, [4]rect 按钮相对矩形, bool 是否精确测量
@@ -294,7 +345,8 @@ func (n *nativeWindow) computeTitleBarMetrics(client rect, zoomed, visible bool)
 	visH := max(0, client.Bottom-offset)
 	caption := n.titleBarMetric(4)
 	height := caption + border
-	width := 3 * max(n.pixels(46), n.titleBarMetric(30))
+	cxSize := n.titleBarMetric(30)
+	width := 3 * max(n.pixels(46), cxSize)
 	var buttonRects [4]rect
 	exact := false
 	if visible {
@@ -318,24 +370,24 @@ func (n *nativeWindow) computeTitleBarMetrics(client rect, zoomed, visible bool)
 				}
 			}
 		}
-		minBtnW := min(n.pixels(36), n.titleBarMetric(30))
+		minBtnW := min(n.pixels(36), cxSize)
+		maxBtnW := max(n.pixels(54), cxSize+border)
 		measuredW := visW - left
-		valid := visibleCount > 0 && left >= 0 && left < visW && right >= visW-border && right <= visW+border && measuredW >= int32(visibleCount)*minBtnW && bottom >= caption && bottom <= height+border
-		if valid {
-			var dwmBtns rect
-			if hr, _, _ := procDwmGetWindowAttribute.Call(n.hwnd, 5, uintptr(unsafe.Pointer(&dwmBtns)), unsafe.Sizeof(dwmBtns)); hr == 0 {
-				dwmW, dwmH := dwmBtns.Right-dwmBtns.Left, dwmBtns.Bottom-dwmBtns.Top
-				if dwmH > 0 && bottom < dwmH-border {
-					valid = false
-				}
-				if dwmW > 0 && measuredW < dwmW-minBtnW/2 {
-					valid = false
+		var dwmBtns rect
+		hasDWM := false
+		if validateTitleBarButtons(visW, border, offset, caption, minBtnW, maxBtnW, visibleCount, left, right, bottom, zoomed, rect{}, false) {
+			needDWM := n.titleBarDPIDirty || !n.titleBarCacheValid || !n.cachedButtonsExact || n.lastDPI != n.dpi || n.lastZoomed != zoomed || n.lastVisible != visible || bottom != n.cachedTitleHeight || measuredW != n.cachedButtonsRect.Right-n.cachedButtonsRect.Left
+			if needDWM {
+				if hr, _, _ := procDwmGetWindowAttribute.Call(n.hwnd, 5, uintptr(unsafe.Pointer(&dwmBtns)), unsafe.Sizeof(dwmBtns)); hresult(hr) == nil {
+					hasDWM = true
 				}
 			}
-		}
-		if valid {
-			height, width = bottom, measuredW
-			exact = true
+			if !hasDWM || validateTitleBarButtons(visW, border, offset, caption, minBtnW, maxBtnW, visibleCount, left, right, bottom, zoomed, dwmBtns, true) {
+				height, width = bottom, measuredW
+				exact = true
+			} else {
+				buttonRects = [4]rect{}
+			}
 		} else {
 			buttonRects = [4]rect{}
 		}
@@ -391,10 +443,9 @@ func (n *nativeWindow) cachedButtonHit(p point) uintptr {
 // currentTitleBarInfo 读取当前系统状态并复用标题栏几何缓存换算逻辑尺寸
 // 返回: TitleBarInfo 标题栏信息
 func (n *nativeWindow) currentTitleBarInfo() TitleBarInfo {
-	foreground, _, _ := procGetForegroundWindow.Call()
 	zoomedVal, _, _ := procIsZoomed.Call(n.hwnd)
 	zoomed := zoomedVal != 0
-	info := TitleBarInfo{Active: foreground == n.hwnd, Maximized: zoomed, Material: n.options.WindowMaterial}
+	info := TitleBarInfo{Active: n.isActive(), Maximized: zoomed, Material: n.options.WindowMaterial}
 	if n.options.TitleBar == TitleBarContent {
 		info.Colors = n.options.TitleBarColors
 		if !n.titleBarCacheValid || n.lastDPI != n.dpi || n.lastZoomed != zoomed {
@@ -431,7 +482,7 @@ func (n *nativeWindow) initializeTitleBar() error {
 			return err
 		}
 	}
-	if err := n.applyTitleBarColors(n.currentTitleBarInfo().Active); err != nil {
+	if err := n.applyTitleBarColors(n.isActive()); err != nil {
 		return err
 	}
 	className, err := n.app.ensureTitleClass()
@@ -586,7 +637,7 @@ func (n *nativeWindow) layoutTitleBarWith(recheck bool) error {
 	if n.controller != nil {
 		var r rect
 		procGetClientRect.Call(n.contentWindow, uintptr(unsafe.Pointer(&r)))
-		com(n.controller, 6, uintptr(unsafe.Pointer(&r)))
+		com1(n.controller, 6, uintptr(unsafe.Pointer(&r)))
 	}
 	n.appliedClientRect = client
 	n.appliedDPI = n.dpi
@@ -645,6 +696,11 @@ func (n *nativeWindow) layoutDragRegionsWith(bounds, buttons rect, zoomed bool, 
 func (n *nativeWindow) titleBarProc(hwnd, msg, wparam, lparam uintptr) (uintptr, bool) {
 	if msg == 0x8003 {
 		n.titleBarPending = false
+		iconic, _, _ := procIsIconic.Call(hwnd)
+		if iconic != 0 {
+			n.publishTitleBarChange(false)
+			return 0, true
+		}
 		if n.syncDPI() {
 			n.titleBarDPIDirty = true
 			n.invalidateTitleBarCache()
@@ -666,8 +722,20 @@ func (n *nativeWindow) titleBarProc(hwnd, msg, wparam, lparam uintptr) (uintptr,
 	}
 	if msg == 0x0113 && wparam == titleBarRecheckTimerID {
 		n.clearTitleBarRecheckTimer()
-		n.syncDPI()
-		n.invalidateTitleBarCache()
+		iconic, _, _ := procIsIconic.Call(hwnd)
+		visible, _, _ := procIsWindowVisible.Call(hwnd)
+		if iconic != 0 || visible == 0 || n.titleBarInSizeMove {
+			return 0, true
+		}
+		if n.syncDPI() {
+			n.invalidateTitleBarCache()
+			if n.options.TitleBar == TitleBarContent {
+				procSetWindowPos.Call(hwnd, 0, 0, 0, 0, 0, 0x37)
+				if err := n.applyTitleBarColors(n.isActive()); err != nil {
+					n.reportError(err)
+				}
+			}
+		}
 		if err := n.layoutTitleBarWith(true); err != nil {
 			n.reportError(err)
 		}
@@ -677,6 +745,7 @@ func (n *nativeWindow) titleBarProc(hwnd, msg, wparam, lparam uintptr) (uintptr,
 	}
 	if msg == 0x231 {
 		n.titleBarInSizeMove = true
+		n.clearTitleBarRecheckTimer()
 	}
 	if msg == 0x232 {
 		n.titleBarInSizeMove = false
@@ -684,15 +753,19 @@ func (n *nativeWindow) titleBarProc(hwnd, msg, wparam, lparam uintptr) (uintptr,
 			n.titleBarDPIDirty = true
 		}
 		if n.titleBarDPIDirty || (n.options.TitleBar == TitleBarContent && !n.cachedButtonsExact) {
+			n.invalidateTitleBarCache()
 			if n.titleBarDPIDirty && n.options.TitleBar == TitleBarContent {
 				procSetWindowPos.Call(hwnd, 0, 0, 0, 0, 0, 0x37)
-				if err := n.applyTitleBarColors(n.currentTitleBarInfo().Active); err != nil {
+				if err := n.applyTitleBarColors(n.isActive()); err != nil {
 					n.reportError(err)
 				}
 			}
-			n.invalidateTitleBarCache()
+			n.scheduleTitleBarChange()
 		}
-		n.scheduleTitleBarChange()
+	}
+	if msg == 0x18 && wparam == 0 {
+		n.titleBarInSizeMove = false
+		n.clearTitleBarRecheckTimer()
 	}
 	if msg == 0x1a || msg == 0x31a {
 		n.app.checkSystemTheme()
@@ -710,7 +783,7 @@ func (n *nativeWindow) titleBarProc(hwnd, msg, wparam, lparam uintptr) (uintptr,
 			}
 		}
 		if n.options.TitleBar == TitleBarSystem && (msg == 0x1a || msg == 0x31a || msg == 0x31e) {
-			if err := n.applyTitleBarColors(n.currentTitleBarInfo().Active); err != nil {
+			if err := n.applyTitleBarColors(n.isActive()); err != nil {
 				n.reportError(err)
 			}
 		}
@@ -724,13 +797,13 @@ func (n *nativeWindow) titleBarProc(hwnd, msg, wparam, lparam uintptr) (uintptr,
 			if msg == 0x86 {
 				focused = wparam != 0
 			} else {
-				focused = n.currentTitleBarInfo().Active
+				focused = n.isActive()
 			}
 			if err := n.applyTitleBarColors(focused); err != nil {
 				n.reportError(err)
 			}
 		} else if n.options.TitleBarColors == (TitleBarColors{}) && (msg == 0x1a || msg == 0x31a || msg == 0x31e) {
-			if err := n.applyTitleBarColors(n.currentTitleBarInfo().Active); err != nil {
+			if err := n.applyTitleBarColors(n.isActive()); err != nil {
 				n.reportError(err)
 			}
 		}
@@ -837,9 +910,9 @@ func (n *nativeWindow) showTitleBarMenu(position uintptr) {
 	}
 }
 
-// armTitleBarRecheckTimer 挂起一次性短定时器以在DPI过渡稳定后复测标题栏与视口
+// armTitleBarRecheckTimer 挂起或重置一次性短定时器以在DPI过渡稳定后复测标题栏与视口
 func (n *nativeWindow) armTitleBarRecheckTimer() {
-	if n.hwnd == 0 || !n.titleBarReady || n.titleBarRecheckArmed {
+	if n.hwnd == 0 || !n.titleBarReady {
 		return
 	}
 	if id, _, _ := procSetTimer.Call(n.hwnd, titleBarRecheckTimerID, 50, 0); id != 0 {
