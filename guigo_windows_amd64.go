@@ -279,6 +279,9 @@ type nativeWindow struct {
 	titleBarReady        bool
 	titleBarPending      bool
 	titleBarLayout       bool
+	titleBarInSizeMove   bool
+	titleBarDPIDirty     bool
+	titleBarRecheckArmed bool
 	lastClientRect       rect
 	lastDPI              uint32
 	lastZoomed           bool
@@ -1280,14 +1283,24 @@ func windowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 			if dpi != 0 {
 				n.dpi = dpi
 			}
+			n.titleBarDPIDirty = true
+			n.invalidateTitleBarCache()
 			if lparam != 0 {
 				r := *(**rect)(unsafe.Pointer(&lparam))
-				procSetWindowPos.Call(hwnd, 0, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), 0x14)
+				procSetWindowPos.Call(hwnd, 0, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), 0x34)
 			}
 			if err := n.updateIcons(); err != nil {
 				n.reportError(err)
 			}
 			n.resize()
+			if n.options.TitleBar == TitleBarContent {
+				if err := n.applyTitleBarColors(n.currentTitleBarInfo().Active); err != nil {
+					n.reportError(err)
+				}
+			}
+			if n.controller != nil {
+				com0(n.controller, 23)
+			}
 			return 0
 		case 0x24:
 			if lparam == 0 {
@@ -2343,6 +2356,7 @@ func (n *nativeWindow) destroy() {
 		delete(n.app.dragWindows, n.dragWindow)
 	}
 	if n.hwnd != 0 {
+		n.clearTitleBarRecheckTimer()
 		if n.app.options.AppID != "" {
 			_ = n.setAppID("")
 		}
@@ -2957,6 +2971,35 @@ func (n *nativeWindow) setClientSize(w, h int) error {
 		return e
 	}
 	return nil
+}
+
+// syncDPI 从系统核准窗口当前所在显示器DPI并返回是否发生变化
+// 返回: bool DPI是否发生变化
+func (n *nativeWindow) syncDPI() bool {
+	if n.hwnd == 0 || procGetDpiForWindow.Find() != nil {
+		return false
+	}
+	dpi, _, _ := procGetDpiForWindow.Call(n.hwnd)
+	if dpi == 0 || uint32(dpi) == n.dpi {
+		return false
+	}
+	n.dpi = uint32(dpi)
+	return true
+}
+
+// syncControllerBounds 按当前宿主页客户区同步WebView2视口尺寸并通知父窗口位置变更
+func (n *nativeWindow) syncControllerBounds() {
+	if n.controller == nil {
+		return
+	}
+	var r rect
+	hwnd := n.hwnd
+	if n.contentWindow != 0 {
+		hwnd = n.contentWindow
+	}
+	procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&r)))
+	com(n.controller, 6, uintptr(unsafe.Pointer(&r)))
+	com0(n.controller, 23)
 }
 
 // resize 更新WebView客户区
