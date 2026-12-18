@@ -1231,8 +1231,24 @@ func (w *Window) OpenDirectory(ctx context.Context, options DialogOptions) (stri
 // 入参: item 已编码事件字节
 // 返回: bool 是否需要投递唤醒, error 队列满或已关闭错误
 func (q *eventQueue) push(item []byte) (bool, error) {
-	needWake, _, err := q.pushOrWait(item)
-	return needWake, err
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		return false, ErrClosed
+	}
+	if len(q.items) >= maxPendingEvents {
+		if q.ready && !q.scheduled {
+			q.scheduled = true
+			return true, ErrEventQueueFull
+		}
+		return false, ErrEventQueueFull
+	}
+	q.items = append(q.items, item)
+	if q.ready && !q.scheduled {
+		q.scheduled = true
+		return true, nil
+	}
+	return false, nil
 }
 
 // pushOrWait 向有界事件队列追加单条事件，队满时返回空位唤醒通道与ErrEventQueueFull

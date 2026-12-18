@@ -1904,19 +1904,18 @@ func (n *nativeWindow) emit(raw []byte) error {
 		return ErrClosed
 	}
 	needWake, err := n.events.push(raw)
-	if err != nil {
-		return err
-	}
 	if needWake {
-		if err := n.enqueue(n.flushEvents); err != nil {
+		if wakeErr := n.enqueue(n.flushEvents); wakeErr != nil {
 			n.events.clearScheduled()
-			if errors.Is(err, ErrClosed) {
+			if errors.Is(wakeErr, ErrClosed) {
 				return ErrClosed
 			}
-			return err
+			if err == nil {
+				return wakeErr
+			}
 		}
 	}
-	return nil
+	return err
 }
 
 // emitContext 带上下文背压将已编码事件入队并在队满时等待原生主线程排空
@@ -1924,6 +1923,9 @@ func (n *nativeWindow) emit(raw []byte) error {
 // 返回: error 上下文取消或关闭错误
 func (n *nativeWindow) emitContext(ctx context.Context, raw []byte) error {
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if n.isClosed() {
 			return ErrClosed
 		}
@@ -1931,12 +1933,10 @@ func (n *nativeWindow) emitContext(ctx context.Context, raw []byte) error {
 		if needWake {
 			if wakeErr := n.enqueue(n.flushEvents); wakeErr != nil {
 				n.events.clearScheduled()
-				if err == nil {
-					if errors.Is(wakeErr, ErrClosed) {
-						return ErrClosed
-					}
-					return wakeErr
+				if errors.Is(wakeErr, ErrClosed) {
+					return ErrClosed
 				}
+				return wakeErr
 			}
 		}
 		if err == nil {

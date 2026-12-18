@@ -1406,6 +1406,151 @@ func allowWindowsContextMenuItem(name string, editable bool) bool {
 	}
 }
 
+// isJSONSpace 报告字节是否为RFC 8259定义的JSON空白字符
+// 入参: b 待检测字节
+// 返回: bool 是否为JSON空白
+func isJSONSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+// skipJSONValue 非递归跳过当前位置的一个JSON值，避免嵌套对象或数组触发栈溢出
+// 入参: raw 原始UTF-8消息字节, pos 当前位置指针
+// 返回: bool 是否完整跳过合法边界
+func skipJSONValue(raw []byte, pos *int) bool {
+	i := *pos
+	n := len(raw)
+	if i >= n {
+		return false
+	}
+	if raw[i] == '{' || raw[i] == '[' {
+		depth := 0
+		for i < n {
+			switch raw[i] {
+			case '"':
+				i++
+				for i < n && raw[i] != '"' {
+					if raw[i] == '\\' {
+						i += 2
+						continue
+					}
+					i++
+				}
+				if i >= n {
+					return false
+				}
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					*pos = i + 1
+					return true
+				}
+			}
+			i++
+		}
+		return false
+	}
+	for i < n && !isJSONSpace(raw[i]) && raw[i] != ',' && raw[i] != '}' && raw[i] != ']' {
+		i++
+	}
+	*pos = i
+	return true
+}
+
+// isJSONDropMessage 以零分配方式识别顶层type字段可能为drop的JSON消息，容忍键值与冒号间任意合法空白与转义
+// 入参: raw 原始UTF-8消息字节
+// 返回: bool 是否应进入drop消息反序列化与鉴权分支
+func isJSONDropMessage(raw []byte) bool {
+	i := 0
+	n := len(raw)
+	for i < n && isJSONSpace(raw[i]) {
+		i++
+	}
+	if i >= n || raw[i] != '{' {
+		return false
+	}
+	i++
+	for i < n {
+		for i < n && isJSONSpace(raw[i]) {
+			i++
+		}
+		if i >= n || raw[i] == '}' {
+			return false
+		}
+		if raw[i] != '"' {
+			return false
+		}
+		keyStart := i + 1
+		i++
+		keyEscaped := false
+		for i < n && raw[i] != '"' {
+			if raw[i] == '\\' {
+				keyEscaped = true
+				i += 2
+				continue
+			}
+			i++
+		}
+		if i >= n {
+			return false
+		}
+		key := raw[keyStart:i]
+		i++
+		for i < n && isJSONSpace(raw[i]) {
+			i++
+		}
+		if i >= n || raw[i] != ':' {
+			return false
+		}
+		i++
+		for i < n && isJSONSpace(raw[i]) {
+			i++
+		}
+		if i >= n {
+			return false
+		}
+		if keyEscaped {
+			return true
+		}
+		isTypeKey := len(key) == 4 && (key[0] == 't' || key[0] == 'T') && (key[1] == 'y' || key[1] == 'Y') && (key[2] == 'p' || key[2] == 'P') && (key[3] == 'e' || key[3] == 'E')
+		if raw[i] == '"' {
+			valStart := i + 1
+			i++
+			valEscaped := false
+			for i < n && raw[i] != '"' {
+				if raw[i] == '\\' {
+					valEscaped = true
+					i += 2
+					continue
+				}
+				i++
+			}
+			if i >= n {
+				return false
+			}
+			if isTypeKey {
+				val := raw[valStart:i]
+				if valEscaped || (len(val) == 4 && val[0] == 'd' && val[1] == 'r' && val[2] == 'o' && val[3] == 'p') {
+					return true
+				}
+			}
+			i++
+		} else if !skipJSONValue(raw, &i) {
+			return false
+		}
+		for i < n && isJSONSpace(raw[i]) {
+			i++
+		}
+		if i < n && raw[i] == ',' {
+			i++
+			continue
+		}
+		return false
+	}
+	return false
+}
+
 // ensureWindowClass 按需注册普通窗口或内容标题栏窗口类
 // 入参: content 是否为内容标题栏模式
 // 返回: *uint16 类名指针, error 注册错误
@@ -2632,151 +2777,6 @@ func (n *nativeWindow) runWebMessageCall(calls *callQueue, call *pendingCall, ge
 	}
 }
 
-// isJSONSpace 报告字节是否为RFC 8259定义的JSON空白字符
-// 入参: b 待检测字节
-// 返回: bool 是否为JSON空白
-func isJSONSpace(b byte) bool {
-	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
-}
-
-// skipJSONValue 非递归跳过当前位置的一个JSON值，避免嵌套对象或数组触发栈溢出
-// 入参: raw 原始UTF-8消息字节, pos 当前位置指针
-// 返回: bool 是否完整跳过合法边界
-func skipJSONValue(raw []byte, pos *int) bool {
-	i := *pos
-	n := len(raw)
-	if i >= n {
-		return false
-	}
-	if raw[i] == '{' || raw[i] == '[' {
-		depth := 0
-		for i < n {
-			switch raw[i] {
-			case '"':
-				i++
-				for i < n && raw[i] != '"' {
-					if raw[i] == '\\' {
-						i += 2
-						continue
-					}
-					i++
-				}
-				if i >= n {
-					return false
-				}
-			case '{', '[':
-				depth++
-			case '}', ']':
-				depth--
-				if depth == 0 {
-					*pos = i + 1
-					return true
-				}
-			}
-			i++
-		}
-		return false
-	}
-	for i < n && !isJSONSpace(raw[i]) && raw[i] != ',' && raw[i] != '}' && raw[i] != ']' {
-		i++
-	}
-	*pos = i
-	return true
-}
-
-// isJSONDropMessage 以零分配方式识别顶层type字段可能为drop的JSON消息，容忍键值与冒号间任意合法空白与转义
-// 入参: raw 原始UTF-8消息字节
-// 返回: bool 是否应进入drop消息反序列化与鉴权分支
-func isJSONDropMessage(raw []byte) bool {
-	i := 0
-	n := len(raw)
-	for i < n && isJSONSpace(raw[i]) {
-		i++
-	}
-	if i >= n || raw[i] != '{' {
-		return false
-	}
-	i++
-	for i < n {
-		for i < n && isJSONSpace(raw[i]) {
-			i++
-		}
-		if i >= n || raw[i] == '}' {
-			return false
-		}
-		if raw[i] != '"' {
-			return false
-		}
-		keyStart := i + 1
-		i++
-		keyEscaped := false
-		for i < n && raw[i] != '"' {
-			if raw[i] == '\\' {
-				keyEscaped = true
-				i += 2
-				continue
-			}
-			i++
-		}
-		if i >= n {
-			return false
-		}
-		key := raw[keyStart:i]
-		i++
-		for i < n && isJSONSpace(raw[i]) {
-			i++
-		}
-		if i >= n || raw[i] != ':' {
-			return false
-		}
-		i++
-		for i < n && isJSONSpace(raw[i]) {
-			i++
-		}
-		if i >= n {
-			return false
-		}
-		if keyEscaped {
-			return true
-		}
-		isTypeKey := len(key) == 4 && (key[0] == 't' || key[0] == 'T') && (key[1] == 'y' || key[1] == 'Y') && (key[2] == 'p' || key[2] == 'P') && (key[3] == 'e' || key[3] == 'E')
-		if raw[i] == '"' {
-			valStart := i + 1
-			i++
-			valEscaped := false
-			for i < n && raw[i] != '"' {
-				if raw[i] == '\\' {
-					valEscaped = true
-					i += 2
-					continue
-				}
-				i++
-			}
-			if i >= n {
-				return false
-			}
-			if isTypeKey {
-				val := raw[valStart:i]
-				if valEscaped || (len(val) == 4 && val[0] == 'd' && val[1] == 'r' && val[2] == 'o' && val[3] == 'p') {
-					return true
-				}
-			}
-			i++
-		} else if !skipJSONValue(raw, &i) {
-			return false
-		}
-		for i < n && isJSONSpace(raw[i]) {
-			i++
-		}
-		if i < n && raw[i] == ',' {
-			i++
-			continue
-		}
-		return false
-	}
-	return false
-}
-
 // handleWebMessage 在后台工作Goroutine执行JSON反序列化、凭据校验与命令路由
 // 入参: item 原始页面消息项
 func (n *nativeWindow) handleWebMessage(item webMessageItem) {
@@ -2857,19 +2857,18 @@ func (n *nativeWindow) emit(raw []byte) error {
 		return ErrClosed
 	}
 	needWake, err := n.events.push(raw)
-	if err != nil {
-		return err
-	}
 	if needWake {
-		if err := n.enqueue(n.flushEvents); err != nil {
+		if wakeErr := n.enqueue(n.flushEvents); wakeErr != nil {
 			n.events.clearScheduled()
-			if errors.Is(err, ErrClosed) {
+			if errors.Is(wakeErr, ErrClosed) {
 				return ErrClosed
 			}
-			return err
+			if err == nil {
+				return wakeErr
+			}
 		}
 	}
-	return nil
+	return err
 }
 
 // emitContext 带上下文背压将已编码事件入队并在队满时等待STA线程排空
@@ -2877,6 +2876,9 @@ func (n *nativeWindow) emit(raw []byte) error {
 // 返回: error 上下文取消或关闭错误
 func (n *nativeWindow) emitContext(ctx context.Context, raw []byte) error {
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if n.isClosed() {
 			return ErrClosed
 		}
@@ -2884,12 +2886,10 @@ func (n *nativeWindow) emitContext(ctx context.Context, raw []byte) error {
 		if needWake {
 			if wakeErr := n.enqueue(n.flushEvents); wakeErr != nil {
 				n.events.clearScheduled()
-				if err == nil {
-					if errors.Is(wakeErr, ErrClosed) {
-						return ErrClosed
-					}
-					return wakeErr
+				if errors.Is(wakeErr, ErrClosed) {
+					return ErrClosed
 				}
+				return wakeErr
 			}
 		}
 		if err == nil {
