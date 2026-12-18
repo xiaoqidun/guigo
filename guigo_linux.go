@@ -1919,6 +1919,40 @@ func (n *nativeWindow) emit(raw []byte) error {
 	return nil
 }
 
+// emitContext 带上下文背压将已编码事件入队并在队满时等待原生主线程排空
+// 入参: ctx 等待上下文, raw 已编码事件项字节
+// 返回: error 上下文取消或关闭错误
+func (n *nativeWindow) emitContext(ctx context.Context, raw []byte) error {
+	for {
+		if n.isClosed() {
+			return ErrClosed
+		}
+		needWake, waitCh, err := n.events.pushOrWait(raw)
+		if needWake {
+			if wakeErr := n.enqueue(n.flushEvents); wakeErr != nil {
+				n.events.clearScheduled()
+				if err == nil {
+					if errors.Is(wakeErr, ErrClosed) {
+						return ErrClosed
+					}
+					return wakeErr
+				}
+			}
+		}
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, ErrEventQueueFull) {
+			return err
+		}
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
 // activate 首次显示后请求桌面恢复最小化窗口并激活
 // 返回: error 请求投递错误
 func (n *nativeWindow) activate() error {

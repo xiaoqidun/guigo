@@ -2872,6 +2872,40 @@ func (n *nativeWindow) emit(raw []byte) error {
 	return nil
 }
 
+// emitContext 带上下文背压将已编码事件入队并在队满时等待STA线程排空
+// 入参: ctx 等待上下文, raw 已编码事件项字节
+// 返回: error 上下文取消或关闭错误
+func (n *nativeWindow) emitContext(ctx context.Context, raw []byte) error {
+	for {
+		if n.isClosed() {
+			return ErrClosed
+		}
+		needWake, waitCh, err := n.events.pushOrWait(raw)
+		if needWake {
+			if wakeErr := n.enqueue(n.flushEvents); wakeErr != nil {
+				n.events.clearScheduled()
+				if err == nil {
+					if errors.Is(wakeErr, ErrClosed) {
+						return ErrClosed
+					}
+					return wakeErr
+				}
+			}
+		}
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, ErrEventQueueFull) {
+			return err
+		}
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
 // setTitle 设置原生标题
 // 入参: title 窗口标题
 // 返回: error 设置错误

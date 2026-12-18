@@ -293,6 +293,7 @@ type eventQueue struct {
 	mu        sync.Mutex
 	items     [][]byte
 	drain     [][]byte
+	waiters   chan struct{}
 	ready     bool
 	scheduled bool
 	closed    bool
@@ -995,6 +996,30 @@ func (w *Window) Emit(name string, value any) error {
 	return w.native.emit(item)
 }
 
+// EmitContext 带上下文背压向页面事件队列投递命名事件，队列满时阻塞等待UI线程排空
+// 仅应在后台Goroutine调用，避免阻塞UI主线程，上下文取消返回ctx.Err()，窗口关闭返回ErrClosed
+// 入参: ctx 等待上下文, name 非空事件名称, value 可JSON编码的数据
+// 返回: error 错误信息
+func (w *Window) EmitContext(ctx context.Context, name string, value any) error {
+	if ctx == nil {
+		return errors.New("nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if w == nil || w.native == nil {
+		return ErrClosed
+	}
+	if name == "" {
+		return errors.New("empty event name")
+	}
+	item, err := encodeEventItem(name, value)
+	if err != nil {
+		return err
+	}
+	return w.native.emitContext(ctx, item)
+}
+
 // Close 请求关闭窗口，OnClosing和页面beforeunload可以取消此次请求
 // 返回: error 请求投递错误
 func (w *Window) Close() error {
@@ -1206,20 +1231,44 @@ func (w *Window) OpenDirectory(ctx context.Context, options DialogOptions) (stri
 // 入参: item 已编码事件字节
 // 返回: bool 是否需要投递唤醒, error 队列满或已关闭错误
 func (q *eventQueue) push(item []byte) (bool, error) {
+	needWake, _, err := q.pushOrWait(item)
+	return needWake, err
+}
+
+// pushOrWait 向有界事件队列追加单条事件，队满时返回空位唤醒通道与ErrEventQueueFull
+// 入参: item 已编码事件字节
+// 返回: bool 是否需要投递唤醒, <-chan struct{} 空位或关闭唤醒通道, error 队列满或已关闭错误
+func (q *eventQueue) pushOrWait(item []byte) (bool, <-chan struct{}, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed {
-		return false, ErrClosed
+		return false, nil, ErrClosed
 	}
 	if len(q.items) >= maxPendingEvents {
-		return false, ErrEventQueueFull
+		if q.waiters == nil {
+			q.waiters = make(chan struct{})
+		}
+		needWake := false
+		if q.ready && !q.scheduled {
+			q.scheduled = true
+			needWake = true
+		}
+		return needWake, q.waiters, ErrEventQueueFull
 	}
 	q.items = append(q.items, item)
 	if q.ready && !q.scheduled {
 		q.scheduled = true
-		return true, nil
+		return true, nil, nil
 	}
-	return false, nil
+	return false, nil, nil
+}
+
+// notifyWaitersLocked 在持锁状态下广播唤醒所有等待队空或关闭的发送者
+func (q *eventQueue) notifyWaitersLocked() {
+	if q.waiters != nil {
+		close(q.waiters)
+		q.waiters = nil
+	}
 }
 
 // clearScheduled 在主线程唤醒投递失败时复位调度标记
@@ -1244,6 +1293,7 @@ func (q *eventQueue) setReady(ready bool) [][]byte {
 	batch := q.items
 	q.items = q.drain[:0]
 	q.drain = nil
+	q.notifyWaitersLocked()
 	return batch
 }
 
@@ -1259,6 +1309,7 @@ func (q *eventQueue) drainBatch() [][]byte {
 	batch := q.items
 	q.items = q.drain[:0]
 	q.drain = nil
+	q.notifyWaitersLocked()
 	return batch
 }
 
@@ -1286,5 +1337,6 @@ func (q *eventQueue) close() {
 	q.items = nil
 	clear(q.drain)
 	q.drain = nil
+	q.notifyWaitersLocked()
 	q.mu.Unlock()
 }

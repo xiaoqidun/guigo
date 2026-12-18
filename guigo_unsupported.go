@@ -179,6 +179,13 @@ func (n *nativeWindow) emit(raw []byte) error {
 	return ErrUnsupportedPlatform
 }
 
+// emitContext 返回平台不支持错误
+// 入参: ctx 等待上下文, raw 消息字节
+// 返回: error 平台错误
+func (n *nativeWindow) emitContext(ctx context.Context, raw []byte) error {
+	return ErrUnsupportedPlatform
+}
+
 // close 返回平台不支持错误
 // 返回: error 平台错误
 func (n *nativeWindow) close() error {
