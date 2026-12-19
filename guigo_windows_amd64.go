@@ -952,16 +952,16 @@ func newScalarCallback(iid string, fn func(uintptr, uintptr) uintptr) (*comCallb
 	return c, p
 }
 
-// buildWindowsBridgeScript 构造带随机凭据隔离与动态挂起上限的Windows文档初始化脚本
-// 入参: token 仅向顶层宿主页面注入的随机凭据, dropEnabled 是否启用文件拖放桥接, maxPending 挂起调用上限
+// buildWindowsBridgeScript 构造带随机凭据隔离、动态挂起上限与直通白名单的Windows文档初始化脚本
+// 入参: token 仅向顶层宿主页面注入的随机凭据, dropEnabled 是否启用文件拖放桥接, maxPending 挂起调用上限, directCalls 享有独立待处理余量的直通调用名
 // 返回: string 文档初始化脚本
-func buildWindowsBridgeScript(token string, dropEnabled bool, maxPending int) string {
+func buildWindowsBridgeScript(token string, dropEnabled bool, maxPending int, directCalls []string) string {
 	encoded := bridgeScriptQuoted(token)
 	drop := "false"
 	if dropEnabled {
 		drop = "true"
 	}
-	return bridgeScript(maxPending,
+	return bridgeScript(maxPending, directCalls,
 		`if (location.origin !== "`+resourceOrigin+`" || window !== window.top) return;`,
 		`const bridgeToken = `+encoded+`;`,
 		`const dropEnabled = `+drop+`;`,
@@ -3558,7 +3558,7 @@ func (n *nativeWindow) setup(createCtx context.Context) error {
 	})
 	defer releaseCallback(completedObj)
 	_, maxPending := resolveCallLimits(n.options.MaxConcurrentCalls)
-	script := buildWindowsBridgeScript(n.bridgeToken, n.options.OnDrop != nil, maxPending)
+	script := buildWindowsBridgeScript(n.bridgeToken, n.options.OnDrop != nil, maxPending, n.options.DirectCalls)
 	return hresult(com(n.webview, 27, uintptr(unsafe.Pointer(wide(script))), completed))
 }
 

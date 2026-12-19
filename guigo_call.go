@@ -29,12 +29,13 @@ import (
 	"sync"
 )
 
-// 二进制调用体积上限、单块读取尺寸、提前取消ID缓冲容量、通知队列容量与JSON临时读缓冲尺寸
+// 二进制调用体积上限、单块读取尺寸、提前取消ID缓冲容量、通知队列容量、直通待处理余量与JSON临时读缓冲尺寸
 const (
 	maxBinaryCallSize   int64 = 128 << 20
 	binaryCallChunkSize       = 1 << 20
 	maxPreCanceledIDs         = 1024
 	maxNotifyQueue            = 1024
+	maxDirectPending          = 64
 	jsonReadPoolSize          = 64 << 10
 )
 
@@ -615,6 +616,16 @@ func buildCallRawResource(outcome callOutcome) *Resource {
 	}
 }
 
+// pendingLimit 返回指定调用允许的待处理上限，直通调用享有独立余量
+// 入参: name 调用方法名
+// 返回: int 待处理上限
+func (q *callQueue) pendingLimit(name string) int {
+	if _, ok := q.direct[name]; ok {
+		return q.maxPending + maxDirectPending
+	}
+	return q.maxPending
+}
+
 // add 登记调用并限制待处理数量
 // 入参: message 请求消息
 // 返回: *pendingCall 已登记调用, error 登记错误
@@ -627,7 +638,7 @@ func (q *callQueue) add(message envelope) (*pendingCall, error) {
 	if message.ID == "" || message.Name == "" || q.items[message.ID] != nil {
 		return nil, errors.New("invalid call")
 	}
-	if len(q.items) >= q.maxPending {
+	if len(q.items) >= q.pendingLimit(message.Name) {
 		return nil, errors.New("too many pending calls")
 	}
 	ctx, cancel := context.WithCancel(context.WithValue(q.ctx, pageContextKey{}, q.ctx))
@@ -655,7 +666,7 @@ func (q *callQueue) startCall(id, name string, binary bool) (*pendingCall, error
 		}
 		return nil, context.Canceled
 	}
-	if len(q.items) >= q.maxPending {
+	if len(q.items) >= q.pendingLimit(name) {
 		return nil, errors.New("too many pending calls")
 	}
 	ctx, cancel := context.WithCancel(context.WithValue(q.ctx, pageContextKey{}, q.ctx))

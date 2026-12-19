@@ -46,6 +46,12 @@ type associationValue struct {
 	exists     bool
 }
 
+// fileAssociationSupported 报告Windows平台支持文件关联管理
+// 返回: bool 是否支持文件关联
+func fileAssociationSupported() bool {
+	return true
+}
+
 // associationRoot 返回指定范围的独立注册表根
 // 入参: scope 作用范围
 // 返回: registry.Key 注册表根

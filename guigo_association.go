@@ -61,6 +61,12 @@ type AssociationStatus struct {
 	Writable   bool `json:"writable"`
 }
 
+// FileAssociationSupported 报告当前平台是否支持文件关联管理，不访问系统注册表
+// 返回: bool 是否支持文件关联
+func FileAssociationSupported() bool {
+	return fileAssociationSupported()
+}
+
 // QueryFileAssociations 查询指定范围的登记状态，不修改注册表
 // 入参: o 应用配置, scope 作用范围
 // 返回: AssociationStatus 登记状态, error 查询错误

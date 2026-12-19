@@ -641,13 +641,13 @@ func linuxStartupTimeout(data uintptr) uintptr {
 	return 0
 }
 
-// linuxBridgeScript 适配WebKit消息入口、双向凭据校验、动态挂起上限与公共桥接协议
-// 入参: bridgeToken 顶层页面向宿主发送消息的随机凭据, receiveToken 宿主向页面投递消息的随机凭据, maxPending 挂起调用上限
+// linuxBridgeScript 适配WebKit消息入口、双向凭据校验、动态挂起上限、直通白名单与公共桥接协议
+// 入参: bridgeToken 顶层页面向宿主发送消息的随机凭据, receiveToken 宿主向页面投递消息的随机凭据, maxPending 挂起调用上限, directCalls 享有独立待处理余量的直通调用名
 // 返回: string 文档初始化脚本
-func linuxBridgeScript(bridgeToken, receiveToken string, maxPending int) string {
+func linuxBridgeScript(bridgeToken, receiveToken string, maxPending int, directCalls []string) string {
 	encodedBridge := bridgeScriptQuoted(bridgeToken)
 	encodedReceive := bridgeScriptQuoted(receiveToken)
-	return bridgeScript(maxPending,
+	return bridgeScript(maxPending, directCalls,
 		`if (location.protocol !== "guigo:" || location.host !== "localhost" || window !== window.top) return;`,
 		`const bridgeToken = `+encodedBridge+`;`,
 		`const receiveToken = `+encodedReceive+`;`,
@@ -1667,7 +1667,7 @@ func (n *nativeWindow) setup(dir string) error {
 		return errors.New("register script message handler")
 	}
 	_, maxPending := resolveCallLimits(n.options.MaxConcurrentCalls)
-	script := webkit.ScriptNew(linuxBridgeScript(n.bridgeToken, n.receiveToken, maxPending), 1, 0, 0, 0)
+	script := webkit.ScriptNew(linuxBridgeScript(n.bridgeToken, n.receiveToken, maxPending, n.options.DirectCalls), 1, 0, 0, 0)
 	webkit.AddScript(n.manager, script)
 	webkit.ScriptUnref(script)
 	if !n.options.DevTools {

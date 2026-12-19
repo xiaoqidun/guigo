@@ -16,6 +16,12 @@
 
 package guigo
 
+// fileAssociationSupported 报告未适配平台不支持文件关联管理
+// 返回: bool 是否支持文件关联
+func fileAssociationSupported() bool {
+	return false
+}
+
 // queryFileAssociations 返回未适配平台的关联能力
 // 入参: o 应用配置, scope 作用范围
 // 返回: AssociationStatus 不支持的状态, error 空错误

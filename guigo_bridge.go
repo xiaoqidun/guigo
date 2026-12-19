@@ -22,7 +22,7 @@ import (
 	"strings"
 )
 
-// bridgeScriptCore 为双平台共用的Promise调用桥与事件订阅主体，依赖外层提供transport、bridgeToken、dropEnabled与maxPending
+// bridgeScriptCore 为双平台共用的Promise调用桥与事件订阅主体，依赖外层提供transport、bridgeToken、dropEnabled、maxPending、maxDirectPending与directCalls
 const bridgeScriptCore = `(() => {
 	let serial = 0;
 	let closed = false;
@@ -31,6 +31,7 @@ const bridgeScriptCore = `(() => {
 	const uploads = [];
 	const hasOwn = Object.prototype.hasOwnProperty;
 	const textEncoder = new TextEncoder();
+	const pendingLimit = name => directCalls?.has(name) ? maxPending + maxDirectPending : maxPending;
 	let uploadBytes = 0;
 	let uploadCount = 0;
 	const drain = () => {
@@ -195,7 +196,7 @@ const bridgeScriptCore = `(() => {
 				if (typeof name !== "string" || !name) throw new TypeError("method must be a non-empty string");
 				const signal = options?.signal;
 				signal?.throwIfAborted();
-				if (pending.size + uploads.length >= maxPending) throw new Error("too many pending calls");
+				if (pending.size + uploads.length >= pendingLimit(name)) throw new Error("too many pending calls");
 				const data = packet(args);
 				let release;
 				if (data.parts) release = await reserve(data.size, signal);
@@ -246,7 +247,7 @@ const bridgeScriptCore = `(() => {
 				if (typeof name !== "string" || !name) throw new TypeError("method must be a non-empty string");
 				const signal = options?.signal;
 				signal?.throwIfAborted();
-				if (pending.size + uploads.length >= maxPending) throw new Error("too many pending calls");
+				if (pending.size + uploads.length >= pendingLimit(name)) throw new Error("too many pending calls");
 				const data = packet(args);
 				let release;
 				if (data.parts) release = await reserve(data.size, signal);
@@ -519,17 +520,36 @@ const bridgeScriptCore = `(() => {
 // parsedResourceOrigin 预解析当前平台的宿主来源以加速高频同源判定
 var parsedResourceOrigin = parseOrigin(resourceOrigin)
 
-// bridgeScript 拼接平台适配语句、挂起调用上限与共用调用桥主体
-// 入参: maxPending 挂起调用上限, lines 外层初始化语句
+// bridgeScript 拼接平台适配语句、挂起调用上限、直通白名单与共用调用桥主体
+// 入参: maxPending 挂起调用上限, directCalls 享有独立待处理余量的直通调用名, lines 外层初始化语句
 // 返回: string 完整文档初始化脚本
-func bridgeScript(maxPending int, lines ...string) string {
+func bridgeScript(maxPending int, directCalls []string, lines ...string) string {
 	if maxPending < 128 {
 		maxPending = 128
 	}
-	parts := make([]string, 0, len(lines)+4)
+	directExpr := "null"
+	if len(directCalls) > 0 {
+		filtered := make([]string, 0, len(directCalls))
+		for _, name := range directCalls {
+			if name != "" {
+				filtered = append(filtered, name)
+			}
+		}
+		if len(filtered) > 0 {
+			data, _ := json.Marshal(filtered)
+			directExpr = "new Set(" + string(data) + ")"
+		}
+	}
+	parts := make([]string, 0, len(lines)+6)
 	parts = append(parts, `(() => {`)
 	parts = append(parts, lines...)
-	parts = append(parts, `const maxPending = `+strconv.Itoa(maxPending)+`;`, bridgeScriptCore, `})();`)
+	parts = append(parts,
+		`const maxPending = `+strconv.Itoa(maxPending)+`;`,
+		`const maxDirectPending = `+strconv.Itoa(maxDirectPending)+`;`,
+		`const directCalls = `+directExpr+`;`,
+		bridgeScriptCore,
+		`})();`,
+	)
 	return strings.Join(parts, "\n")
 }
 
