@@ -276,6 +276,7 @@ type webkitAPI struct {
 	SetBackgroundColor func(uintptr, *linuxRGBA)                                                 `symbol:"webkit_web_view_set_background_color" optional:"true"`
 	SetDevTools        func(uintptr, int32)                                                      `symbol:"webkit_settings_set_enable_developer_extras"`
 	SetSwipeNav        func(uintptr, int32)                                                      `symbol:"webkit_settings_set_enable_back_forward_navigation_gestures" optional:"true"`
+	SetHardwareAccel   func(uintptr, int32)                                                      `symbol:"webkit_settings_set_hardware_acceleration_policy" optional:"true"`
 	MenuCount          func(uintptr) uint32                                                      `symbol:"webkit_context_menu_get_n_items"`
 	MenuItemAt         func(uintptr, uint32) uintptr                                             `symbol:"webkit_context_menu_get_item_at_position"`
 	MenuRemove         func(uintptr, uintptr)                                                    `symbol:"webkit_context_menu_remove"`

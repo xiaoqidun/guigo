@@ -126,19 +126,32 @@ type responseSpool struct {
 	onDone     func()
 }
 
-// nativeStream 实现可跨线程读取和克隆的只读IStream
+// immutableStreamOwner 以纯原子引用计数管理不可变只读原生流及其克隆的取消与释放回调
+type immutableStreamOwner struct {
+	refs   atomic.Int32
+	pool   *mtaPool
+	cancel context.CancelFunc
+	onDone func()
+}
+
+// nativeStream 实现可跨线程读取和克隆的只读IStream，不可变单块与多段分片走无spool锁直读快路径
 type nativeStream struct {
-	table   *[14]uintptr
-	refs    atomic.Int32
-	bucket  uint16
-	way     int8
-	mu      sync.Mutex
-	offset  int64
-	partIdx int
-	partOff int64
-	spool   *responseSpool
-	marshal *comObject
-	pin     runtime.Pinner
+	table     *[14]uintptr
+	refs      atomic.Int32
+	bucket    uint16
+	way       int8
+	immutable bool
+	mu        sync.Mutex
+	offset    int64
+	size      int64
+	mem       []byte
+	parts     [][]byte
+	partIdx   int
+	partOff   int64
+	spool     *responseSpool
+	owner     *immutableStreamOwner
+	marshal   *comObject
+	pin       runtime.Pinner
 }
 
 // streamStat 对应STATSTG
@@ -193,6 +206,33 @@ func newMTAPool(maxWorkers int) *mtaPool {
 		stop:       make(chan struct{}),
 		maxWorkers: maxWorkers,
 	}
+}
+
+// newImmutableNativeStream 为不可变单块或多段只读切片直接构造零拷贝MTA原生IStream，绕过responseSpool分配与锁竞争
+// 入参: pool MTA工作池, mem 单块只读切片, parts 多段只读切片, size 总字节数, cancel 关联请求取消函数, onDone 流全部释放后回调
+// 返回: *comObject 原生流, error 创建错误
+func newImmutableNativeStream(pool *mtaPool, mem []byte, parts [][]byte, size int64, cancel context.CancelFunc, onDone func()) (*comObject, error) {
+	if pool == nil {
+		if cancel != nil {
+			cancel()
+		}
+		invokeDiscard(onDone)
+		return nil, ErrClosed
+	}
+	if len(parts) > 0 {
+		total, nonEmpty, single := resourcePartsInfo(parts)
+		size = total
+		if nonEmpty == 0 {
+			mem, parts = nil, nil
+		} else if nonEmpty == 1 {
+			mem, parts = single, nil
+		}
+	} else {
+		size = int64(len(mem))
+	}
+	owner := &immutableStreamOwner{pool: pool, cancel: cancel, onDone: onDone}
+	owner.refs.Store(1)
+	return owner.open(0, mem, parts, size)
 }
 
 // newResponseSpool 创建内存优先并在超限时溢出到临时文件的响应存储
@@ -280,7 +320,17 @@ func releaseDirect(self uintptr, stream *nativeStream) uintptr {
 		if unregisterStream(self, stream) {
 			release(stream.marshal)
 			stream.marshal = nil
-			stream.spool.dropStream()
+			stream.mem = nil
+			stream.parts = nil
+			if stream.owner != nil {
+				owner := stream.owner
+				stream.owner = nil
+				owner.release()
+			} else if stream.spool != nil {
+				spool := stream.spool
+				stream.spool = nil
+				spool.dropStream()
+			}
 			stream.pin.Unpin()
 		}
 		return 0
@@ -407,6 +457,54 @@ func streamReadFile(stream *nativeStream, s *responseSpool, file io.ReadSeekClos
 	return 0
 }
 
+// readStreamParts 从多段只读切片按当前流偏移零拷贝填充输出缓冲区
+// 入参: stream 原生流对象, parts 多段切片, size 总字节数, sErr 存储错误, buffer 输出缓冲区, count 读取上限, read 已读字节数输出
+// 返回: uintptr HRESULT结果
+func readStreamParts(stream *nativeStream, parts [][]byte, size int64, sErr error, buffer *byte, count uint32, read *uint32) uintptr {
+	if stream.offset >= size {
+		if sErr != nil {
+			return 0x8003001e
+		}
+		return 1
+	}
+	length := min(int64(count), size-stream.offset)
+	if stream.partIdx < 0 {
+		rem := stream.offset
+		idx := 0
+		for idx < len(parts) && rem >= int64(len(parts[idx])) {
+			rem -= int64(len(parts[idx]))
+			idx++
+		}
+		stream.partIdx = idx
+		stream.partOff = rem
+	}
+	dst := unsafe.Slice(buffer, int(length))
+	written := 0
+	for written < len(dst) && stream.partIdx < len(parts) {
+		part := parts[stream.partIdx]
+		if stream.partOff >= int64(len(part)) {
+			stream.partIdx++
+			stream.partOff = 0
+			continue
+		}
+		copied := copy(dst[written:], part[stream.partOff:])
+		written += copied
+		stream.partOff += int64(copied)
+		if stream.partOff >= int64(len(part)) {
+			stream.partIdx++
+			stream.partOff = 0
+		}
+	}
+	stream.offset += int64(written)
+	if read != nil {
+		*read = uint32(written)
+	}
+	if uint32(written) < count {
+		return 1
+	}
+	return 0
+}
+
 // streamRead 读取最多指定字节的完整响应内容，热路径零Defer免锁零拷贝读取只读内存与多段切片
 // 入参: self 原生流地址, buffer 输出缓冲区, count 读取上限, read 已读字节数输出
 // 返回: uintptr HRESULT结果
@@ -425,6 +523,34 @@ func streamRead(self uintptr, buffer *byte, count uint32, read *uint32) uintptr 
 		return 0x80004005
 	}
 	stream.mu.Lock()
+	var hr uintptr
+	if stream.immutable {
+		if len(stream.parts) == 0 {
+			if stream.offset >= stream.size {
+				hr = 1
+			} else {
+				end := min(stream.offset+min(int64(count), stream.size-stream.offset), int64(len(stream.mem)))
+				if stream.offset >= end {
+					hr = 1
+				} else {
+					dst := unsafe.Slice(buffer, int(end-stream.offset))
+					n := copy(dst, stream.mem[stream.offset:end])
+					stream.offset += int64(n)
+					if read != nil {
+						*read = uint32(n)
+					}
+					if uint32(n) < count {
+						hr = 1
+					}
+				}
+			}
+		} else {
+			hr = readStreamParts(stream, stream.parts, stream.size, nil, buffer, count, read)
+		}
+		stream.mu.Unlock()
+		releaseDirect(self, stream)
+		return hr
+	}
 	s := stream.spool
 	var size int64
 	var sErr error
@@ -438,51 +564,8 @@ func streamRead(self uintptr, buffer *byte, count uint32, read *uint32) uintptr 
 		size, sErr, mem, parts, file = s.size, s.err, s.memory, s.parts, s.file
 		s.mu.Unlock()
 	}
-	var hr uintptr
 	if len(parts) > 0 {
-		if stream.offset >= size {
-			if sErr != nil {
-				hr = 0x8003001e
-			} else {
-				hr = 1
-			}
-		} else {
-			length := min(int64(count), size-stream.offset)
-			if stream.partIdx < 0 {
-				rem := stream.offset
-				idx := 0
-				for idx < len(parts) && rem >= int64(len(parts[idx])) {
-					rem -= int64(len(parts[idx]))
-					idx++
-				}
-				stream.partIdx = idx
-				stream.partOff = rem
-			}
-			dst := unsafe.Slice(buffer, int(length))
-			written := 0
-			for written < len(dst) && stream.partIdx < len(parts) {
-				part := parts[stream.partIdx]
-				if stream.partOff >= int64(len(part)) {
-					stream.partIdx++
-					stream.partOff = 0
-					continue
-				}
-				copied := copy(dst[written:], part[stream.partOff:])
-				written += copied
-				stream.partOff += int64(copied)
-				if stream.partOff >= int64(len(part)) {
-					stream.partIdx++
-					stream.partOff = 0
-				}
-			}
-			stream.offset += int64(written)
-			if read != nil {
-				*read = uint32(written)
-			}
-			if uint32(written) < count {
-				hr = 1
-			}
-		}
+		hr = readStreamParts(stream, parts, size, sErr, buffer, count, read)
 	} else if file == nil {
 		if stream.offset >= size {
 			if sErr != nil {
@@ -530,13 +613,17 @@ func streamSeek(self uintptr, offset int64, origin uint32, position *uint64) uin
 	case 1:
 		next += stream.offset
 	case 2:
-		s := stream.spool
-		if s.immutable || s.done.Load() {
-			next += s.size
+		if stream.immutable {
+			next += stream.size
 		} else {
-			s.mu.Lock()
-			next += s.size
-			s.mu.Unlock()
+			s := stream.spool
+			if s.immutable || s.done.Load() {
+				next += s.size
+			} else {
+				s.mu.Lock()
+				next += s.size
+				s.mu.Unlock()
+			}
 		}
 	default:
 		hr = 0x80030001
@@ -569,14 +656,18 @@ func streamGetStat(self uintptr, out *streamStat, flags uint32) uintptr {
 	if !ok || addRefPositive(&stream.refs) == 0 {
 		return 0x80004005
 	}
-	s := stream.spool
 	var size int64
-	if s.immutable || s.done.Load() {
-		size = s.size
+	if stream.immutable {
+		size = stream.size
 	} else {
-		s.mu.Lock()
-		size = s.size
-		s.mu.Unlock()
+		s := stream.spool
+		if s.immutable || s.done.Load() {
+			size = s.size
+		} else {
+			s.mu.Lock()
+			size = s.size
+			s.mu.Unlock()
+		}
 	}
 	*out = streamStat{Type: 2, Size: uint64(size)}
 	releaseDirect(self, stream)
@@ -603,7 +694,14 @@ func streamClone(self uintptr, out **comObject) (result uintptr) {
 	defer releaseDirect(self, stream)
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
-	cloned, err := stream.spool.native(stream.offset)
+	var cloned *comObject
+	var err error
+	if stream.owner != nil {
+		stream.owner.refs.Add(1)
+		cloned, err = stream.owner.open(stream.offset, stream.mem, stream.parts, stream.size)
+	} else {
+		cloned, err = stream.spool.native(stream.offset)
+	}
 	if err != nil {
 		return 0x80004005
 	}
@@ -1033,6 +1131,45 @@ func (s *responseSpool) dropStream() {
 	}
 }
 
+// open 创建共享不可变切片与所有权计数的原生IStream，调用方需预先持有refs计数
+// 入参: offset 初始偏移, mem 单块只读切片, parts 多段只读切片, size 总字节数
+// 返回: *comObject 原生流, error 创建错误
+func (o *immutableStreamOwner) open(offset int64, mem []byte, parts [][]byte, size int64) (*comObject, error) {
+	stream := &nativeStream{
+		table:     &streamTable,
+		immutable: true,
+		offset:    offset,
+		size:      size,
+		mem:       mem,
+		parts:     parts,
+		partIdx:   -1,
+		owner:     o,
+	}
+	stream.refs.Store(1)
+	stream.pin.Pin(stream)
+	p := uintptr(unsafe.Pointer(stream))
+	registerStream(p, stream)
+	if err := o.pool.createFTM(p, &stream.marshal); err != nil {
+		releaseDirect(p, stream)
+		return nil, err
+	}
+	return (*comObject)(unsafe.Pointer(stream)), nil
+}
+
+// release 递减不可变流引用计数并在归零时取消请求上下文及触发完成回调
+func (o *immutableStreamOwner) release() {
+	if o.refs.Add(-1) == 0 {
+		cancel := o.cancel
+		onDone := o.onDone
+		o.cancel = nil
+		o.onDone = nil
+		if cancel != nil {
+			cancel()
+		}
+		invokeDiscard(onDone)
+	}
+}
+
 // native 在并发MTA工作池创建支持跨线程封送的COM只读流
 // 入参: offset 初始偏移
 // 返回: *comObject 原生流, error 创建错误
@@ -1043,8 +1180,33 @@ func (s *responseSpool) native(offset int64) (*comObject, error) {
 	s.mu.Lock()
 	s.refs++
 	s.streamRefs++
+	immutable := (s.immutable || s.done.Load()) && s.file == nil && s.err == nil
+	var size int64
+	var mem []byte
+	var parts [][]byte
+	if immutable {
+		size, mem, parts = s.size, s.memory, s.parts
+	}
 	s.mu.Unlock()
-	stream := &nativeStream{table: &streamTable, spool: s, offset: offset, partIdx: -1}
+	if immutable && len(parts) > 0 {
+		total, nonEmpty, single := resourcePartsInfo(parts)
+		size = total
+		if nonEmpty == 0 {
+			mem, parts = nil, nil
+		} else if nonEmpty == 1 {
+			mem, parts = single, nil
+		}
+	}
+	stream := &nativeStream{
+		table:     &streamTable,
+		immutable: immutable,
+		spool:     s,
+		offset:    offset,
+		size:      size,
+		mem:       mem,
+		parts:     parts,
+		partIdx:   -1,
+	}
 	stream.refs.Store(1)
 	stream.pin.Pin(stream)
 	p := uintptr(unsafe.Pointer(stream))

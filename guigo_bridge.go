@@ -66,9 +66,12 @@ const bridgeScriptCore = `(() => {
 		const bodies = [];
 		const seen = new Set();
 		const path = [];
+		let hasBlob = false;
 		const visit = (value, converted = false) => {
 			if (value instanceof Blob || value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
-				const body = value instanceof Blob ? value : ArrayBuffer.isView(value) ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : new Uint8Array(value);
+				const isBlob = value instanceof Blob;
+				if (isBlob) hasBlob = true;
+				const body = isBlob ? value : ArrayBuffer.isView(value) ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : new Uint8Array(value);
 				parts.push({path:path.slice(), size:body.size ?? body.byteLength});
 				bodies.push(body);
 				return null;
@@ -118,10 +121,21 @@ const bridgeScriptCore = `(() => {
 		if (!parts.length) return {args:value};
 		const header = textEncoder.encode(JSON.stringify({args:value, parts}));
 		if (header.length > 4 * 1024 * 1024) throw new RangeError("binary header too large");
-		const prefix = new Uint8Array(4);
-		new DataView(prefix.buffer).setUint32(0, header.length, true);
 		const size = 4 + header.length + parts.reduce((total, part) => total + part.size, 0);
 		if (size > 128 * 1024 * 1024) throw new RangeError("binary payload too large");
+		if (!hasBlob) {
+			const frame = new Uint8Array(size);
+			new DataView(frame.buffer).setUint32(0, header.length, true);
+			frame.set(header, 4);
+			let offset = 4 + header.length;
+			for (const item of bodies) {
+				frame.set(item, offset);
+				offset += item.byteLength;
+			}
+			return {parts:[frame], size};
+		}
+		const prefix = new Uint8Array(4);
+		new DataView(prefix.buffer).setUint32(0, header.length, true);
 		return {parts:[prefix, header, ...bodies], size};
 	};
 	const cancel = id => {
@@ -187,7 +201,7 @@ const bridgeScriptCore = `(() => {
 				if (data.parts) release = await reserve(data.size, signal);
 				try {
 					if (closed) throw new Error("document closed");
-					const body = data.parts ? new Blob(data.parts) : null;
+					const body = data.parts ? (data.parts.length === 1 && !(data.parts[0] instanceof Blob) ? data.parts[0] : new Blob(data.parts)) : null;
 					return await new Promise((resolve, reject) => {
 						const id = String(++serial);
 						const abort = () => {
@@ -201,7 +215,8 @@ const bridgeScriptCore = `(() => {
 						const cleanup = () => signal?.removeEventListener("abort", abort);
 						const upload = async () => {
 							try {
-								const response = await transport.fetch("/__guigo/call", {method:"POST", body:transport.body ? await transport.body(body) : body, signal, headers:{"X-Guigo-Length":String(data.size), "X-Guigo-Token":bridgeToken, "X-Guigo-Id":id, "X-Guigo-Name":encodeURIComponent(name)}});
+								const payload = body instanceof Blob && transport.body ? await transport.body(body) : body;
+								const response = await transport.fetch("/__guigo/call", {method:"POST", body:payload, signal, headers:{"X-Guigo-Length":String(data.size), "X-Guigo-Token":bridgeToken, "X-Guigo-Id":id, "X-Guigo-Name":encodeURIComponent(name)}});
 								if (!response.ok) throw new Error("binary call failed");
 								settle(await response.json());
 							} catch (error) {
@@ -242,8 +257,12 @@ const bridgeScriptCore = `(() => {
 					let body;
 					if (data.parts) {
 						headers["X-Guigo-Length"] = String(data.size);
-						const blob = new Blob(data.parts);
-						body = transport.body ? await transport.body(blob) : blob;
+						if (data.parts.length === 1 && !(data.parts[0] instanceof Blob)) {
+							body = data.parts[0];
+						} else {
+							const blob = new Blob(data.parts);
+							body = transport.body ? await transport.body(blob) : blob;
+						}
 					} else {
 						headers["X-Guigo-Format"] = "json";
 						if (data.args !== null && data.args !== undefined) {

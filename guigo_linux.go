@@ -38,16 +38,20 @@ import (
 	"github.com/ebitengine/purego"
 )
 
-// 内部资源来源、外网拦截规则与缓存标识、桌面快捷键抑制脚本与关闭状态检查间隔毫秒数
+// 内部资源来源、外网拦截规则与缓存标识、桌面快捷键抑制脚本、缓冲池上限、硬件加速策略与关闭检查间隔毫秒数
 const (
 	resourceOrigin             = "guigo://localhost"
 	linuxBlockExternalFilterID = "guigo-block-external"
 	linuxBlockExternalRules    = `[{"trigger":{"url-filter":"^http://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^https://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^ws://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^wss://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^ftp://"},"action":{"type":"block"}}]`
 	linuxDesktopShortcutScript = `window.addEventListener("keydown",event=>{if(event.defaultPrevented||event.isComposing)return;const key=event.key.toLowerCase();if(key==="f5"||(event.ctrlKey||event.metaKey)&&!event.altKey&&key==="r"||event.altKey&&!event.ctrlKey&&!event.metaKey&&(key==="arrowleft"||key==="arrowright"))event.preventDefault();});`
 	linuxCloseTimeoutMS        = 1500
+	maxPooledLinuxMsgCap       = 2 << 20
+	maxPooledLinuxScriptCap    = 2 << 20
+	linuxHardwareAccelAlways   = 0
+	linuxHardwareAccelNever    = 1
 )
 
-// Linux应用宿主全局运行状态、固定原生线程、代际标识与原生回调表
+// Linux应用宿主全局运行状态、固定原生线程、代际标识、复用缓冲池与原生回调表
 var (
 	activeApp       atomic.Pointer[nativeApp]
 	linuxRunning    atomic.Bool
@@ -56,7 +60,17 @@ var (
 	linuxAppIDs     atomic.Uint64
 	linuxWindowIDs  atomic.Uint64
 	linuxSessionIDs atomic.Uint64
-	linuxCallbacks  = struct {
+	linuxMsgBufPool = sync.Pool{
+		New: func() any {
+			return &linuxByteBuffer{data: make([]byte, 0, 4096)}
+		},
+	}
+	linuxScriptBufPool = sync.Pool{
+		New: func() any {
+			return &linuxByteBuffer{data: make([]byte, 0, 4096)}
+		},
+	}
+	linuxCallbacks = struct {
 		tick, closing, closed, loaded, message, scheme, headers, policy, failed, dialog, drop, loadFailed, startup uintptr
 		titleChanged, titlePosition, dragPosition, filterLoaded, filterSaved, dialogShutdown, responsive           uintptr
 		closeTimeout, contextMenu, bytesFree                                                                       uintptr
@@ -153,9 +167,11 @@ type nativeWindow struct {
 	closeRequested                             bool
 	closeTimer                                 uint32
 	unresponsive                               bool
+	unresponsiveFlag                           atomic.Bool
 	processFailing                             bool
 	printTrack                                 printTracker
 	events                                     eventQueue
+	webMessages                                linuxWebMessageQueue
 	resources                                  map[uintptr]bool
 	printModalDepth                            int
 	destroyPending                             bool
@@ -197,6 +213,28 @@ type linuxDragHandle struct {
 	region Rect
 }
 
+// linuxByteBuffer 保存可池化复用的Linux消息与脚本拼接字节缓冲
+type linuxByteBuffer struct {
+	data []byte
+}
+
+// linuxWebMessageItem 保存待后台工作Goroutine解码与路由的原始页面消息字节
+type linuxWebMessageItem struct {
+	buf        *linuxByteBuffer
+	generation uint64
+	calls      *callQueue
+}
+
+// linuxWebMessageQueue 管理Linux窗口FIFO页面消息缓冲队列与专属解码工作Goroutine
+type linuxWebMessageQueue struct {
+	mu      sync.Mutex
+	items   []linuxWebMessageItem
+	drain   []linuxWebMessageItem
+	notify  chan struct{}
+	closed  bool
+	started bool
+}
+
 // init 注册进程生命周期内复用的原生回调
 func init() {
 	linuxCallbacks.tick = purego.NewCallback(linuxTick)
@@ -222,6 +260,70 @@ func init() {
 	linuxCallbacks.closeTimeout = purego.NewCallback(linuxCloseTimeout)
 	linuxCallbacks.contextMenu = purego.NewCallback(linuxContextMenu)
 	linuxCallbacks.bytesFree = purego.NewCallback(linuxBytesFree)
+}
+
+// acquireLinuxMsgBuffer 扫描原生零结尾字节指针并复制进池化解码缓冲
+// 入参: p 原生零结尾UTF8字节指针
+// 返回: *linuxByteBuffer 池化消息缓冲
+func acquireLinuxMsgBuffer(p *byte) *linuxByteBuffer {
+	buf := linuxMsgBufPool.Get().(*linuxByteBuffer)
+	buf.data = buf.data[:0]
+	if p == nil {
+		return buf
+	}
+	var length uintptr
+	for *(*byte)(unsafe.Add(unsafe.Pointer(p), length)) != 0 {
+		length++
+	}
+	if length > 0 {
+		buf.data = append(buf.data, unsafe.Slice(p, length)...)
+	}
+	return buf
+}
+
+// releaseLinuxMsgBuffer 将不超过容量上限的消息缓冲归还缓冲池
+// 入参: buf 池化消息缓冲
+func releaseLinuxMsgBuffer(buf *linuxByteBuffer) {
+	if buf == nil || cap(buf.data) > maxPooledLinuxMsgCap {
+		return
+	}
+	buf.data = buf.data[:0]
+	linuxMsgBufPool.Put(buf)
+}
+
+// acquireLinuxScriptBuffer 从缓冲池取出已复位的脚本拼接缓冲
+// 返回: *linuxByteBuffer 池化脚本缓冲
+func acquireLinuxScriptBuffer() *linuxByteBuffer {
+	buf := linuxScriptBufPool.Get().(*linuxByteBuffer)
+	buf.data = buf.data[:0]
+	return buf
+}
+
+// releaseLinuxScriptBuffer 将不超过容量上限的脚本缓冲归还缓冲池
+// 入参: buf 池化脚本缓冲
+func releaseLinuxScriptBuffer(buf *linuxByteBuffer) {
+	if buf == nil || cap(buf.data) > maxPooledLinuxScriptCap {
+		return
+	}
+	buf.data = buf.data[:0]
+	linuxScriptBufPool.Put(buf)
+}
+
+// linuxEnvEnabled 判断环境变量是否显式开启，非空且不为0时视为开启
+// 入参: key 环境变量名称
+// 返回: bool 是否开启
+func linuxEnvEnabled(key string) bool {
+	v := strings.TrimSpace(os.Getenv(key))
+	return v != "" && v != "0"
+}
+
+// linuxHardwareAccelPolicy 结合无GPU软件渲染环境变量计算WebKitGTK6安全硬件加速策略
+// 返回: int32 WebKitHardwareAccelerationPolicy枚举值
+func linuxHardwareAccelPolicy() int32 {
+	if linuxEnvEnabled("WEBKIT_DISABLE_COMPOSITING_MODE") || linuxEnvEnabled("LIBGL_ALWAYS_SOFTWARE") {
+		return linuxHardwareAccelNever
+	}
+	return linuxHardwareAccelAlways
 }
 
 // supportsWindowMaterial 查询当前平台是否提供指定窗口材质
@@ -671,7 +773,7 @@ func linuxLoadedPage(view uintptr, event int32, data uintptr) {
 	if n == nil || n.isClosed() {
 		return
 	}
-	n.unresponsive = false
+	n.setUnresponsive(false)
 	switch event {
 	case 0, 1:
 		n.navigating = true
@@ -706,7 +808,7 @@ func linuxLoadedPage(view uintptr, event int32, data uintptr) {
 	}
 }
 
-// linuxMessage 解析页面消息并启动异步调用
+// linuxMessage 在GTK主线程快速拷贝原始消息至池化缓冲并交给后台FIFO工作Goroutine解码与路由
 // 入参: manager 内容管理器, value JavaScript值, data 用户数据
 func linuxMessage(manager, value, data uintptr) {
 	a := activeApp.Load()
@@ -717,73 +819,14 @@ func linuxMessage(manager, value, data uintptr) {
 	if n == nil || n.isClosed() || !localURL(webkit.URI(n.view)) {
 		return
 	}
-	p := webkit.JSText(value)
-	raw := nativeString(p)
-	glib.Free(unsafe.Pointer(p))
-	var received struct {
-		envelope
-		Token string `json:"token"`
-	}
-	if err := json.Unmarshal([]byte(raw), &received); err != nil {
-		n.reportError(err)
-		return
-	}
-	if subtle.ConstantTimeCompare([]byte(received.Token), []byte(n.bridgeToken)) != 1 {
-		return
-	}
-	n.unresponsive = false
-	message := received.envelope
 	calls := n.calls
 	if calls == nil {
 		return
 	}
-	switch message.Type {
-	case "notify":
-		if n.options.OnNotify != nil && message.Name != "" {
-			calls.enqueueNotify(message.Name, message.Args, n.options.OnNotify, n.reportError)
-		}
-	case "cancel":
-		calls.remove(message.ID)
-	case "accept":
-		calls.accept(message.ID)
-	case "call":
-		call, err := calls.add(message)
-		if err != nil {
-			buf, raw, _ := marshalReplyBuffer(envelope{Type: "reply", ID: message.ID, Error: err.Error()})
-			script := n.receiveScript(raw)
-			releaseJSONBuffer(buf)
-			n.evaluate(script)
-			return
-		}
-		if message.Binary {
-			buf, raw, _ := marshalReplyBuffer(envelope{Type: "upload", ID: message.ID})
-			script := n.receiveScript(raw)
-			releaseJSONBuffer(buf)
-			n.evaluate(script)
-			return
-		}
-		generation := n.generation
-		go func() {
-			reply := calls.run(call, n.options.Bindings, nil, 0)
-			needAck := reply.NeedAck
-			buf, raw, ok := marshalReplyBuffer(reply)
-			if needAck && !ok {
-				calls.finish(call)
-				needAck = false
-			}
-			script := n.receiveScript(raw)
-			releaseJSONBuffer(buf)
-			if err := n.enqueue(func() {
-				if !n.isClosed() && generation == n.generation && n.pageCtx.Err() == nil {
-					n.evaluate(script)
-				} else if needAck {
-					calls.remove(message.ID)
-				}
-			}); err != nil && needAck {
-				calls.remove(message.ID)
-			}
-		}()
-	}
+	p := webkit.JSText(value)
+	buf := acquireLinuxMsgBuffer(p)
+	glib.Free(unsafe.Pointer(p))
+	n.webMessages.push(linuxWebMessageItem{buf: buf, generation: n.generation, calls: calls}, n.handleWebMessage)
 }
 
 // linuxClosing 截获用户关闭请求
@@ -821,7 +864,7 @@ func linuxResponsiveChanged(view, property, data uintptr) {
 	if n == nil || n.isClosed() || webkit.Responsive == nil {
 		return
 	}
-	n.unresponsive = webkit.Responsive(view) == 0
+	n.setUnresponsive(webkit.Responsive(view) == 0)
 	if n.unresponsive && n.closeRequested {
 		n.clearCloseTimer()
 		n.closeRequested = false
@@ -841,7 +884,7 @@ func linuxCloseTimeout(data uintptr) uintptr {
 		n.closeTimer = 0
 		n.closeRequested = false
 		if n.unresponsive || n.view == 0 || (webkit.Responsive != nil && webkit.Responsive(n.view) == 0) {
-			n.unresponsive = true
+			n.setUnresponsive(true)
 			n.destroy()
 		}
 	}
@@ -1528,6 +1571,91 @@ func (s *linuxWebSession) finishFilter(filter uintptr, err error) {
 	}
 }
 
+// push 非阻塞追加原始页面消息并按需拉起窗口专属FIFO解码工作Goroutine
+// 入参: item 原始消息载荷, runner 后台解码与路由回调
+// 返回: bool 是否成功入队
+func (q *linuxWebMessageQueue) push(item linuxWebMessageItem, runner func(linuxWebMessageItem)) bool {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		releaseLinuxMsgBuffer(item.buf)
+		return false
+	}
+	q.items = append(q.items, item)
+	if !q.started {
+		q.started = true
+		q.notify = make(chan struct{}, 1)
+		go q.loop(runner)
+	}
+	select {
+	case q.notify <- struct{}{}:
+	default:
+	}
+	q.mu.Unlock()
+	return true
+}
+
+// loop 在后台工作Goroutine按严格到达顺序排空并路由页面消息，窗口关闭时释放残余缓冲退出
+// 入参: runner 后台解码与路由回调
+func (q *linuxWebMessageQueue) loop(runner func(linuxWebMessageItem)) {
+	for {
+		q.mu.Lock()
+		if q.closed {
+			leftover := q.items
+			q.items = nil
+			q.drain = nil
+			q.mu.Unlock()
+			for _, item := range leftover {
+				releaseLinuxMsgBuffer(item.buf)
+			}
+			return
+		}
+		if len(q.items) == 0 {
+			ch := q.notify
+			q.mu.Unlock()
+			<-ch
+			continue
+		}
+		batch := q.items
+		q.items = q.drain[:0]
+		q.drain = nil
+		q.mu.Unlock()
+		for _, item := range batch {
+			runner(item)
+		}
+		clear(batch)
+		q.mu.Lock()
+		if !q.closed && q.drain == nil && cap(batch) <= 1024 {
+			q.drain = batch[:0]
+		}
+		q.mu.Unlock()
+	}
+}
+
+// close 关闭页面消息队列，唤醒退出后台工作Goroutine并回收未处理缓冲
+func (q *linuxWebMessageQueue) close() {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return
+	}
+	q.closed = true
+	leftover := q.items
+	q.items = nil
+	q.drain = nil
+	notify := q.notify
+	q.mu.Unlock()
+	if notify != nil {
+		select {
+		case notify <- struct{}{}:
+		default:
+		}
+	}
+	for _, item := range leftover {
+		releaseLinuxMsgBuffer(item.buf)
+	}
+}
+
 // setup 在固定原生线程构建GTK窗口、WebKit视图、外网拦截及事件路由
 // 入参: dir 数据目录绝对路径
 // 返回: error 创建错误
@@ -1632,6 +1760,7 @@ func (n *nativeWindow) destroy() {
 		n.clearCloseTimer()
 		n.closeRequested = false
 		n.events.close()
+		n.webMessages.close()
 		n.cancel()
 		if n.pageCancel != nil {
 			n.pageCancel()
@@ -1762,7 +1891,7 @@ func (n *nativeWindow) applyBackgroundColor() {
 	webkit.SetBackgroundColor(n.view, &rgba)
 }
 
-// configureViewSettings 配置WebKitGTK桌面应用设置，关闭滑动导航并按选项控制开发者工具
+// configureViewSettings 配置WebKitGTK桌面应用设置，关闭滑动导航、按安全策略配置硬件加速并按选项控制开发者工具
 func (n *nativeWindow) configureViewSettings() {
 	settings := webkit.ViewSettings(n.view)
 	if settings == 0 {
@@ -1771,6 +1900,9 @@ func (n *nativeWindow) configureViewSettings() {
 	webkit.SetDevTools(settings, linuxBool(n.options.DevTools))
 	if webkit.SetSwipeNav != nil {
 		webkit.SetSwipeNav(settings, 0)
+	}
+	if webkit.SetHardwareAccel != nil {
+		webkit.SetHardwareAccel(settings, linuxHardwareAccelPolicy())
 	}
 }
 
@@ -1849,38 +1981,186 @@ func (n *nativeWindow) newPage() {
 	n.events.setReady(false)
 }
 
-// receiveScript 使用预缓存接收前缀构造携带接收凭据的页面消息投递脚本
+// setUnresponsive 在GTK主线程同步更新窗口无响应状态及其原子镜像
+// 入参: value 是否无响应
+func (n *nativeWindow) setUnresponsive(value bool) {
+	n.unresponsive = value
+	n.unresponsiveFlag.Store(value)
+}
+
+// markResponsiveAsync 在后台Goroutine完成鉴权后按需投递至GTK主线程复位无响应状态
+func (n *nativeWindow) markResponsiveAsync() {
+	if !n.unresponsiveFlag.Load() {
+		return
+	}
+	if n.app == nil {
+		n.unresponsiveFlag.Store(false)
+		return
+	}
+	_ = n.enqueue(func() {
+		n.setUnresponsive(false)
+	})
+}
+
+// acquireReceiveScript 复用池化缓冲构造携带接收凭据的页面消息投递脚本字节
 // 入参: raw JSON消息字节
-// 返回: string 可执行脚本
-func (n *nativeWindow) receiveScript(raw []byte) string {
+// 返回: *linuxByteBuffer 池化脚本缓冲
+func (n *nativeWindow) acquireReceiveScript(raw []byte) *linuxByteBuffer {
 	prefix := n.receivePrefix
 	if prefix == "" {
 		prefix = "window.__guigoReceive?.(" + bridgeScriptQuoted(n.receiveToken) + ","
 	}
-	var b strings.Builder
-	b.Grow(len(prefix) + len(raw) + 1)
-	b.WriteString(prefix)
-	b.Write(raw)
-	b.WriteByte(')')
-	return b.String()
+	buf := acquireLinuxScriptBuffer()
+	need := len(prefix) + len(raw) + 1
+	if cap(buf.data) < need {
+		buf.data = make([]byte, 0, need)
+	}
+	buf.data = append(buf.data, prefix...)
+	buf.data = append(buf.data, raw...)
+	buf.data = append(buf.data, ')')
+	return buf
 }
 
-// evaluate 在原生主线程以精确字节长度执行已构造的页面消息脚本
-// 入参: script 可执行脚本
-func (n *nativeWindow) evaluate(script string) {
-	webkit.Evaluate(n.view, script, int64(len(script)), 0, 0, 0, 0, 0)
+// receiveScript 使用预缓存接收前缀与池化缓冲构造携带接收凭据的页面消息投递脚本
+// 入参: raw JSON消息字节
+// 返回: string 可执行脚本
+func (n *nativeWindow) receiveScript(raw []byte) string {
+	buf := n.acquireReceiveScript(raw)
+	script := string(buf.data)
+	releaseLinuxScriptBuffer(buf)
+	return script
 }
 
-// evaluateEventBatch 在原生主线程将一批积压事件合并为单条信封并一次求值发送
+// evaluateBuffer 在原生主线程以零字符串拷贝方式执行池化脚本缓冲
+// 入参: buf 池化脚本缓冲
+func (n *nativeWindow) evaluateBuffer(buf *linuxByteBuffer) {
+	if buf == nil || len(buf.data) == 0 || n.view == 0 {
+		return
+	}
+	script := unsafe.String(&buf.data[0], len(buf.data))
+	webkit.Evaluate(n.view, script, int64(len(buf.data)), 0, 0, 0, 0, 0)
+	runtime.KeepAlive(buf)
+}
+
+// evaluateEnvelopeAsync 在后台完成信封JSON编码与池化脚本拼接后投递GTK主线程执行
+// 入参: generation 页面代际, reply 待发送信封, cancelQueue 失败待取消调用队列, cancelID 失败待取消调用标识
+func (n *nativeWindow) evaluateEnvelopeAsync(generation uint64, reply envelope, cancelQueue *callQueue, cancelID string) {
+	jb, raw, _ := marshalReplyBuffer(reply)
+	scriptBuf := n.acquireReceiveScript(raw)
+	releaseJSONBuffer(jb)
+	err := n.enqueueCleanup(func() {
+		defer releaseLinuxScriptBuffer(scriptBuf)
+		if !n.isClosed() && generation == n.generation && n.pageCtx != nil && n.pageCtx.Err() == nil {
+			n.evaluateBuffer(scriptBuf)
+		} else if cancelQueue != nil {
+			cancelQueue.remove(cancelID)
+		}
+	}, func() {
+		releaseLinuxScriptBuffer(scriptBuf)
+		if cancelQueue != nil {
+			cancelQueue.remove(cancelID)
+		}
+	})
+	if err != nil {
+		releaseLinuxScriptBuffer(scriptBuf)
+		if cancelQueue != nil {
+			cancelQueue.remove(cancelID)
+		}
+	}
+}
+
+// runWebMessageCall 在后台Goroutine执行业务调用并将结果池化编码后投递GTK主线程发送
+// 入参: calls 页面调用队列, call 待执行调用, generation 页面代际, id 调用标识
+func (n *nativeWindow) runWebMessageCall(calls *callQueue, call *pendingCall, generation uint64, id string) {
+	reply := calls.run(call, n.options.Bindings, nil, 0)
+	needAck := reply.NeedAck
+	jb, raw, ok := marshalReplyBuffer(reply)
+	if needAck && !ok {
+		calls.finish(call)
+		needAck = false
+	}
+	scriptBuf := n.acquireReceiveScript(raw)
+	releaseJSONBuffer(jb)
+	err := n.enqueueCleanup(func() {
+		defer releaseLinuxScriptBuffer(scriptBuf)
+		if !n.isClosed() && generation == n.generation && n.pageCtx != nil && n.pageCtx.Err() == nil {
+			n.evaluateBuffer(scriptBuf)
+		} else if needAck {
+			calls.remove(id)
+		}
+	}, func() {
+		releaseLinuxScriptBuffer(scriptBuf)
+		if needAck {
+			calls.remove(id)
+		}
+	})
+	if err != nil {
+		releaseLinuxScriptBuffer(scriptBuf)
+		if needAck {
+			calls.remove(id)
+		}
+	}
+}
+
+// handleWebMessage 在后台工作Goroutine执行JSON反序列化、凭据校验与命令路由
+// 入参: item 原始页面消息项
+func (n *nativeWindow) handleWebMessage(item linuxWebMessageItem) {
+	var received struct {
+		envelope
+		Token string `json:"token"`
+	}
+	unmarshalErr := json.Unmarshal(item.buf.data, &received)
+	releaseLinuxMsgBuffer(item.buf)
+	if unmarshalErr != nil {
+		n.reportError(unmarshalErr)
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(received.Token), []byte(n.bridgeToken)) != 1 {
+		return
+	}
+	if n.isClosed() {
+		return
+	}
+	n.markResponsiveAsync()
+	calls := item.calls
+	if calls == nil {
+		return
+	}
+	message := received.envelope
+	switch message.Type {
+	case "notify":
+		if n.options.OnNotify != nil && message.Name != "" {
+			calls.enqueueNotify(message.Name, message.Args, n.options.OnNotify, n.reportError)
+		}
+	case "cancel":
+		calls.remove(message.ID)
+	case "accept":
+		calls.accept(message.ID)
+	case "call":
+		call, err := calls.add(message)
+		if err != nil {
+			n.evaluateEnvelopeAsync(item.generation, envelope{Type: "reply", ID: message.ID, Error: err.Error()}, nil, "")
+			return
+		}
+		if message.Binary {
+			n.evaluateEnvelopeAsync(item.generation, envelope{Type: "upload", ID: message.ID}, calls, message.ID)
+			return
+		}
+		go n.runWebMessageCall(calls, call, item.generation, message.ID)
+	}
+}
+
+// evaluateEventBatch 在原生主线程将一批积压事件合并为单条信封并复用池化脚本缓冲一次求值发送
 // 入参: batch 待发送事件切片
 func (n *nativeWindow) evaluateEventBatch(batch [][]byte) {
 	if len(batch) == 0 || n.view == 0 {
 		return
 	}
 	jb, raw := buildEventBatchBuffer(batch)
-	script := n.receiveScript(raw)
+	scriptBuf := n.acquireReceiveScript(raw)
 	releaseJSONBuffer(jb)
-	n.evaluate(script)
+	n.evaluateBuffer(scriptBuf)
+	releaseLinuxScriptBuffer(scriptBuf)
 }
 
 // flushEvents 在原生主线程排空待发事件队列并批合并发送
@@ -2057,7 +2337,7 @@ func (n *nativeWindow) requestClose() {
 		return
 	}
 	if webkit.Responsive != nil {
-		n.unresponsive = webkit.Responsive(n.view) == 0
+		n.setUnresponsive(webkit.Responsive(n.view) == 0)
 	}
 	if n.closeRequested {
 		if n.unresponsive {

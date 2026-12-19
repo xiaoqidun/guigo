@@ -101,7 +101,7 @@ var (
 // 返回: any 可JSON编码的值或Result, error 错误信息
 type HandlerFunc func(context.Context, any) (any, error)
 
-// Result 保存调用结果，RawBytes或RawParts非空时供callRaw单次HTTP响应直出，Discard在未交付或原始响应写完后释放资源
+// Result 保存调用结果，RawBytes或RawParts非空时供callRaw单次HTTP响应零拷贝直出原始JSON或二进制载荷，Discard在未交付或原始响应写完后释放资源
 type Result struct {
 	Value       any
 	RawBytes    []byte
@@ -170,7 +170,7 @@ type AppOptions struct {
 // Icon与IconPath互斥且为空时沿用应用默认图标；Hidden为真时首屏加载完成后保持隐藏，可用Activate恢复
 // Width/Height零值默认1024x768，Min/Max零值不限，FixedSize生效时忽略Maximized
 // Handler非空时忽略FS；FastResourceHandler在原生UI线程同步调用，不可阻塞或重入窗口方法，命中纯内存或无体响应时免后台调度直出，未命中时依次回退ResourceHandler、Handler或FS
-// MaxFastMemoryStreamBytes限制纯内存原生流直出阈值，零值默认4MiB；MaxConcurrentCalls限制页面调用并发上限，非正值默认max(32,GOMAXPROCS*2)；DirectCalls指定不占并发槽的轻量调用名
+// MaxFastMemoryStreamBytes限制纯内存原生流直出阈值，零值默认256KiB；MaxConcurrentCalls限制页面调用并发上限，非正值默认max(32,GOMAXPROCS*2)；DirectCalls指定不占并发槽的轻量调用名
 // DevTools为假时按桌面应用关闭开发者工具、浏览器状态条、滑动导航、浏览器快捷键并仅保留编辑区右键菜单
 // OnNotify异步保序处理页面通过window.guigo.notify(name, args)发出的单向无回包通知
 // OnProcessFailed在浏览器或渲染进程异常终止导致窗口销毁前触发，允许宿主记录或提示后再销毁窗口
@@ -290,13 +290,14 @@ type eventItem struct {
 
 // eventQueue 管理窗口有界待发事件队列与合并唤醒状态
 type eventQueue struct {
-	mu        sync.Mutex
-	items     [][]byte
-	drain     [][]byte
-	waiters   chan struct{}
-	ready     bool
-	scheduled bool
-	closed    bool
+	mu         sync.Mutex
+	items      [][]byte
+	drain      [][]byte
+	waiters    chan struct{}
+	generation uint64
+	ready      bool
+	scheduled  bool
+	closed     bool
 }
 
 // jsonBuffer 绑定池化字节缓冲与关闭HTML转义的JSON编码器
@@ -1313,19 +1314,42 @@ func (q *eventQueue) setReady(ready bool) [][]byte {
 	return batch
 }
 
-// drainBatch 在主线程移交当前全部待发事件独占所有权，消费后通过recycleBatch归还复用
-// 返回: [][]byte 待发送事件批
-func (q *eventQueue) drainBatch() [][]byte {
+// markReady 标记页面就绪并更新代际，存在未调度积压事件时置位调度标记并返回true
+// 入参: generation 页面代际
+// 返回: bool 是否需要唤醒事件发送循环
+func (q *eventQueue) markReady(generation uint64) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.generation = generation
+	q.ready = true
+	if q.closed || len(q.items) == 0 || q.scheduled {
+		return false
+	}
+	q.scheduled = true
+	return true
+}
+
+// drainBatchGen 移交当前全部待发事件独占所有权及所属页面代际，消费后通过recycleBatch归还复用
+// 返回: [][]byte 待发送事件批, uint64 所属页面代际
+func (q *eventQueue) drainBatchGen() ([][]byte, uint64) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.scheduled = false
 	if q.closed || !q.ready || len(q.items) == 0 {
-		return nil
+		return nil, q.generation
 	}
 	batch := q.items
 	q.items = q.drain[:0]
 	q.drain = nil
+	gen := q.generation
 	q.notifyWaitersLocked()
+	return batch, gen
+}
+
+// drainBatch 在主线程移交当前全部待发事件独占所有权，消费后通过recycleBatch归还复用
+// 返回: [][]byte 待发送事件批
+func (q *eventQueue) drainBatch() [][]byte {
+	batch, _ := q.drainBatchGen()
 	return batch
 }
 

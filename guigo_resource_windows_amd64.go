@@ -36,7 +36,7 @@ import (
 // Windows资源请求流块尺寸、STA内联小请求体上限与默认纯内存流直出上限
 const (
 	requestBodyChunkSize   = 1 << 20
-	windowsMemStreamLimit  = 4 << 20
+	windowsMemStreamLimit  = 256 << 10
 	inlineRequestBodyLimit = 256 << 10
 )
 
@@ -196,6 +196,62 @@ func createMemStream(data []byte) (*comObject, error) {
 	return *(**comObject)(unsafe.Pointer(&r)), nil
 }
 
+// wideHTTPMethod 从以零结尾的UTF16指针零分配匹配常见HTTP方法常量，非常见方法回退标准转换
+// 入参: p 以零结尾的UTF16指针
+// 返回: string HTTP方法名
+func wideHTTPMethod(p *uint16) string {
+	if p == nil {
+		return ""
+	}
+	at := func(i uintptr) uint16 {
+		return *(*uint16)(unsafe.Add(unsafe.Pointer(p), i*2))
+	}
+	switch at(0) {
+	case 'G':
+		if at(1) == 'E' && at(2) == 'T' && at(3) == 0 {
+			return http.MethodGet
+		}
+	case 'P':
+		if at(1) == 'O' && at(2) == 'S' && at(3) == 'T' && at(4) == 0 {
+			return http.MethodPost
+		}
+		if at(1) == 'U' && at(2) == 'T' && at(3) == 0 {
+			return http.MethodPut
+		}
+		if at(1) == 'A' && at(2) == 'T' && at(3) == 'C' && at(4) == 'H' && at(5) == 0 {
+			return http.MethodPatch
+		}
+	case 'H':
+		if at(1) == 'E' && at(2) == 'A' && at(3) == 'D' && at(4) == 0 {
+			return http.MethodHead
+		}
+	case 'O':
+		if at(1) == 'P' && at(2) == 'T' && at(3) == 'I' && at(4) == 'O' && at(5) == 'N' && at(6) == 'S' && at(7) == 0 {
+			return http.MethodOptions
+		}
+	case 'D':
+		if at(1) == 'E' && at(2) == 'L' && at(3) == 'E' && at(4) == 'T' && at(5) == 'E' && at(6) == 0 {
+			return http.MethodDelete
+		}
+	}
+	return windows.UTF16PtrToString(p)
+}
+
+// comMethodString 读取并释放COM方法名字符串，常见HTTP方法零分配返回常量
+// 入参: object 接口对象, index 方法索引
+// 返回: string HTTP方法名, error 调用错误
+func comMethodString(object *comObject, index int) (string, error) {
+	var p *uint16
+	if err := hresult(com1(object, index, uintptr(unsafe.Pointer(&p)))); err != nil {
+		return "", err
+	}
+	if p == nil {
+		return "", nil
+	}
+	defer procCoTaskMemFree.Call(uintptr(unsafe.Pointer(p)))
+	return wideHTTPMethod(p), nil
+}
+
 // comRequestHeader 按名称直接查询单条WebView2请求头，避免整表枚举
 // 入参: headers WebView2请求头集合接口, name UTF16头名称
 // 返回: string 请求头值，不存在返回空字符串
@@ -288,6 +344,20 @@ func writeResourceHeaders(dst *bytes.Buffer, res *Resource, contentLength int64,
 	}
 }
 
+// encodeResourceHeadersWide 序列化Resource响应头并直接转入池化UTF16缓冲，免中间字符串分配
+// 入参: res 响应资源, contentLength 待补齐长度，负值不补齐, omitLength 是否剔除Content-Length
+// 返回: *wideBuffer 池化UTF16缓冲，空头返回nil
+func encodeResourceHeadersWide(res *Resource, contentLength int64, omitLength bool) *wideBuffer {
+	buf := acquireHeaderBuf()
+	writeResourceHeaders(buf, res, contentLength, omitLength)
+	var hdrWide *wideBuffer
+	if buf.Len() > 0 {
+		hdrWide = acquireWideBytes(buf.Bytes())
+	}
+	releaseHeaderBuf(buf)
+	return hdrWide
+}
+
 // formatResourceHeaders 序列化Resource响应头及扁平头为HTTP响应头文本
 // 入参: res 响应资源, contentLength 待补齐长度，负值不补齐, omitLength 是否剔除Content-Length
 // 返回: string HTTP响应头文本
@@ -377,11 +447,9 @@ func createMemStreamParts(parts [][]byte, total int64, single []byte) (*comObjec
 	return stream, err
 }
 
-// formatHeadersWithLength 序列化安全的HTTP响应头文本，并按需补齐或剔除Content-Length
-// 入参: headers 响应头集合, contentLength 待补齐长度，负值不补齐, omitLength 是否剔除Content-Length
-// 返回: string HTTP响应头文本
-func formatHeadersWithLength(headers http.Header, contentLength int64, omitLength bool) string {
-	var header strings.Builder
+// writeHeadersWithLength 将安全HTTP响应头写入目标缓冲并按需补齐或剔除Content-Length
+// 入参: dst 输出字节缓冲, headers 响应头集合, contentLength 待补齐长度，负值不补齐, omitLength 是否剔除Content-Length
+func writeHeadersWithLength(dst *bytes.Buffer, headers http.Header, contentLength int64, omitLength bool) {
 	hasLength := false
 	for key, values := range headers {
 		if !validHeaderKey(key) {
@@ -398,25 +466,46 @@ func formatHeadersWithLength(headers http.Header, contentLength int64, omitLengt
 			if isLength {
 				hasLength = true
 			}
-			header.WriteString(key)
-			header.WriteString(": ")
-			header.WriteString(value)
-			header.WriteString("\r\n")
+			dst.WriteString(key)
+			dst.WriteString(": ")
+			dst.WriteString(value)
+			dst.WriteString("\r\n")
 		}
 	}
 	if !omitLength && !hasLength && contentLength >= 0 {
-		header.WriteString("Content-Length: ")
-		header.WriteString(strconv.FormatInt(contentLength, 10))
-		header.WriteString("\r\n")
+		var numBuf [24]byte
+		dst.WriteString("Content-Length: ")
+		dst.Write(strconv.AppendInt(numBuf[:0], contentLength, 10))
+		dst.WriteString("\r\n")
 	}
-	return header.String()
 }
 
-// formatHeaders 序列化安全的HTTP响应头文本
+// encodeHeadersWide 序列化HTTP响应头并直接转入池化UTF16缓冲，免中间字符串分配
 // 入参: headers 响应头集合
+// 返回: *wideBuffer 池化UTF16缓冲，空头返回nil
+func encodeHeadersWide(headers http.Header) *wideBuffer {
+	if len(headers) == 0 {
+		return nil
+	}
+	buf := acquireHeaderBuf()
+	writeHeadersWithLength(buf, headers, -1, false)
+	var hdrWide *wideBuffer
+	if buf.Len() > 0 {
+		hdrWide = acquireWideBytes(buf.Bytes())
+	}
+	releaseHeaderBuf(buf)
+	return hdrWide
+}
+
+// formatHeadersWithLength 复用池化缓冲序列化安全的HTTP响应头文本，并按需补齐或剔除Content-Length
+// 入参: headers 响应头集合, contentLength 待补齐长度，负值不补齐, omitLength 是否剔除Content-Length
 // 返回: string HTTP响应头文本
-func formatHeaders(headers http.Header) string {
-	return formatHeadersWithLength(headers, -1, false)
+func formatHeadersWithLength(headers http.Header, contentLength int64, omitLength bool) string {
+	buf := acquireHeaderBuf()
+	writeHeadersWithLength(buf, headers, contentLength, omitLength)
+	text := buf.String()
+	releaseHeaderBuf(buf)
+	return text
 }
 
 // Read 按需读取请求内容并在块间归还窗口线程
@@ -815,7 +904,7 @@ func (n *nativeWindow) deliverResource(args *comObject, req *http.Request, reqCa
 
 // deliverResourceMethod 按请求方法与上下文异步交付Resource，大Bytes与多段Parts零拷贝直出
 // 入参: args 请求参数, method HTTP方法, reqCtx 请求上下文, reqCancel 请求取消函数, resource 响应资源
-// 返回: bool 取消函数所有权是否已转交responseSpool
+// 返回: bool 取消函数所有权是否已转交原生流
 func (n *nativeWindow) deliverResourceMethod(args *comObject, method string, reqCtx context.Context, reqCancel context.CancelFunc, resource *Resource) bool {
 	limit := n.fastMemStreamLimit()
 	rawStatus := resource.StatusCode
@@ -827,25 +916,26 @@ func (n *nativeWindow) deliverResourceMethod(args *comObject, method string, req
 		if resource.Body != nil {
 			_ = resource.Body.Close()
 		}
-		headerText := formatResourceHeaders(resource, -1, true)
+		hdrWide := encodeResourceHeadersWide(resource, -1, true)
 		invokeDiscard(resource.onDone)
-		n.deliverNativeStream(args, nil, status, headerText, resource.onFail)
+		n.deliverNativeStreamWide(args, nil, status, hdrWide, resource.onFail)
 		return false
 	}
 	if resource.Bytes != nil {
 		if resource.Body != nil {
 			_ = resource.Body.Close()
 		}
-		headerText := formatResourceHeaders(resource, int64(len(resource.Bytes)), false)
+		hdrWide := encodeResourceHeadersWide(resource, int64(len(resource.Bytes)), false)
 		if method == http.MethodHead {
 			invokeDiscard(resource.onDone)
-			n.deliverNativeStream(args, nil, status, headerText, resource.onFail)
+			n.deliverNativeStreamWide(args, nil, status, hdrWide, resource.onFail)
 			return false
 		}
 		if int64(len(resource.Bytes)) <= limit {
 			stream, err := createMemStream(resource.Bytes)
 			invokeDiscard(resource.onDone)
 			if err != nil {
+				releaseWideBuffer(hdrWide)
 				invokeDiscard(resource.onFail)
 				if reqCtx.Err() == nil {
 					n.reportError(err)
@@ -856,29 +946,28 @@ func (n *nativeWindow) deliverResourceMethod(args *comObject, method string, req
 				})
 				return false
 			}
-			n.deliverNativeStream(args, stream, status, headerText, resource.onFail)
+			n.deliverNativeStreamWide(args, stream, status, hdrWide, resource.onFail)
 			return false
 		}
-		direct := &responseSpool{memory: resource.Bytes, size: int64(len(resource.Bytes)), immutable: true, complete: true, refs: 1, cancel: reqCancel, pool: n.app.mta, onDone: resource.onDone}
-		defer direct.drop()
-		n.deliverWithFail(args, direct, status, headerText, resource.onFail)
+		n.deliverImmutableWide(args, resource.Bytes, nil, int64(len(resource.Bytes)), status, hdrWide, reqCancel, resource.onDone, resource.onFail)
 		return true
 	}
 	if resource.Parts != nil {
 		if resource.Body != nil {
 			_ = resource.Body.Close()
 		}
-		total, _, single := resourcePartsInfo(resource.Parts)
-		headerText := formatResourceHeaders(resource, total, false)
+		total, nonEmpty, single := resourcePartsInfo(resource.Parts)
+		hdrWide := encodeResourceHeadersWide(resource, total, false)
 		if method == http.MethodHead {
 			invokeDiscard(resource.onDone)
-			n.deliverNativeStream(args, nil, status, headerText, resource.onFail)
+			n.deliverNativeStreamWide(args, nil, status, hdrWide, resource.onFail)
 			return false
 		}
 		if total <= limit {
 			stream, err := createMemStreamParts(resource.Parts, total, single)
 			invokeDiscard(resource.onDone)
 			if err != nil {
+				releaseWideBuffer(hdrWide)
 				invokeDiscard(resource.onFail)
 				if reqCtx.Err() == nil {
 					n.reportError(err)
@@ -889,12 +978,14 @@ func (n *nativeWindow) deliverResourceMethod(args *comObject, method string, req
 				})
 				return false
 			}
-			n.deliverNativeStream(args, stream, status, headerText, resource.onFail)
+			n.deliverNativeStreamWide(args, stream, status, hdrWide, resource.onFail)
 			return false
 		}
-		direct := &responseSpool{parts: resource.Parts, size: total, immutable: true, complete: true, refs: 1, cancel: reqCancel, pool: n.app.mta, onDone: resource.onDone}
-		defer direct.drop()
-		n.deliverWithFail(args, direct, status, headerText, resource.onFail)
+		if nonEmpty == 1 {
+			n.deliverImmutableWide(args, single, nil, total, status, hdrWide, reqCancel, resource.onDone, resource.onFail)
+		} else {
+			n.deliverImmutableWide(args, nil, resource.Parts, total, status, hdrWide, reqCancel, resource.onDone, resource.onFail)
+		}
 		return true
 	}
 	if resource.Body == nil {
@@ -927,16 +1018,16 @@ func (n *nativeWindow) deliverResourceMethod(args *comObject, method string, req
 		})
 		return false
 	}
-	headerText := formatResourceHeaders(resource, size, false)
+	hdrWide := encodeResourceHeadersWide(resource, size, false)
 	if method == http.MethodHead {
 		_ = resource.Body.Close()
 		invokeDiscard(resource.onDone)
-		n.deliverNativeStream(args, nil, status, headerText, resource.onFail)
+		n.deliverNativeStreamWide(args, nil, status, hdrWide, resource.onFail)
 		return false
 	}
 	direct := &responseSpool{file: resource.Body, size: size, immutable: true, complete: true, refs: 1, cancel: reqCancel, pool: n.app.mta, onDone: resource.onDone}
 	defer direct.drop()
-	n.deliverWithFail(args, direct, status, headerText, resource.onFail)
+	n.deliverWithFailWide(args, direct, status, hdrWide, resource.onFail)
 	return true
 }
 
@@ -1139,7 +1230,7 @@ func (n *nativeWindow) resource(args *comObject) {
 		n.setResponse(args, nil, 500, "")
 		return
 	}
-	method, err := comString(request, 5)
+	method, err := comMethodString(request, 5)
 	if err != nil {
 		n.reportError(err)
 		n.setResponse(args, nil, 500, "")
@@ -1340,13 +1431,13 @@ func (n *nativeWindow) resource(args *comObject) {
 			return
 		}
 		if w.direct != nil {
-			headerText := formatHeaders(w.header)
+			hdrWide := encodeHeadersWide(w.header)
 			if req.Method == http.MethodHead {
 				_ = w.direct.Close()
-				n.deliverNativeStream(args, nil, w.status, headerText, nil)
+				n.deliverNativeStreamWide(args, nil, w.status, hdrWide, nil)
 				return
 			}
-			if w.directSize <= responseSpoolMemoryLimit {
+			if w.directSize <= min(n.fastMemStreamLimit(), requestBodyChunkSize) {
 				bufPtr := requestCopyPool.Get().(*[]byte)
 				data := (*bufPtr)[:int(w.directSize)]
 				_, readErr := w.direct.Seek(0, io.SeekStart)
@@ -1358,9 +1449,10 @@ func (n *nativeWindow) resource(args *comObject) {
 					stream, streamErr := createMemStream(data)
 					requestCopyPool.Put(bufPtr)
 					if streamErr == nil {
-						n.deliverNativeStream(args, stream, w.status, headerText, nil)
+						n.deliverNativeStreamWide(args, stream, w.status, hdrWide, nil)
 						return
 					}
+					releaseWideBuffer(hdrWide)
 					if req.Context().Err() == nil {
 						n.reportError(streamErr)
 					}
@@ -1371,6 +1463,7 @@ func (n *nativeWindow) resource(args *comObject) {
 					return
 				}
 				requestCopyPool.Put(bufPtr)
+				releaseWideBuffer(hdrWide)
 				if req.Context().Err() == nil {
 					n.reportError(readErr)
 				}
@@ -1383,37 +1476,37 @@ func (n *nativeWindow) resource(args *comObject) {
 			direct := &responseSpool{file: w.direct, size: w.directSize, immutable: true, complete: true, refs: 1, cancel: reqCancel, pool: n.app.mta}
 			cancelTransferred = true
 			defer direct.drop()
-			n.deliverWithFail(args, direct, w.status, headerText, nil)
+			n.deliverWithFailWide(args, direct, w.status, hdrWide, nil)
 			return
 		}
 		w.WriteHeader(200)
-		headerText := formatHeaders(w.header)
+		hdrWide := encodeHeadersWide(w.header)
 		if w.spool == nil {
 			if req.Method == http.MethodHead || w.noBody {
-				n.deliverNativeStream(args, nil, w.status, headerText, nil)
+				n.deliverNativeStreamWide(args, nil, w.status, hdrWide, nil)
 				return
 			}
 			stream, streamErr := createMemStream(nil)
 			if streamErr == nil {
-				n.deliverNativeStream(args, stream, w.status, headerText, nil)
+				n.deliverNativeStreamWide(args, stream, w.status, hdrWide, nil)
 				return
 			}
 			empty := &responseSpool{immutable: true, complete: true, refs: 1, cancel: reqCancel, pool: n.app.mta}
 			cancelTransferred = true
 			defer empty.drop()
-			n.deliverWithFail(args, empty, w.status, headerText, nil)
+			n.deliverWithFailWide(args, empty, w.status, hdrWide, nil)
 			return
 		}
 		defer w.spool.drop()
 		w.spool.finish(nil)
 		if req.Method == http.MethodHead {
-			n.deliverNativeStream(args, nil, w.status, headerText, nil)
+			n.deliverNativeStreamWide(args, nil, w.status, hdrWide, nil)
 			return
 		}
-		if w.spool.file == nil {
+		if w.spool.file == nil && int64(len(w.spool.memory)) <= n.fastMemStreamLimit() {
 			stream, streamErr := createMemStream(w.spool.memory)
 			if streamErr == nil {
-				n.deliverNativeStream(args, stream, w.status, headerText, nil)
+				n.deliverNativeStreamWide(args, stream, w.status, hdrWide, nil)
 				return
 			}
 		}
@@ -1421,21 +1514,23 @@ func (n *nativeWindow) resource(args *comObject) {
 		w.spool.cancel = reqCancel
 		w.spool.mu.Unlock()
 		cancelTransferred = true
-		n.deliverWithFail(args, w.spool, w.status, headerText, nil)
+		n.deliverWithFailWide(args, w.spool, w.status, hdrWide, nil)
 	}()
 }
 
-// deliverNativeStream 将已就绪的纯内存或空原生流投递到STA线程响应请求，失败时执行清理回调
-// 入参: args 请求参数, stream 原生流, status 状态码, headerText 已格式化响应头, onFail 失败释放回调
-func (n *nativeWindow) deliverNativeStream(args, stream *comObject, status int, headerText string, onFail func()) {
+// deliverNativeStreamWide 将已就绪原生流及后台预编码UTF16响应头投递到STA线程，失败时执行清理回调
+// 入参: args 请求参数, stream 原生流, status 状态码, hdrWide 池化UTF16响应头缓冲, onFail 失败释放回调
+func (n *nativeWindow) deliverNativeStreamWide(args, stream *comObject, status int, hdrWide *wideBuffer, onFail func()) {
 	if n.isClosed() {
 		release(stream)
+		releaseWideBuffer(hdrWide)
 		invokeDiscard(onFail)
 		return
 	}
 	status = normalizeHTTPStatus(status)
 	if err := n.enqueueCleanup(func() {
 		defer release(stream)
+		defer releaseWideBuffer(hdrWide)
 		entry, ok := n.resources[args]
 		if !ok {
 			invokeDiscard(onFail)
@@ -1444,27 +1539,45 @@ func (n *nativeWindow) deliverNativeStream(args, stream *comObject, status int, 
 		entry.delivered = true
 		n.resources[args] = entry
 		defer n.finishResource(args)
-		if !n.respond(args, stream, status, headerText) {
+		if !n.setResponseWide(args, stream, status, hdrWide) {
 			invokeDiscard(onFail)
 		}
 	}, func() {
 		release(stream)
+		releaseWideBuffer(hdrWide)
 		invokeDiscard(onFail)
 	}); err != nil {
 		release(stream)
+		releaseWideBuffer(hdrWide)
 		invokeDiscard(onFail)
 	}
 }
 
-// deliverWithFail 把完整可读资源通过MTA原生流交给WebView2，不在内存复制整个响应
-// 入参: args 请求参数, spool 响应存储, status 状态码, headerText 已格式化响应头, onFail 失败释放回调
-func (n *nativeWindow) deliverWithFail(args *comObject, spool *responseSpool, status int, headerText string, onFail func()) {
+// deliverNativeStream 将已就绪的纯内存或空原生流投递到STA线程响应请求，失败时执行清理回调
+// 入参: args 请求参数, stream 原生流, status 状态码, headerText 已格式化响应头, onFail 失败释放回调
+func (n *nativeWindow) deliverNativeStream(args, stream *comObject, status int, headerText string, onFail func()) {
+	var hdrWide *wideBuffer
+	if headerText != "" {
+		hdrWide = acquireWideString(headerText)
+	}
+	n.deliverNativeStreamWide(args, stream, status, hdrWide, onFail)
+}
+
+// deliverImmutableWide 将不可变单块或多段只读切片零拷贝封装为无spool锁MTA原生流交付WebView2
+// 入参: args 请求参数, mem 单块只读切片, parts 多段只读切片, size 总字节数, status 状态码, hdrWide 池化UTF16响应头缓冲, reqCancel 请求取消函数, onDone 流释放后回调, onFail 投递失败回调
+func (n *nativeWindow) deliverImmutableWide(args *comObject, mem []byte, parts [][]byte, size int64, status int, hdrWide *wideBuffer, reqCancel context.CancelFunc, onDone, onFail func()) {
 	if n.isClosed() {
+		releaseWideBuffer(hdrWide)
+		if reqCancel != nil {
+			reqCancel()
+		}
+		invokeDiscard(onDone)
 		invokeDiscard(onFail)
 		return
 	}
-	stream, err := spool.native(0)
+	stream, err := newImmutableNativeStream(n.app.mta, mem, parts, size, reqCancel, onDone)
 	if err != nil {
+		releaseWideBuffer(hdrWide)
 		invokeDiscard(onFail)
 		if n.ctx.Err() == nil {
 			n.reportError(err)
@@ -1475,7 +1588,31 @@ func (n *nativeWindow) deliverWithFail(args *comObject, spool *responseSpool, st
 		})
 		return
 	}
-	n.deliverNativeStream(args, stream, status, headerText, onFail)
+	n.deliverNativeStreamWide(args, stream, status, hdrWide, onFail)
+}
+
+// deliverWithFailWide 把完整可读资源通过MTA原生流和预编码UTF16响应头交给WebView2，不在内存复制整个响应
+// 入参: args 请求参数, spool 响应存储, status 状态码, hdrWide 池化UTF16响应头缓冲, onFail 失败释放回调
+func (n *nativeWindow) deliverWithFailWide(args *comObject, spool *responseSpool, status int, hdrWide *wideBuffer, onFail func()) {
+	if n.isClosed() {
+		releaseWideBuffer(hdrWide)
+		invokeDiscard(onFail)
+		return
+	}
+	stream, err := spool.native(0)
+	if err != nil {
+		releaseWideBuffer(hdrWide)
+		invokeDiscard(onFail)
+		if n.ctx.Err() == nil {
+			n.reportError(err)
+		}
+		_ = n.enqueue(func() {
+			n.respond(args, nil, 500, "")
+			n.finishResource(args)
+		})
+		return
+	}
+	n.deliverNativeStreamWide(args, stream, status, hdrWide, onFail)
 }
 
 // finishResource 完成原生异步资源请求并在未交付原生流时取消请求上下文

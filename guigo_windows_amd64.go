@@ -322,6 +322,7 @@ type nativeWindow struct {
 	pageCancel           context.CancelFunc
 	calls                *callQueue
 	events               eventQueue
+	eventFlusher         eventFlusher
 	webMessages          webMessageQueue
 	resources            map[*comObject]resourceRequest
 	temporary            temporaryDirectory
@@ -377,6 +378,16 @@ type webMessageQueue struct {
 	notify  chan struct{}
 	closed  bool
 	started bool
+}
+
+// eventFlusher 管理窗口专属后台事件批合并与UTF16预编码工作Goroutine，仅允许单批在途进入STA
+type eventFlusher struct {
+	mu      sync.Mutex
+	notify  chan struct{}
+	posted  chan struct{}
+	stop    chan struct{}
+	started bool
+	closed  bool
 }
 
 // appendWide 过滤空字符并将UTF8字符串编码为以零结尾的UTF16切片追加至目标缓冲
@@ -437,6 +448,16 @@ func appendWide(dst []uint16, s string) []uint16 {
 	}
 	out[n] = 0
 	return out[:n+1]
+}
+
+// encodeEventBatchWide 将一批已编码事件项合并为JSON信封并编码为池化UTF16缓冲
+// 入参: batch 非空已编码事件切片
+// 返回: *wideBuffer 池化UTF16缓冲
+func encodeEventBatchWide(batch [][]byte) *wideBuffer {
+	jb, raw := buildEventBatchBuffer(batch)
+	msgBuf := acquireWideBytes(raw)
+	releaseJSONBuffer(jb)
+	return msgBuf
 }
 
 // acquireWideBytes 从缓冲池取得缓冲并将字节切片编码为以零结尾的UTF16
@@ -1802,6 +1823,7 @@ func (a *nativeApp) newWindow(ctx context.Context, o WindowOptions) (*Window, er
 		n.failInit(ErrClosed)
 	}); err != nil {
 		n.events.close()
+		n.eventFlusher.close()
 		n.cancel()
 		return nil, err
 	}
@@ -2273,6 +2295,45 @@ func (q *webMessageQueue) close() {
 	}
 }
 
+// wake 非阻塞唤醒后台事件批编码Goroutine并按需拉起专属循环
+// 入参: run 后台事件编码循环
+// 返回: error 已关闭返回ErrClosed
+func (f *eventFlusher) wake(run func(notify, posted, stop chan struct{})) error {
+	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		return ErrClosed
+	}
+	if !f.started {
+		f.started = true
+		f.notify = make(chan struct{}, 1)
+		f.posted = make(chan struct{}, 1)
+		f.stop = make(chan struct{})
+		go run(f.notify, f.posted, f.stop)
+	}
+	select {
+	case f.notify <- struct{}{}:
+	default:
+	}
+	f.mu.Unlock()
+	return nil
+}
+
+// close 停止并唤醒后台事件批编码Goroutine退出
+func (f *eventFlusher) close() {
+	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		return
+	}
+	f.closed = true
+	stop := f.stop
+	f.mu.Unlock()
+	if stop != nil {
+		close(stop)
+	}
+}
+
 // createController 在环境与Win32窗口双双就绪后异步创建WebView2控制器并执行setup
 // 入参: ctx 创建上下文
 func (n *nativeWindow) createController(ctx context.Context) {
@@ -2452,6 +2513,7 @@ func (n *nativeWindow) destroy() {
 	n.closeProbing.Store(false)
 	n.closeRequested = false
 	n.events.close()
+	n.eventFlusher.close()
 	n.webMessages.close()
 	n.cancel()
 	if n.pageCancel != nil {
@@ -2821,35 +2883,73 @@ func (n *nativeWindow) handleWebMessage(item webMessageItem) {
 	}
 }
 
-// postEventBatch 在STA线程将一批积压事件合并为单条信封并执行一次UTF16转换与投递
-// 入参: batch 待发送事件切片
-func (n *nativeWindow) postEventBatch(batch [][]byte) {
-	if len(batch) == 0 || n.webview == nil {
+// postEventWide 在STA线程仅执行轻量的PostWebMessageAsJson投递并归还预编码UTF16缓冲
+// 入参: msgBuf 后台预编码的池化UTF16缓冲, generation 所属页面代际
+func (n *nativeWindow) postEventWide(msgBuf *wideBuffer, generation uint64) {
+	defer releaseWideBuffer(msgBuf)
+	if n.closed.Load() || n.webview == nil || !n.ready || generation != n.generation {
 		return
 	}
-	jb, raw := buildEventBatchBuffer(batch)
-	msgBuf := acquireWideBytes(raw)
-	releaseJSONBuffer(jb)
-	defer releaseWideBuffer(msgBuf)
 	if err := n.postWebMessage(msgBuf.data); err != nil {
 		n.reportError(err)
 	}
 }
 
-// flushEvents 在STA线程排空待发事件队列并按批合并发送
-func (n *nativeWindow) flushEvents() {
-	if n.closed.Load() || n.webview == nil {
-		return
+// flushEvents 在后台Goroutine合并事件批、预编码UTF16并串行投递STA，以单在途回执实现高频自动合批
+// 入参: notify 入队唤醒通道, posted STA投递完成回执通道, stop 窗口关闭停止通道
+func (n *nativeWindow) flushEvents(notify, posted, stop chan struct{}) {
+	signalPosted := func() {
+		select {
+		case posted <- struct{}{}:
+		default:
+		}
 	}
-	batch := n.events.drainBatch()
-	if len(batch) == 0 {
-		return
+	for {
+		select {
+		case <-stop:
+			return
+		case <-notify:
+		}
+		for {
+			if n.closed.Load() {
+				return
+			}
+			batch, generation := n.events.drainBatchGen()
+			if len(batch) == 0 {
+				break
+			}
+			msgBuf := encodeEventBatchWide(batch)
+			n.events.recycleBatch(batch)
+			if err := n.enqueueCleanup(func() {
+				n.postEventWide(msgBuf, generation)
+				signalPosted()
+			}, func() {
+				releaseWideBuffer(msgBuf)
+				signalPosted()
+			}); err != nil {
+				releaseWideBuffer(msgBuf)
+				if errors.Is(err, ErrClosed) {
+					return
+				}
+				n.reportError(err)
+				continue
+			}
+			select {
+			case <-posted:
+			case <-stop:
+				return
+			}
+		}
 	}
-	n.postEventBatch(batch)
-	n.events.recycleBatch(batch)
 }
 
-// emit 非阻塞将已编码事件入队并合并唤醒STA线程
+// wakeEvents 唤醒后台事件批预编码Goroutine
+// 返回: error 窗口关闭错误
+func (n *nativeWindow) wakeEvents() error {
+	return n.eventFlusher.wake(n.flushEvents)
+}
+
+// emit 非阻塞将已编码事件入队并合并唤醒后台事件编码循环
 // 入参: raw 已编码事件项字节
 // 返回: error 队列上限或关闭错误
 func (n *nativeWindow) emit(raw []byte) error {
@@ -2858,7 +2958,7 @@ func (n *nativeWindow) emit(raw []byte) error {
 	}
 	needWake, err := n.events.push(raw)
 	if needWake {
-		if wakeErr := n.enqueue(n.flushEvents); wakeErr != nil {
+		if wakeErr := n.wakeEvents(); wakeErr != nil {
 			n.events.clearScheduled()
 			if errors.Is(wakeErr, ErrClosed) {
 				return ErrClosed
@@ -2871,7 +2971,7 @@ func (n *nativeWindow) emit(raw []byte) error {
 	return err
 }
 
-// emitContext 带上下文背压将已编码事件入队并在队满时等待STA线程排空
+// emitContext 带上下文背压将已编码事件入队并在队满时等待排空
 // 入参: ctx 等待上下文, raw 已编码事件项字节
 // 返回: error 上下文取消或关闭错误
 func (n *nativeWindow) emitContext(ctx context.Context, raw []byte) error {
@@ -2884,7 +2984,7 @@ func (n *nativeWindow) emitContext(ctx context.Context, raw []byte) error {
 		}
 		needWake, waitCh, err := n.events.pushOrWait(raw)
 		if needWake {
-			if wakeErr := n.enqueue(n.flushEvents); wakeErr != nil {
+			if wakeErr := n.wakeEvents(); wakeErr != nil {
 				n.events.clearScheduled()
 				if errors.Is(wakeErr, ErrClosed) {
 					return ErrClosed
@@ -3406,9 +3506,8 @@ func (n *nativeWindow) setup(createCtx context.Context) error {
 		n.contentCommitted = false
 		if !n.ready {
 			n.ready = true
-			if batch := n.events.setReady(true); len(batch) > 0 {
-				n.postEventBatch(batch)
-				n.events.recycleBatch(batch)
+			if n.events.markReady(n.generation) {
+				_ = n.wakeEvents()
 			}
 		}
 		if !n.shown && !n.hidden {
