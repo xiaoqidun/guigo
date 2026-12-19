@@ -28,19 +28,27 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-// Windows资源请求流块尺寸、STA内联小请求体上限与默认纯内存流直出上限
+// Windows资源请求流块尺寸、STA内联小请求体上限、默认纯内存流直出上限及分级内存流缓冲池规格
 const (
-	requestBodyChunkSize   = 1 << 20
-	windowsMemStreamLimit  = 256 << 10
-	inlineRequestBodyLimit = 256 << 10
+	requestBodyChunkSize     = 1 << 20
+	windowsMemStreamLimit    = 4 << 20
+	inlineRequestBodyLimit   = 256 << 10
+	memStreamTierSmallSize   = 256 << 10
+	memStreamTierMediumSize  = 2 << 20
+	memStreamTierLargeSize   = 8 << 20
+	memStreamTierSmallItems  = 8
+	memStreamTierMediumItems = 4
+	memStreamTierLargeItems  = 2
+	memStreamPoolMaxBytes    = 24 << 20
 )
 
-// 池化拷贝缓冲、响应头编码缓冲、预缓存状态文本与协议头UTF16名称表
+// 池化拷贝缓冲、分级内存流缓冲池、响应头编码缓冲、预缓存状态文本与协议头UTF16名称表
 var (
 	requestCopyPool = sync.Pool{
 		New: func() any {
@@ -54,6 +62,12 @@ var (
 			return &b
 		},
 	}
+	memStreamPool = newMemStreamBufferPool(
+		memStreamPoolMaxBytes,
+		memStreamTierSpec{size: memStreamTierSmallSize, maxItems: memStreamTierSmallItems},
+		memStreamTierSpec{size: memStreamTierMediumSize, maxItems: memStreamTierMediumItems},
+		memStreamTierSpec{size: memStreamTierLargeSize, maxItems: memStreamTierLargeItems},
+	)
 	headerBufPool = sync.Pool{
 		New: func() any {
 			b := &bytes.Buffer{}
@@ -119,12 +133,57 @@ type resourceWriter struct {
 	err        error
 }
 
+// memStreamTierSpec 定义单个分级内存流缓冲档位的块尺寸与最大驻留条目数
+type memStreamTierSpec struct {
+	size     int
+	maxItems int
+}
+
+// memStreamTier 保存单个尺寸档位的有界复用缓冲栈
+type memStreamTier struct {
+	mu       sync.Mutex
+	size     int
+	maxItems int
+	bufs     []*[]byte
+}
+
+// memStreamBufferPool 提供按尺寸分级且带档位条目与总字节上限的内存流复用缓冲池
+type memStreamBufferPool struct {
+	tiers      []memStreamTier
+	maxSize    int64
+	maxBytes   int64
+	totalBytes atomic.Int64
+}
+
 // init 预缓存标准HTTP状态码对应的UTF16只读文本指针表
 func init() {
 	for code := 200; code < len(wideStatusTexts); code++ {
 		if text := http.StatusText(code); text != "" {
 			wideStatusTexts[code] = wide(text)
 		}
+	}
+}
+
+// newMemStreamBufferPool 创建按尺寸升序分级的有界内存流复用缓冲池
+// 入参: maxBytes 池允许保留的总字节上限, specs 按尺寸升序排列的各档位规格
+// 返回: *memStreamBufferPool 分级缓冲池
+func newMemStreamBufferPool(maxBytes int64, specs ...memStreamTierSpec) *memStreamBufferPool {
+	tiers := make([]memStreamTier, len(specs))
+	var maxSize int64
+	for i, spec := range specs {
+		tiers[i] = memStreamTier{
+			size:     spec.size,
+			maxItems: spec.maxItems,
+			bufs:     make([]*[]byte, 0, spec.maxItems),
+		}
+		if int64(spec.size) > maxSize {
+			maxSize = int64(spec.size)
+		}
+	}
+	return &memStreamBufferPool{
+		tiers:    tiers,
+		maxSize:  maxSize,
+		maxBytes: maxBytes,
 	}
 }
 
@@ -188,7 +247,7 @@ func createMemStream(data []byte) (*comObject, error) {
 	if len(data) > 0 {
 		ptr = uintptr(unsafe.Pointer(&data[0]))
 	}
-	r, _, _ := procSHCreateMemStream.Call(ptr, uintptr(uint32(len(data))))
+	r, _, _ := syscall.SyscallN(procSHCreateMemStream.Addr(), ptr, uintptr(uint32(len(data))))
 	runtime.KeepAlive(data)
 	if r == 0 {
 		return nil, errors.New("SHCreateMemStream failed")
@@ -409,7 +468,7 @@ func readInlineStream(content *comObject, size int64) (*[]byte, int, error) {
 	return bufPtr, total, nil
 }
 
-// createMemStreamParts 将多段只读切片构造为进程内纯内存IStream，未超池化上限时复用小缓冲
+// createMemStreamParts 将多段只读切片构造为进程内纯内存IStream，未超最高档位时从分级池复用缓冲
 // 入参: parts 多段切片, total 总字节数, single 唯一非空分片
 // 返回: *comObject 原生IStream对象, error 创建错误
 func createMemStreamParts(parts [][]byte, total int64, single []byte) (*comObject, error) {
@@ -419,18 +478,11 @@ func createMemStreamParts(parts [][]byte, total int64, single []byte) (*comObjec
 	if single != nil && int64(len(single)) == total {
 		return createMemStream(single)
 	}
+	bufPtr, tier := memStreamPool.acquire(total)
 	var dst []byte
-	var bufPtr *[]byte
-	if total <= inlineRequestBodyLimit {
-		bufPtr = smallBodyPool.Get().(*[]byte)
-		if int(total) <= cap(*bufPtr) {
-			dst = (*bufPtr)[:int(total)]
-		} else {
-			smallBodyPool.Put(bufPtr)
-			bufPtr = nil
-		}
-	}
-	if dst == nil {
+	if bufPtr != nil {
+		dst = (*bufPtr)[:int(total)]
+	} else {
 		dst = make([]byte, int(total))
 	}
 	off := 0
@@ -440,10 +492,8 @@ func createMemStreamParts(parts [][]byte, total int64, single []byte) (*comObjec
 		}
 		off += copy(dst[off:], part)
 	}
-	stream, err := createMemStream(dst)
-	if bufPtr != nil {
-		smallBodyPool.Put(bufPtr)
-	}
+	stream, err := createMemStream(dst[:off])
+	memStreamPool.release(tier, bufPtr)
 	return stream, err
 }
 
@@ -699,6 +749,65 @@ func (w *resourceWriter) Write(b []byte) (int, error) {
 		w.err = err
 	}
 	return n, err
+}
+
+// acquire 申请不小于size字节的分级复用缓冲，超出最高档位返回nil与-1
+// 入参: size 所需最小字节数
+// 返回: *[]byte 缓冲切片指针, int 所属档位下标
+func (p *memStreamBufferPool) acquire(size int64) (*[]byte, int) {
+	if size <= 0 || size > p.maxSize {
+		return nil, -1
+	}
+	for i := range p.tiers {
+		tier := &p.tiers[i]
+		if size > int64(tier.size) {
+			continue
+		}
+		tier.mu.Lock()
+		if n := len(tier.bufs); n > 0 {
+			bufPtr := tier.bufs[n-1]
+			tier.bufs[n-1] = nil
+			tier.bufs = tier.bufs[:n-1]
+			p.totalBytes.Add(-int64(tier.size))
+			tier.mu.Unlock()
+			return bufPtr, i
+		}
+		tier.mu.Unlock()
+		b := make([]byte, tier.size)
+		return &b, i
+	}
+	return nil, -1
+}
+
+// release 归还分级复用缓冲，超出档位条目上限或总字节上限时丢弃防长驻内存膨胀
+// 入参: tierIdx 所属档位下标, bufPtr 缓冲切片指针
+func (p *memStreamBufferPool) release(tierIdx int, bufPtr *[]byte) {
+	if bufPtr == nil || tierIdx < 0 || tierIdx >= len(p.tiers) {
+		return
+	}
+	tier := &p.tiers[tierIdx]
+	if cap(*bufPtr) < tier.size || tier.maxItems <= 0 {
+		return
+	}
+	delta := int64(tier.size)
+	for {
+		cur := p.totalBytes.Load()
+		if cur+delta > p.maxBytes {
+			return
+		}
+		if p.totalBytes.CompareAndSwap(cur, cur+delta) {
+			break
+		}
+	}
+	tier.mu.Lock()
+	if len(tier.bufs) >= tier.maxItems {
+		tier.mu.Unlock()
+		p.totalBytes.Add(-delta)
+		return
+	}
+	*bufPtr = (*bufPtr)[:tier.size]
+	tier.bufs = append(tier.bufs, bufPtr)
+	tier.mu.Unlock()
 }
 
 // callResourceMeta 校验凭据后按协议元信息执行调用，复用池化缓冲零复制构造Resource
@@ -1437,9 +1546,14 @@ func (n *nativeWindow) resource(args *comObject) {
 				n.deliverNativeStreamWide(args, nil, w.status, hdrWide, nil)
 				return
 			}
-			if w.directSize <= min(n.fastMemStreamLimit(), requestBodyChunkSize) {
-				bufPtr := requestCopyPool.Get().(*[]byte)
-				data := (*bufPtr)[:int(w.directSize)]
+			if w.directSize <= min(n.fastMemStreamLimit(), memStreamTierLargeSize) {
+				var data []byte
+				var bufPtr *[]byte
+				tier := -1
+				if w.directSize > 0 {
+					bufPtr, tier = memStreamPool.acquire(w.directSize)
+					data = (*bufPtr)[:int(w.directSize)]
+				}
 				_, readErr := w.direct.Seek(0, io.SeekStart)
 				if readErr == nil && len(data) > 0 {
 					_, readErr = io.ReadFull(w.direct, data)
@@ -1447,7 +1561,7 @@ func (n *nativeWindow) resource(args *comObject) {
 				_ = w.direct.Close()
 				if readErr == nil {
 					stream, streamErr := createMemStream(data)
-					requestCopyPool.Put(bufPtr)
+					memStreamPool.release(tier, bufPtr)
 					if streamErr == nil {
 						n.deliverNativeStreamWide(args, stream, w.status, hdrWide, nil)
 						return
@@ -1462,7 +1576,7 @@ func (n *nativeWindow) resource(args *comObject) {
 					})
 					return
 				}
-				requestCopyPool.Put(bufPtr)
+				memStreamPool.release(tier, bufPtr)
 				releaseWideBuffer(hdrWide)
 				if req.Context().Err() == nil {
 					n.reportError(readErr)

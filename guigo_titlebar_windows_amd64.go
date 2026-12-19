@@ -42,6 +42,9 @@ var (
 	procDwmSetWindowAttribute        = dwmapi.NewProc("DwmSetWindowAttribute")
 	procDwmDefWindowProc             = dwmapi.NewProc("DwmDefWindowProc")
 	procSetWindowRgn                 = user32.NewProc("SetWindowRgn")
+	procBeginDeferWindowPos          = user32.NewProc("BeginDeferWindowPos")
+	procDeferWindowPos               = user32.NewProc("DeferWindowPos")
+	procEndDeferWindowPos            = user32.NewProc("EndDeferWindowPos")
 	procGetSystemMetricsForDpi       = user32.NewProc("GetSystemMetricsForDpi")
 	procIsZoomed                     = user32.NewProc("IsZoomed")
 	procClientToScreen               = user32.NewProc("ClientToScreen")
@@ -610,25 +613,15 @@ func (n *nativeWindow) layoutTitleBarWith(recheck bool) error {
 			return err
 		}
 	}
-	for _, hwnd := range []uintptr{n.contentWindow, n.dragWindow} {
-		flags := uintptr(0x14)
-		if hwnd == n.dragWindow {
-			flags = 0x10
-		}
-		ok, _, err := procSetWindowPos.Call(hwnd, 0, 0, uintptr(offset), uintptr(bounds.Right), uintptr(bounds.Bottom), flags)
-		if ok == 0 {
+	if !n.titleBarPosApplied || n.appliedSubOffset != offset || n.appliedSubBounds != bounds {
+		if err := n.positionTitleBarWindows(offset, bounds); err != nil {
 			return err
 		}
+		n.appliedSubOffset = offset
+		n.appliedSubBounds = bounds
+		n.titleBarPosApplied = true
 	}
-	content, err := titleBarRegion(bounds)
-	if err != nil {
-		return err
-	}
-	if err := combineTitleBarRegion(content, buttons, 4); err != nil {
-		procDeleteObject.Call(content)
-		return err
-	}
-	if err := applyTitleBarRegion(n.contentWindow, content); err != nil {
+	if err := n.applyContentWindowRegion(bounds, buttons); err != nil {
 		return err
 	}
 	if err := n.layoutDragRegionsWith(bounds, buttons, zoomed, border); err != nil {
@@ -649,6 +642,53 @@ func (n *nativeWindow) layoutTitleBarWith(recheck bool) error {
 	return nil
 }
 
+// positionTitleBarWindows 使用DeferWindowPos原子化同步标题栏命中层与WebView宿主子窗口位置及层次
+// 入参: offset 最大化纵向偏移, bounds 内容客户区物理尺寸
+// 返回: error 定位错误
+func (n *nativeWindow) positionTitleBarWindows(offset int32, bounds rect) error {
+	hdwp, _, err := procBeginDeferWindowPos.Call(2)
+	if hdwp == 0 {
+		return err
+	}
+	hdwp, _, err = procDeferWindowPos.Call(hdwp, n.contentWindow, 0, 0, uintptr(offset), uintptr(bounds.Right), uintptr(bounds.Bottom), 0x14)
+	if hdwp == 0 {
+		return err
+	}
+	hdwp, _, err = procDeferWindowPos.Call(hdwp, n.dragWindow, 0, 0, uintptr(offset), uintptr(bounds.Right), uintptr(bounds.Bottom), 0x10)
+	if hdwp == 0 {
+		return err
+	}
+	ok, _, err := procEndDeferWindowPos.Call(hdwp)
+	if ok == 0 {
+		return err
+	}
+	return nil
+}
+
+// applyContentWindowRegion 仅在内容区或系统按钮区域几何实际变化时重建并应用WebView宿主窗口区域
+// 入参: bounds 内容客户区, buttons 系统按钮保留区
+// 返回: error 区域错误
+func (n *nativeWindow) applyContentWindowRegion(bounds, buttons rect) error {
+	if n.contentRgnApplied && n.contentRgnBounds == bounds && n.contentRgnButtons == buttons {
+		return nil
+	}
+	content, err := titleBarRegion(bounds)
+	if err != nil {
+		return err
+	}
+	if err := combineTitleBarRegion(content, buttons, 4); err != nil {
+		procDeleteObject.Call(content)
+		return err
+	}
+	if err := applyTitleBarRegion(n.contentWindow, content); err != nil {
+		return err
+	}
+	n.contentRgnBounds = bounds
+	n.contentRgnButtons = buttons
+	n.contentRgnApplied = true
+	return nil
+}
+
 // layoutDragRegions 更新命中层区域，优先复用当前标题栏几何快照
 // 返回: error 区域错误
 func (n *nativeWindow) layoutDragRegions() error {
@@ -662,7 +702,7 @@ func (n *nativeWindow) layoutDragRegions() error {
 	return n.layoutDragRegionsWith(bounds, n.cachedButtonsRect, n.lastZoomed, n.cachedTitleBorder)
 }
 
-// layoutDragRegionsWith 使用已测算的几何参数重建拖动命中区，避免重复查询系统按钮矩形
+// layoutDragRegionsWith 使用已测算的几何参数重建拖动命中区，几何未变时跳过SetWindowRgn
 // 入参: bounds 内容客户区, buttons 系统按钮保留区, zoomed 是否最大化, border 顶边框厚度
 // 返回: error 区域错误
 func (n *nativeWindow) layoutDragRegionsWith(bounds, buttons rect, zoomed bool, border int32) error {
@@ -673,12 +713,22 @@ func (n *nativeWindow) layoutDragRegionsWith(bounds, buttons rect, zoomed bool, 
 	if !zoomed && !n.options.FixedSize {
 		top.Bottom = min(bounds.Bottom, border)
 	}
+	n.dragRgnScratch = n.dragRgnScratch[:0]
+	for _, r := range n.dragRegions {
+		px := dragRegionPixels(r, bounds, n.dpi)
+		if px.Right > px.Left && px.Bottom > px.Top {
+			n.dragRgnScratch = append(n.dragRgnScratch, px)
+		}
+	}
+	if n.dragRgnApplied && n.dragRgnTop == top && n.dragRgnButtons == buttons && slices.Equal(n.dragRgnRects, n.dragRgnScratch) {
+		return nil
+	}
 	drag, err := titleBarRegion(top)
 	if err != nil {
 		return err
 	}
-	for _, r := range n.dragRegions {
-		if err := combineTitleBarRegion(drag, dragRegionPixels(r, bounds, n.dpi), 2); err != nil {
+	for _, px := range n.dragRgnScratch {
+		if err := combineTitleBarRegion(drag, px, 2); err != nil {
 			procDeleteObject.Call(drag)
 			return err
 		}
@@ -687,7 +737,14 @@ func (n *nativeWindow) layoutDragRegionsWith(bounds, buttons rect, zoomed bool, 
 		procDeleteObject.Call(drag)
 		return err
 	}
-	return applyTitleBarRegion(n.dragWindow, drag)
+	if err := applyTitleBarRegion(n.dragWindow, drag); err != nil {
+		return err
+	}
+	n.dragRgnTop = top
+	n.dragRgnButtons = buttons
+	n.dragRgnRects = append(n.dragRgnRects[:0], n.dragRgnScratch...)
+	n.dragRgnApplied = true
+	return nil
 }
 
 // titleBarProc 处理自定义非客户区和合并后的布局通知
@@ -701,11 +758,14 @@ func (n *nativeWindow) titleBarProc(hwnd, msg, wparam, lparam uintptr) (uintptr,
 			n.publishTitleBarChange(false)
 			return 0, true
 		}
+		recheck := n.titleBarNeedsRecheck || n.titleBarDPIDirty
+		n.titleBarNeedsRecheck = false
 		if n.syncDPI() {
 			n.titleBarDPIDirty = true
 			n.invalidateTitleBarCache()
+			recheck = true
 		}
-		if err := n.layoutTitleBarWith(true); err != nil {
+		if err := n.layoutTitleBarWith(recheck); err != nil {
 			n.reportError(err)
 		}
 		if n.titleBarDPIDirty {
@@ -760,7 +820,7 @@ func (n *nativeWindow) titleBarProc(hwnd, msg, wparam, lparam uintptr) (uintptr,
 					n.reportError(err)
 				}
 			}
-			n.scheduleTitleBarChange()
+			n.scheduleTitleBarChangeWith(true)
 		}
 	}
 	if msg == 0x18 && wparam == 0 {
@@ -772,9 +832,9 @@ func (n *nativeWindow) titleBarProc(hwnd, msg, wparam, lparam uintptr) (uintptr,
 	}
 	if msg == 0x18 || msg == 0x1a || msg == 0x31a || msg == 0x31e {
 		n.invalidateTitleBarCache()
-	}
-	if msg == 6 || msg == 0x18 || msg == 0x31a || msg == 0x1a || msg == 0x31e {
-		n.scheduleTitleBarChange()
+		n.scheduleTitleBarChangeWith(true)
+	} else if msg == 6 {
+		n.scheduleTitleBarChangeWith(false)
 	}
 	if n.hwnd != 0 && n.options.WindowMaterial != WindowSolid {
 		if msg == 0x31e {
@@ -931,8 +991,17 @@ func (n *nativeWindow) clearTitleBarRecheckTimer() {
 	}
 }
 
-// scheduleTitleBarChange 合并宿主消息循环中的布局变化
+// scheduleTitleBarChange 合并宿主消息循环中的普通布局通知
 func (n *nativeWindow) scheduleTitleBarChange() {
+	n.scheduleTitleBarChangeWith(false)
+}
+
+// scheduleTitleBarChangeWith 合并宿主消息循环中的布局变化并按需升级为复测通知
+// 入参: recheck 是否在后续异步通知中强制复测系统标题栏几何
+func (n *nativeWindow) scheduleTitleBarChangeWith(recheck bool) {
+	if recheck {
+		n.titleBarNeedsRecheck = true
+	}
 	if n.hwnd != 0 && n.titleBarReady && !n.titleBarPending {
 		n.titleBarPending = true
 		ok, _, _ := procPostMessageW.Call(n.hwnd, 0x8003, 0, 0)

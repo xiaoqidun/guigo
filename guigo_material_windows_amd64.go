@@ -52,6 +52,9 @@ func (n *nativeWindow) setWindowMaterial(material WindowMaterial) error {
 		previous := n.options.WindowMaterial
 		n.options.WindowMaterial = material
 		n.invalidateTitleBarCache()
+		if n.titleBarPending {
+			n.titleBarNeedsRecheck = true
+		}
 		if err := n.applyWindowMaterial(); err != nil {
 			n.options.WindowMaterial = previous
 			n.invalidateTitleBarCache()

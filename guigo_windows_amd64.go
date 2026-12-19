@@ -278,6 +278,7 @@ type nativeWindow struct {
 	titleBarWG           sync.WaitGroup
 	titleBarReady        bool
 	titleBarPending      bool
+	titleBarNeedsRecheck bool
 	titleBarLayout       bool
 	titleBarInSizeMove   bool
 	titleBarDPIDirty     bool
@@ -294,6 +295,17 @@ type nativeWindow struct {
 	appliedTitleHeight   int32
 	appliedButtonsRect   rect
 	titleBarApplied      bool
+	titleBarPosApplied   bool
+	appliedSubOffset     int32
+	appliedSubBounds     rect
+	contentRgnApplied    bool
+	contentRgnBounds     rect
+	contentRgnButtons    rect
+	dragRgnApplied       bool
+	dragRgnTop           rect
+	dragRgnButtons       rect
+	dragRgnRects         []rect
+	dragRgnScratch       []rect
 	cachedTitleHeight    int32
 	cachedTitleBorder    int32
 	cachedTitleOffset    int32
@@ -1281,7 +1293,7 @@ func windowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 				return 1
 			}
 		case 5:
-			n.resize()
+			n.resizeForSize(wparam)
 			return 0
 		case 3:
 			if n.controller != nil {
@@ -1305,6 +1317,7 @@ func windowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 				n.dpi = dpi
 			}
 			n.titleBarDPIDirty = true
+			n.titleBarNeedsRecheck = true
 			n.invalidateTitleBarCache()
 			if lparam != 0 {
 				r := *(**rect)(unsafe.Pointer(&lparam))
@@ -1314,9 +1327,9 @@ func windowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 				n.reportError(err)
 			}
 			if n.contentWindow == 0 || !n.titleBarApplied {
-				n.resize()
+				n.resizeWith(true)
 			} else {
-				n.scheduleTitleBarChange()
+				n.scheduleTitleBarChangeWith(true)
 			}
 			if n.options.TitleBar == TitleBarContent {
 				if err := n.applyTitleBarColors(n.isActive()); err != nil {
@@ -3150,8 +3163,33 @@ func (n *nativeWindow) syncControllerBounds() {
 	com0(n.controller, 23)
 }
 
-// resize 更新WebView客户区
+// sizeChangeNeedsRecheck 判断WM_SIZE状态码是否涉及最大化或还原切换而需复测标题栏
+// 入参: sizeType WM_SIZE的wParam状态码
+// 返回: bool 是否需要触发标题栏复测
+func (n *nativeWindow) sizeChangeNeedsRecheck(sizeType uintptr) bool {
+	if sizeType == 1 {
+		return false
+	}
+	if sizeType == 2 {
+		return true
+	}
+	return sizeType == 0 && (n.lastZoomed || n.appliedZoomed)
+}
+
+// resizeForSize 按WM_SIZE状态码区分普通缩放与最大化还原切换并更新WebView客户区
+// 入参: sizeType WM_SIZE的wParam状态码
+func (n *nativeWindow) resizeForSize(sizeType uintptr) {
+	n.resizeWith(n.sizeChangeNeedsRecheck(sizeType))
+}
+
+// resize 更新WebView客户区并调度普通标题栏布局通知
 func (n *nativeWindow) resize() {
+	n.resizeWith(false)
+}
+
+// resizeWith 更新WebView客户区并按需标记异步标题栏复测
+// 入参: recheck 后续异步通知是否强制复测系统标题栏几何
+func (n *nativeWindow) resizeWith(recheck bool) {
 	if n.contentWindow != 0 {
 		if err := n.layoutTitleBar(); err != nil {
 			n.reportError(err)
@@ -3164,7 +3202,7 @@ func (n *nativeWindow) resize() {
 			com1(n.controller, 6, uintptr(unsafe.Pointer(&r)))
 		}
 	}
-	n.scheduleTitleBarChange()
+	n.scheduleTitleBarChangeWith(recheck)
 }
 
 // initializeSettings 配置WebView2桌面应用设置，关闭浏览器状态条、滑动导航、标题栏缩放及非调试态开发与菜单入口
