@@ -138,6 +138,7 @@ func (n *nativeWindow) applyWindowMaterial() error {
 	if err := n.applyWindowBackground(); err != nil {
 		return err
 	}
+	n.titleBarColorApplied = false
 	return n.applyTitleBarColors(n.isActive())
 }
 
@@ -210,7 +211,7 @@ func (n *nativeWindow) extendWindowFrame() error {
 	return n.extendWindowFrameWith(n.titleBarOffset(), n.titleBarBorder())
 }
 
-// extendWindowFrameWith 使用已测算的偏移与顶边框厚度延伸系统窗口边框
+// extendWindowFrameWith 使用已测算的偏移与顶边框厚度延伸系统窗口边框，边距未变时直接短路
 // 入参: offset 最大化纵向偏移, border 顶边框厚度
 // 返回: error 系统边框设置错误
 func (n *nativeWindow) extendWindowFrameWith(offset, border int32) error {
@@ -220,6 +221,15 @@ func (n *nativeWindow) extendWindowFrameWith(offset, border int32) error {
 	} else if n.options.TitleBar == TitleBarContent {
 		margins[2] = n.titleBarFrameTopWith(offset, border)
 	}
+	if n.frameMarginsApplied && n.appliedFrameMargins == margins {
+		return nil
+	}
+	n.frameMarginsApplied = false
 	hr, _, _ := procDwmExtendFrameIntoClientArea.Call(n.hwnd, uintptr(unsafe.Pointer(&margins)))
-	return hresult(hr)
+	if err := hresult(hr); err != nil {
+		return err
+	}
+	n.appliedFrameMargins = margins
+	n.frameMarginsApplied = true
+	return nil
 }

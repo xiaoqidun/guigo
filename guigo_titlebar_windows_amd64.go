@@ -106,10 +106,14 @@ func combineTitleBarRegion(region uintptr, r rect, mode uintptr) error {
 }
 
 // applyTitleBarRegion 将区域所有权转交给窗口，失败时释放句柄
-// 入参: hwnd 自有窗口, region 区域句柄
+// 入参: hwnd 自有窗口, region 区域句柄, redraw 是否立即触发窗口重绘
 // 返回: error 应用错误
-func applyTitleBarRegion(hwnd, region uintptr) error {
-	ok, _, err := procSetWindowRgn.Call(hwnd, region, 1)
+func applyTitleBarRegion(hwnd, region uintptr, redraw bool) error {
+	flag := uintptr(0)
+	if redraw {
+		flag = 1
+	}
+	ok, _, err := procSetWindowRgn.Call(hwnd, region, flag)
 	if ok == 0 {
 		procDeleteObject.Call(region)
 		return err
@@ -514,7 +518,7 @@ func (n *nativeWindow) initializeTitleBar() error {
 	return n.layoutTitleBar()
 }
 
-// applyTitleBarColors 同步系统标题栏配色，零值跟随系统深浅色外观，不替换窗口按钮或命中行为
+// applyTitleBarColors 同步系统标题栏配色，零值跟随系统深浅色外观，状态未变时直接跳过DWM设置与重绘
 // 入参: focused 窗口是否激活
 // 返回: error 系统配色错误，不支持配色属性的系统保留原生绘制
 func (n *nativeWindow) applyTitleBarColors(focused bool) error {
@@ -540,6 +544,10 @@ func (n *nativeWindow) applyTitleBarColors(focused bool) error {
 	if n.options.WindowMaterial != WindowSolid {
 		background = 0xffffffff
 	}
+	if n.titleBarColorApplied && n.appliedTitleDark == dark && n.appliedTitleBg == background && n.appliedTitleFg == foreground {
+		return nil
+	}
+	n.titleBarColorApplied = false
 	for _, attribute := range []struct {
 		id    uintptr
 		color uint32
@@ -551,7 +559,11 @@ func (n *nativeWindow) applyTitleBarColors(focused bool) error {
 			}
 		}
 	}
-	procRedrawWindow.Call(n.hwnd, 0, 0, 0x405)
+	n.appliedTitleDark = dark
+	n.appliedTitleBg = background
+	n.appliedTitleFg = foreground
+	n.titleBarColorApplied = true
+	procRedrawWindow.Call(n.hwnd, 0, 0, 0x401)
 	return nil
 }
 
@@ -583,8 +595,6 @@ func (n *nativeWindow) layoutTitleBarWith(recheck bool) error {
 	if !recheck && n.titleBarApplied && n.appliedClientRect == client && n.appliedDPI == n.dpi && n.appliedZoomed == zoomed && n.appliedVisible == visible {
 		return nil
 	}
-	frameExtended := false
-	var extendedTop int32
 	if recheck || !n.titleBarCacheValid || n.lastClientRect != client || n.lastDPI != n.dpi || n.lastZoomed != zoomed || n.lastVisible != visible {
 		if !n.titleBarApplied || n.appliedDPI != n.dpi || n.appliedZoomed != zoomed {
 			border := n.titleBarBorder()
@@ -592,11 +602,9 @@ func (n *nativeWindow) layoutTitleBarWith(recheck bool) error {
 			if zoomed {
 				offset = border
 			}
-			extendedTop = n.titleBarFrameTopWith(offset, border)
 			if err := n.extendWindowFrameWith(offset, border); err != nil {
 				return err
 			}
-			frameExtended = true
 		}
 		n.cachedButtonsRetried = false
 		height, border, offset, buttons, buttonRects, exact := n.computeTitleBarMetrics(client, zoomed, visible)
@@ -608,10 +616,8 @@ func (n *nativeWindow) layoutTitleBarWith(recheck bool) error {
 	n.titleBarApplied = false
 	border, offset, buttons := n.cachedTitleBorder, n.cachedTitleOffset, n.cachedButtonsRect
 	bounds := rect{Right: max(0, client.Right), Bottom: max(0, client.Bottom-offset)}
-	if !frameExtended || extendedTop != n.titleBarFrameTopWith(offset, border) {
-		if err := n.extendWindowFrameWith(offset, border); err != nil {
-			return err
-		}
+	if err := n.extendWindowFrameWith(offset, border); err != nil {
+		return err
 	}
 	if !n.titleBarPosApplied || n.appliedSubOffset != offset || n.appliedSubBounds != bounds {
 		if err := n.positionTitleBarWindows(offset, bounds); err != nil {
@@ -669,8 +675,15 @@ func (n *nativeWindow) positionTitleBarWindows(offset int32, bounds rect) error 
 // 入参: bounds 内容客户区, buttons 系统按钮保留区
 // 返回: error 区域错误
 func (n *nativeWindow) applyContentWindowRegion(bounds, buttons rect) error {
-	if n.contentRgnApplied && n.contentRgnBounds == bounds && n.contentRgnButtons == buttons {
-		return nil
+	if n.contentRgnApplied && n.contentRgnButtons == buttons {
+		if n.contentRgnBounds == bounds {
+			n.contentRgnDeferred = false
+			return nil
+		}
+		if n.titleBarInSizeMove && bounds.Right <= n.contentRgnBounds.Right && bounds.Bottom <= n.contentRgnBounds.Bottom {
+			n.contentRgnDeferred = true
+			return nil
+		}
 	}
 	content, err := titleBarRegion(bounds)
 	if err != nil {
@@ -680,12 +693,13 @@ func (n *nativeWindow) applyContentWindowRegion(bounds, buttons rect) error {
 		procDeleteObject.Call(content)
 		return err
 	}
-	if err := applyTitleBarRegion(n.contentWindow, content); err != nil {
+	if err := applyTitleBarRegion(n.contentWindow, content, !n.titleBarInSizeMove); err != nil {
 		return err
 	}
 	n.contentRgnBounds = bounds
 	n.contentRgnButtons = buttons
 	n.contentRgnApplied = true
+	n.contentRgnDeferred = false
 	return nil
 }
 
@@ -702,11 +716,15 @@ func (n *nativeWindow) layoutDragRegions() error {
 	return n.layoutDragRegionsWith(bounds, n.cachedButtonsRect, n.lastZoomed, n.cachedTitleBorder)
 }
 
-// layoutDragRegionsWith 使用已测算的几何参数重建拖动命中区，几何未变时跳过SetWindowRgn
+// layoutDragRegionsWith 使用已测算的几何参数重建拖动命中区，几何未变或拖拽缩放中跳过SetWindowRgn
 // 入参: bounds 内容客户区, buttons 系统按钮保留区, zoomed 是否最大化, border 顶边框厚度
 // 返回: error 区域错误
 func (n *nativeWindow) layoutDragRegionsWith(bounds, buttons rect, zoomed bool, border int32) error {
 	if n.dragWindow == 0 {
+		return nil
+	}
+	if n.titleBarInSizeMove {
+		n.dragRgnDeferred = true
 		return nil
 	}
 	top := rect{Right: bounds.Right}
@@ -721,6 +739,7 @@ func (n *nativeWindow) layoutDragRegionsWith(bounds, buttons rect, zoomed bool, 
 		}
 	}
 	if n.dragRgnApplied && n.dragRgnTop == top && n.dragRgnButtons == buttons && slices.Equal(n.dragRgnRects, n.dragRgnScratch) {
+		n.dragRgnDeferred = false
 		return nil
 	}
 	drag, err := titleBarRegion(top)
@@ -737,14 +756,47 @@ func (n *nativeWindow) layoutDragRegionsWith(bounds, buttons rect, zoomed bool, 
 		procDeleteObject.Call(drag)
 		return err
 	}
-	if err := applyTitleBarRegion(n.dragWindow, drag); err != nil {
+	if err := applyTitleBarRegion(n.dragWindow, drag, false); err != nil {
 		return err
 	}
 	n.dragRgnTop = top
 	n.dragRgnButtons = buttons
 	n.dragRgnRects = append(n.dragRgnRects[:0], n.dragRgnScratch...)
 	n.dragRgnApplied = true
+	n.dragRgnDeferred = false
 	return nil
+}
+
+// flushDeferredTitleBarRegions 在拖拽缩放结束后按最新几何补应用推迟的窗口区域
+func (n *nativeWindow) flushDeferredTitleBarRegions() {
+	if !n.contentRgnDeferred && !n.dragRgnDeferred {
+		return
+	}
+	iconic, _, _ := procIsIconic.Call(n.hwnd)
+	if iconic != 0 {
+		n.titleBarApplied = false
+		n.contentRgnDeferred = false
+		n.dragRgnDeferred = false
+		return
+	}
+	if !n.titleBarCacheValid || n.lastDPI != n.dpi {
+		n.refreshTitleBarCache()
+	}
+	bounds := rect{Right: max(0, n.lastClientRect.Right), Bottom: max(0, n.lastClientRect.Bottom-n.cachedTitleOffset)}
+	if n.contentRgnDeferred {
+		n.contentRgnDeferred = false
+		if n.contentWindow != 0 {
+			if err := n.applyContentWindowRegion(bounds, n.cachedButtonsRect); err != nil {
+				n.reportError(err)
+			}
+		}
+	}
+	if n.dragRgnDeferred {
+		n.dragRgnDeferred = false
+		if err := n.layoutDragRegionsWith(bounds, n.cachedButtonsRect, n.lastZoomed, n.cachedTitleBorder); err != nil {
+			n.reportError(err)
+		}
+	}
 }
 
 // titleBarProc 处理自定义非客户区和合并后的布局通知
@@ -791,6 +843,7 @@ func (n *nativeWindow) titleBarProc(hwnd, msg, wparam, lparam uintptr) (uintptr,
 			n.invalidateTitleBarCache()
 			if n.options.TitleBar == TitleBarContent {
 				procSetWindowPos.Call(hwnd, 0, 0, 0, 0, 0, 0x37)
+				n.titleBarColorApplied = false
 				if err := n.applyTitleBarColors(n.isActive()); err != nil {
 					n.reportError(err)
 				}
@@ -816,19 +869,35 @@ func (n *nativeWindow) titleBarProc(hwnd, msg, wparam, lparam uintptr) (uintptr,
 			n.invalidateTitleBarCache()
 			if n.titleBarDPIDirty && n.options.TitleBar == TitleBarContent {
 				procSetWindowPos.Call(hwnd, 0, 0, 0, 0, 0, 0x37)
+				n.titleBarColorApplied = false
 				if err := n.applyTitleBarColors(n.isActive()); err != nil {
 					n.reportError(err)
 				}
 			}
 			n.scheduleTitleBarChangeWith(true)
+			if !n.titleBarReady {
+				n.flushDeferredTitleBarRegions()
+			} else {
+				n.contentRgnDeferred = false
+				n.dragRgnDeferred = false
+			}
+		} else if n.contentRgnDeferred || n.dragRgnDeferred {
+			n.flushDeferredTitleBarRegions()
 		}
 	}
 	if msg == 0x18 && wparam == 0 {
 		n.titleBarInSizeMove = false
+		n.titleBarApplied = false
+		n.contentRgnDeferred = false
+		n.dragRgnDeferred = false
 		n.clearTitleBarRecheckTimer()
 	}
 	if msg == 0x1a || msg == 0x31a {
 		n.app.checkSystemTheme()
+	}
+	if msg == 0x31a || msg == 0x31e {
+		n.frameMarginsApplied = false
+		n.titleBarColorApplied = false
 	}
 	if msg == 0x18 || msg == 0x1a || msg == 0x31a || msg == 0x31e {
 		n.invalidateTitleBarCache()
@@ -837,7 +906,7 @@ func (n *nativeWindow) titleBarProc(hwnd, msg, wparam, lparam uintptr) (uintptr,
 		n.scheduleTitleBarChangeWith(false)
 	}
 	if n.hwnd != 0 && n.options.WindowMaterial != WindowSolid {
-		if msg == 0x31e {
+		if msg == 0x31a || msg == 0x31e {
 			if err := n.extendWindowFrame(); err != nil {
 				n.reportError(err)
 			}

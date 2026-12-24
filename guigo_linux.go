@@ -2552,7 +2552,7 @@ func (n *nativeWindow) setBackgroundColor(color string) error {
 	})
 }
 
-// setDragRegions 将已校验的逻辑像素区域交给GTK原生WindowHandle处理真实输入事件，区域未变直接短路
+// setDragRegions 将已校验的逻辑像素区域交给GTK原生WindowHandle处理真实输入事件，区域未变直接短路并复用已有控件
 // 入参: regions 客户区拖动矩形，空切片清除全部区域
 // 返回: error 模式或关闭错误
 func (n *nativeWindow) setDragRegions(regions []Rect) error {
@@ -2564,17 +2564,31 @@ func (n *nativeWindow) setDragRegions(regions []Rect) error {
 			return nil
 		}
 		n.dragRegions = regions
-		for _, handle := range n.dragHandles {
-			gtk.OverlayRemove(n.dragOverlay, handle.widget)
-		}
-		n.dragHandles = nil
+		reused := false
+		index := 0
 		for _, region := range regions {
 			if region.Width == 0 || region.Height == 0 {
 				continue
 			}
-			handle := gtk.WindowHandle()
-			n.dragHandles = append(n.dragHandles, linuxDragHandle{widget: handle, region: region})
-			gtk.OverlayAdd(n.dragOverlay, handle)
+			if index < len(n.dragHandles) {
+				if n.dragHandles[index].region != region {
+					n.dragHandles[index].region = region
+					reused = true
+				}
+			} else {
+				handle := gtk.WindowHandle()
+				n.dragHandles = append(n.dragHandles, linuxDragHandle{widget: handle, region: region})
+				gtk.OverlayAdd(n.dragOverlay, handle)
+			}
+			index++
+		}
+		for i := index; i < len(n.dragHandles); i++ {
+			gtk.OverlayRemove(n.dragOverlay, n.dragHandles[i].widget)
+		}
+		clear(n.dragHandles[index:])
+		n.dragHandles = n.dragHandles[:index]
+		if reused && n.dragOverlay != 0 && gtk.QueueAllocate != nil {
+			gtk.QueueAllocate(n.dragOverlay)
 		}
 		return nil
 	})

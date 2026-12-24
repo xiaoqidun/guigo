@@ -298,10 +298,18 @@ type nativeWindow struct {
 	titleBarPosApplied   bool
 	appliedSubOffset     int32
 	appliedSubBounds     rect
+	frameMarginsApplied  bool
+	appliedFrameMargins  [4]int32
+	titleBarColorApplied bool
+	appliedTitleDark     uint32
+	appliedTitleBg       uint32
+	appliedTitleFg       uint32
 	contentRgnApplied    bool
+	contentRgnDeferred   bool
 	contentRgnBounds     rect
 	contentRgnButtons    rect
 	dragRgnApplied       bool
+	dragRgnDeferred      bool
 	dragRgnTop           rect
 	dragRgnButtons       rect
 	dragRgnRects         []rect
@@ -1332,6 +1340,7 @@ func windowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 				n.scheduleTitleBarChangeWith(true)
 			}
 			if n.options.TitleBar == TitleBarContent {
+				n.titleBarColorApplied = false
 				if err := n.applyTitleBarColors(n.isActive()); err != nil {
 					n.reportError(err)
 				}
@@ -2581,6 +2590,8 @@ func (n *nativeWindow) destroy() {
 	}
 	if n.hwnd != 0 {
 		n.titleBarInSizeMove = false
+		n.contentRgnDeferred = false
+		n.dragRgnDeferred = false
 		n.clearTitleBarRecheckTimer()
 		if n.app.options.AppID != "" {
 			_ = n.setAppID("")
@@ -2674,6 +2685,8 @@ func (n *nativeWindow) hide() error {
 	return n.enqueue(func() {
 		n.hidden = true
 		n.titleBarInSizeMove = false
+		n.contentRgnDeferred = false
+		n.dragRgnDeferred = false
 		n.clearTitleBarRecheckTimer()
 		procShowWindow.Call(n.hwnd, 0)
 	})

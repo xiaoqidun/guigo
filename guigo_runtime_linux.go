@@ -172,6 +172,7 @@ type gtkAPI struct {
 	SettingsForDisplay  func(uintptr) uintptr                                       `symbol:"gtk_settings_get_for_display"`
 	SettingsDefault     func() uintptr                                              `symbol:"gtk_settings_get_default"`
 	WindowHandle        func() uintptr                                              `symbol:"gtk_window_handle_new"`
+	QueueAllocate       func(uintptr)                                               `symbol:"gtk_widget_queue_allocate"`
 	WidgetWidth         func(uintptr) int32                                         `symbol:"gtk_widget_get_width"`
 	WidgetHeight        func(uintptr) int32                                         `symbol:"gtk_widget_get_height"`
 	Measure             func(uintptr, int32, int32, *int32, *int32, *int32, *int32) `symbol:"gtk_widget_measure"`
