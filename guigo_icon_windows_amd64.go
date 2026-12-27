@@ -38,13 +38,13 @@ func (n *nativeWindow) updateIcons() error {
 	}
 	var icons [2]uintptr
 	for i, metric := range []uintptr{49, 11} {
-		size, _, _ := procGetSystemMetricsForDpi.Call(metric, uintptr(n.dpi))
-		if size == 0 {
+		size := n.titleBarMetric(metric)
+		if size <= 0 {
 			destroyIcons(icons)
 			return errors.New("cannot determine icon size")
 		}
 		handle, _, err := user32.NewProc("CreateIconFromResourceEx").Call(
-			uintptr(unsafe.Pointer(&n.iconData[0])), uintptr(len(n.iconData)), 1, 0x00030000, size, size, 0,
+			uintptr(unsafe.Pointer(&n.iconData[0])), uintptr(len(n.iconData)), 1, 0x00030000, uintptr(size), uintptr(size), 0,
 		)
 		runtime.KeepAlive(n.iconData)
 		if handle == 0 {

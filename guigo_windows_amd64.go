@@ -36,13 +36,21 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Windows宿主保留资源来源、池化缓冲上限、属性窗口定时标识与无响应探测超时
+// Windows宿主保留资源来源、池化缓冲上限、属性窗口定时标识、无响应探测超时与DPI感知常量
 const (
-	resourceOrigin      = "https://guigo.localhost"
-	maxPooledWideCap    = 2 << 20
-	maxPooledUTF8Cap    = 2 << 20
-	printerPropsTimerID = 0x5001
-	closeProbeTimeout   = 500 * time.Millisecond
+	resourceOrigin                       = "https://guigo.localhost"
+	maxPooledWideCap                     = 2 << 20
+	maxPooledUTF8Cap                     = 2 << 20
+	printerPropsTimerID                  = 0x5001
+	closeProbeTimeout                    = 500 * time.Millisecond
+	dpiAwarenessContextSystemAware       = ^uintptr(1)
+	dpiAwarenessContextPerMonitorAware   = ^uintptr(2)
+	dpiAwarenessContextPerMonitorAwareV2 = ^uintptr(3)
+	processSystemDPIAware                = uintptr(1)
+	processPerMonitorDPIAware            = uintptr(2)
+	mdtEffectiveDPI                      = uintptr(0)
+	logPixelsX                           = uintptr(88)
+	hresultAccessDenied                  = uint32(0x80070005)
 )
 
 // Win32与COM延迟加载库、预缓存过程入口、当前应用宿主状态及原生回调入口
@@ -51,6 +59,7 @@ var (
 	ole32                             = windows.NewLazySystemDLL("ole32.dll")
 	shell32                           = windows.NewLazySystemDLL("shell32.dll")
 	shlwapi                           = windows.NewLazySystemDLL("shlwapi.dll")
+	shcore                            = windows.NewLazySystemDLL("shcore.dll")
 	kernel32                          = windows.NewLazySystemDLL("kernel32.dll")
 	procGetMessageW                   = user32.NewProc("GetMessageW")
 	procPeekMessageW                  = user32.NewProc("PeekMessageW")
@@ -78,9 +87,16 @@ var (
 	procMonitorFromWindow             = user32.NewProc("MonitorFromWindow")
 	procGetMonitorInfoW               = user32.NewProc("GetMonitorInfoW")
 	procSetThreadDpiAwarenessContext  = user32.NewProc("SetThreadDpiAwarenessContext")
+	procSetProcessDPIAware            = user32.NewProc("SetProcessDPIAware")
+	procSetProcessDpiAwareness        = shcore.NewProc("SetProcessDpiAwareness")
+	procGetDpiForMonitor              = shcore.NewProc("GetDpiForMonitor")
 	procGetDpiForSystem               = user32.NewProc("GetDpiForSystem")
 	procGetDpiForWindow               = user32.NewProc("GetDpiForWindow")
 	procAdjustWindowRectExForDpi      = user32.NewProc("AdjustWindowRectExForDpi")
+	procAdjustWindowRectEx            = user32.NewProc("AdjustWindowRectEx")
+	procGetDC                         = user32.NewProc("GetDC")
+	procReleaseDC                     = user32.NewProc("ReleaseDC")
+	procGetDeviceCaps                 = gdi32.NewProc("GetDeviceCaps")
 	procCoInitializeEx                = ole32.NewProc("CoInitializeEx")
 	procCoUninitialize                = ole32.NewProc("CoUninitialize")
 	procCoTaskMemFree                 = ole32.NewProc("CoTaskMemFree")
@@ -232,6 +248,9 @@ type nativeApp struct {
 	queuePosted               bool
 	postMessage               func(uintptr, uintptr) error
 	topQueue                  []func()
+	topPosted                 bool
+	topRunning                bool
+	dispatching               int
 	windows                   map[uintptr]*nativeWindow
 	dragWindows               map[uintptr]*nativeWindow
 	trays                     map[uint32]*windowsTray
@@ -996,6 +1015,151 @@ func buildWindowsBridgeScript(token string, dropEnabled bool, maxPending int, di
 	)
 }
 
+// enableWindowsDPIAwareness 按线程V2/PerMonitor/SystemAware与进程级API逐级降级启用DPI感知，不因失败中止启动
+// 返回: func() 线程DPI上下文恢复回调
+func enableWindowsDPIAwareness() func() {
+	var setThread func(uintptr) uintptr
+	if procSetThreadDpiAwarenessContext.Find() == nil {
+		setThread = func(ctx uintptr) uintptr {
+			old, _, _ := procSetThreadDpiAwarenessContext.Call(ctx)
+			return old
+		}
+	}
+	var setProcess func(uintptr) uintptr
+	if procSetProcessDpiAwareness.Find() == nil {
+		setProcess = func(level uintptr) uintptr {
+			hr, _, _ := procSetProcessDpiAwareness.Call(level)
+			return hr
+		}
+	}
+	var setLegacy func() uintptr
+	if procSetProcessDPIAware.Find() == nil {
+		setLegacy = func() uintptr {
+			ok, _, _ := procSetProcessDPIAware.Call()
+			return ok
+		}
+	}
+	return applyWindowsDPIAwareness(setThread, setProcess, setLegacy)
+}
+
+// applyWindowsDPIAwareness 按V2、PerMonitor、SystemAware线程上下文与进程级DPI接口逐级降级设置DPI感知
+// 入参: setThread 线程上下文设置回调, setProcess 进程DPI感知级别设置回调, setLegacy 旧版系统DPI感知设置回调
+// 返回: func() 线程上下文恢复回调
+func applyWindowsDPIAwareness(setThread func(uintptr) uintptr, setProcess func(uintptr) uintptr, setLegacy func() uintptr) func() {
+	if setThread != nil {
+		for _, ctx := range [3]uintptr{dpiAwarenessContextPerMonitorAwareV2, dpiAwarenessContextPerMonitorAware, dpiAwarenessContextSystemAware} {
+			if old := setThread(ctx); old != 0 {
+				return func() { setThread(old) }
+			}
+		}
+	}
+	if setProcess != nil {
+		for _, level := range [2]uintptr{processPerMonitorDPIAware, processSystemDPIAware} {
+			hr := setProcess(level)
+			if hr == 0 || uint32(hr) == hresultAccessDenied {
+				return nil
+			}
+		}
+	}
+	if setLegacy != nil {
+		setLegacy()
+	}
+	return nil
+}
+
+// resolveSystemDPI 按GetDpiForSystem、GetDeviceCaps与96DPI逐级降级解析系统DPI
+// 入参: getForSystem 系统DPI查询回调, getDeviceCaps 设备上下文DPI查询回调
+// 返回: uint32 解析后的系统DPI
+func resolveSystemDPI(getForSystem func() uint32, getDeviceCaps func() uint32) uint32 {
+	if getForSystem != nil {
+		if dpi := getForSystem(); dpi != 0 {
+			return dpi
+		}
+	}
+	if getDeviceCaps != nil {
+		if dpi := getDeviceCaps(); dpi != 0 {
+			return dpi
+		}
+	}
+	return 96
+}
+
+// queryDeviceCapsDPI 通过窗口或屏幕设备上下文读取水平逻辑像素密度
+// 入参: hwnd 窗口句柄，0表示主屏幕
+// 返回: uint32 查询到的DPI，不可用时返回0
+func queryDeviceCapsDPI(hwnd uintptr) uint32 {
+	if procGetDC.Find() != nil || procReleaseDC.Find() != nil || procGetDeviceCaps.Find() != nil {
+		return 0
+	}
+	hdc, _, _ := procGetDC.Call(hwnd)
+	if hdc == 0 {
+		return 0
+	}
+	dpi, _, _ := procGetDeviceCaps.Call(hdc, logPixelsX)
+	procReleaseDC.Call(hwnd, hdc)
+	return uint32(dpi)
+}
+
+// querySystemDPI 按Win10+与旧版GDI接口逐级降级查询系统基准DPI
+// 返回: uint32 系统DPI
+func querySystemDPI() uint32 {
+	var getForSystem func() uint32
+	if procGetDpiForSystem.Find() == nil {
+		getForSystem = func() uint32 {
+			dpi, _, _ := procGetDpiForSystem.Call()
+			return uint32(dpi)
+		}
+	}
+	return resolveSystemDPI(getForSystem, func() uint32 { return queryDeviceCapsDPI(0) })
+}
+
+// resolveWindowDPI 按GetDpiForWindow、GetDpiForMonitor、GetDeviceCaps与兜底值逐级降级解析窗口DPI
+// 入参: getForWindow 窗口DPI查询回调, getForMonitor 显示器DPI查询回调, getDeviceCaps 设备DPI查询回调, fallback 兜底DPI
+// 返回: uint32 解析后的窗口DPI
+func resolveWindowDPI(getForWindow func() uint32, getForMonitor func() uint32, getDeviceCaps func() uint32, fallback uint32) uint32 {
+	if getForWindow != nil {
+		if dpi := getForWindow(); dpi != 0 {
+			return dpi
+		}
+	}
+	if getForMonitor != nil {
+		if dpi := getForMonitor(); dpi != 0 {
+			return dpi
+		}
+	}
+	if getDeviceCaps != nil {
+		if dpi := getDeviceCaps(); dpi != 0 {
+			return dpi
+		}
+	}
+	if fallback != 0 {
+		return fallback
+	}
+	return 96
+}
+
+// adjustWindowRect 按DPI专用接口或旧版AdjustWindowRectEx计算窗口外框矩形并按需保留顶部客户区
+// 入参: r 客户区矩形, style 窗口样式, dpi 当前DPI, titleBar 标题栏模式, adjustForDPI Win10+边框计算回调, adjustLegacy 旧版边框计算回调
+// 返回: error 计算错误
+func adjustWindowRect(r *rect, style uintptr, dpi uint32, titleBar TitleBarMode, adjustForDPI func(*rect, uintptr, uint32) error, adjustLegacy func(*rect, uintptr) error) error {
+	top := r.Top
+	var err error
+	if adjustForDPI != nil {
+		err = adjustForDPI(r, style, dpi)
+	} else if adjustLegacy != nil {
+		err = adjustLegacy(r, style)
+	} else {
+		return errors.New("AdjustWindowRectEx unavailable")
+	}
+	if err != nil {
+		return err
+	}
+	if titleBar == TitleBarContent {
+		r.Top = top
+	}
+	return nil
+}
+
 // runApp 启动Windows应用级STA事件循环宿主，不预先加载WebView2运行时
 // 入参: parent 运行上下文, o 应用选项
 // 返回: error 启动或运行错误
@@ -1039,20 +1203,10 @@ func runApp(parent context.Context, o AppOptions) error {
 			}
 		}
 	}()
-	if procSetThreadDpiAwarenessContext.Find() == nil {
-		old, _, err := procSetThreadDpiAwarenessContext.Call(^uintptr(3))
-		if old == 0 {
-			return fmt.Errorf("set DPI awareness: %w", err)
-		}
-		defer procSetThreadDpiAwarenessContext.Call(old)
+	if restoreDPI := enableWindowsDPIAwareness(); restoreDPI != nil {
+		defer restoreDPI()
 	}
-	a.dpi = 96
-	if procGetDpiForSystem.Find() == nil {
-		dpi, _, _ := procGetDpiForSystem.Call()
-		if dpi != 0 {
-			a.dpi = uint32(dpi)
-		}
-	}
+	a.dpi = querySystemDPI()
 	a.ctx, a.cancel = context.WithCancel(parent)
 	defer func() {
 		a.cancel()
@@ -1103,6 +1257,7 @@ func runApp(parent context.Context, o AppOptions) error {
 		a.drain = nil
 		a.queuePosted = false
 		a.topQueue = nil
+		a.topPosted = false
 		var live []*nativeWindow
 		for _, w := range a.windows {
 			live = append(live, w)
@@ -1171,8 +1326,10 @@ func runApp(parent context.Context, o AppOptions) error {
 		if msg.Message == 0x8002 {
 			continue
 		}
+		a.dispatching++
 		procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
 		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
+		a.dispatching--
 	}
 	if a.err != nil {
 		return a.err
@@ -1201,6 +1358,15 @@ func hostWindowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 				return 0
 			}
 			a.drainQueue()
+			return 0
+		}
+		if msg == 0x8002 {
+			a.mu.Lock()
+			a.topPosted = false
+			a.mu.Unlock()
+			if a.pumpingExit == 0 && a.modalActive == 0 && !a.topRunning && a.dispatching == 0 {
+				a.drainTop()
+			}
 			return 0
 		}
 	}
@@ -1885,18 +2051,48 @@ func (a *nativeApp) newWindow(ctx context.Context, o WindowOptions) (*Window, er
 	}
 }
 
-// drainTop 仅在最外层消息循环运行模态操作，避免重入WndProc或COM回调
+// drainTop 仅在非嵌套栈循环排空最外层操作队列直至真正为空，避免重入WndProc、COM回调或模态期挂起
 func (a *nativeApp) drainTop() {
-	a.mu.Lock()
-	queue := a.topQueue
-	a.topQueue = nil
-	a.mu.Unlock()
-	for _, fn := range queue {
-		if a.closed || a.quitting {
+	if a.topRunning || a.modalActive > 0 || a.pumpingExit > 0 {
+		return
+	}
+	a.topRunning = true
+	defer func() {
+		a.topRunning = false
+	}()
+	for {
+		a.mu.Lock()
+		if len(a.topQueue) == 0 {
+			a.topPosted = false
+			a.mu.Unlock()
 			return
 		}
-		fn()
+		queue := a.topQueue
+		a.topQueue = nil
+		a.topPosted = false
+		a.mu.Unlock()
+		for i, fn := range queue {
+			queue[i] = nil
+			if a.closed || a.quitting {
+				clear(queue[i+1:])
+				return
+			}
+			fn()
+		}
 	}
+}
+
+// ensureTopWake 在存在待执行最外层操作且无在途唤醒消息时补发唤醒通知
+func (a *nativeApp) ensureTopWake() {
+	a.mu.Lock()
+	if len(a.topQueue) == 0 || a.closed || a.topPosted {
+		a.mu.Unlock()
+		return
+	}
+	if a.postWakeMessage(0x8002) == nil {
+		a.topPosted = true
+	}
+	a.mu.Unlock()
 }
 
 // invokeTop 等待最外层消息循环执行操作，不在WndProc或COM回调栈显示模态窗口，排队阶段响应上下文取消
@@ -1921,11 +2117,15 @@ func (a *nativeApp) invokeTop(ctx context.Context, fn func() error) error {
 		}
 		result <- fn()
 	})
-	ok, _, err := procPostMessageW.Call(a.hostHWND, 0x8002, 0, 0)
-	if ok == 0 {
-		a.topQueue = a.topQueue[:len(a.topQueue)-1]
-		a.mu.Unlock()
-		return err
+	if !a.topPosted {
+		if err := a.postWakeMessage(0x8002); err != nil {
+			last := len(a.topQueue) - 1
+			a.topQueue[last] = nil
+			a.topQueue = a.topQueue[:last]
+			a.mu.Unlock()
+			return err
+		}
+		a.topPosted = true
 	}
 	a.mu.Unlock()
 	if ctx == nil {
@@ -1954,12 +2154,18 @@ func (a *nativeApp) invokeTop(ctx context.Context, fn func() error) error {
 	}
 }
 
-// leaveModal 退出嵌套模态循环并在需要时补发主循环退出消息
+// leaveModal 退出嵌套模态循环并在需要时补发主循环退出或唤醒消息
 func (a *nativeApp) leaveModal() {
 	a.modalActive--
-	if a.modalActive == 0 && a.quitAfterModal {
-		a.quitAfterModal = false
-		procPostQuitMessage.Call(0)
+	if a.modalActive == 0 {
+		if a.quitAfterModal {
+			a.quitAfterModal = false
+			procPostQuitMessage.Call(0)
+			return
+		}
+		if !a.topRunning {
+			a.ensureTopWake()
+		}
 	}
 }
 
@@ -2053,7 +2259,6 @@ func (a *nativeApp) postWakeMessage(msg uintptr) error {
 func (a *nativeApp) resumeQueueAfterExit() {
 	var drop []queuedCall
 	a.mu.Lock()
-	pendingTop := len(a.topQueue) > 0 && !a.closed
 	if len(a.queue) > 0 && !a.closed {
 		posted := false
 		for range 3 {
@@ -2072,14 +2277,16 @@ func (a *nativeApp) resumeQueueAfterExit() {
 	} else {
 		a.queuePosted = false
 	}
+	if len(a.topQueue) > 0 && !a.closed && !a.topPosted {
+		if a.postWakeMessage(0x8002) == nil {
+			a.topPosted = true
+		}
+	}
 	a.mu.Unlock()
 	for _, call := range drop {
 		if call.discard != nil {
 			call.discard()
 		}
-	}
-	if pendingTop {
-		_ = a.postWakeMessage(0x8002)
 	}
 }
 
@@ -3059,7 +3266,43 @@ func (n *nativeWindow) setSize(w, h int) error {
 	})
 }
 
-// initializeDPI 按实际窗口所在显示器校正初始客户区
+// queryDPI 按Win10+、Win8.1显示器接口、旧版GDI与96DPI逐级降级查询窗口DPI
+// 入参: monitor 已知显示器句柄，为0时自动从窗口解析
+// 返回: uint32 窗口DPI
+func (n *nativeWindow) queryDPI(monitor uintptr) uint32 {
+	var getForWindow func() uint32
+	if n.hwnd != 0 && procGetDpiForWindow.Find() == nil {
+		getForWindow = func() uint32 {
+			dpi, _, _ := procGetDpiForWindow.Call(n.hwnd)
+			return uint32(dpi)
+		}
+	}
+	var getForMonitor func() uint32
+	if procGetDpiForMonitor.Find() == nil {
+		getForMonitor = func() uint32 {
+			m := monitor
+			if m == 0 && n.hwnd != 0 {
+				m, _, _ = procMonitorFromWindow.Call(n.hwnd, 2)
+			}
+			if m == 0 {
+				return 0
+			}
+			var dpiX, dpiY uint32
+			hr, _, _ := procGetDpiForMonitor.Call(m, mdtEffectiveDPI, uintptr(unsafe.Pointer(&dpiX)), uintptr(unsafe.Pointer(&dpiY)))
+			if hr != 0 {
+				return 0
+			}
+			return dpiX
+		}
+	}
+	var fallback uint32
+	if n.app != nil {
+		fallback = n.app.dpi
+	}
+	return resolveWindowDPI(getForWindow, getForMonitor, func() uint32 { return queryDeviceCapsDPI(n.hwnd) }, fallback)
+}
+
+// initializeDPI 按实际窗口所在显示器校正初始客户区，缺失新版DPI接口时逐级降级不中止建窗
 // 返回: error 初始化错误
 func (n *nativeWindow) initializeDPI() error {
 	var monitor uintptr
@@ -3069,14 +3312,7 @@ func (n *nativeWindow) initializeDPI() error {
 			return errors.New("cannot determine window monitor")
 		}
 	}
-	if err := procGetDpiForWindow.Find(); err != nil {
-		return err
-	}
-	dpi, _, _ := procGetDpiForWindow.Call(n.hwnd)
-	if dpi == 0 {
-		return errors.New("cannot determine window DPI")
-	}
-	n.dpi = uint32(dpi)
+	n.dpi = n.queryDPI(monitor)
 	if err := n.setClientSize(n.options.Width, n.options.Height); err != nil {
 		return err
 	}
@@ -3143,14 +3379,14 @@ func (n *nativeWindow) setClientSize(w, h int) error {
 // syncDPI 从系统核准窗口当前所在显示器DPI并在变化时同步窗口图标
 // 返回: bool DPI是否发生变化
 func (n *nativeWindow) syncDPI() bool {
-	if n.hwnd == 0 || procGetDpiForWindow.Find() != nil {
+	if n.hwnd == 0 {
 		return false
 	}
-	dpi, _, _ := procGetDpiForWindow.Call(n.hwnd)
-	if dpi == 0 || uint32(dpi) == n.dpi {
+	dpi := n.queryDPI(0)
+	if dpi == 0 || dpi == n.dpi {
 		return false
 	}
-	n.dpi = uint32(dpi)
+	n.dpi = dpi
 	if err := n.updateIcons(); err != nil {
 		n.reportError(err)
 	}
@@ -3847,20 +4083,29 @@ func (n *nativeWindow) requestClose() {
 	n.runClosingCheck()
 }
 
-// adjustRect 根据当前显示器DPI计算窗口边框
+// adjustRect 根据当前显示器DPI计算窗口边框，缺失新版接口时降级调用AdjustWindowRectEx
 // 入参: r 客户区矩形，返回窗口矩形
 // 返回: error 计算错误
 func (n *nativeWindow) adjustRect(r *rect) error {
-	top := r.Top
-	if err := procAdjustWindowRectExForDpi.Find(); err != nil {
-		return err
+	var adjustForDPI func(*rect, uintptr, uint32) error
+	if procAdjustWindowRectExForDpi.Find() == nil {
+		adjustForDPI = func(target *rect, style uintptr, dpi uint32) error {
+			ok, _, err := procAdjustWindowRectExForDpi.Call(uintptr(unsafe.Pointer(target)), style, 0, 0, uintptr(dpi))
+			if ok == 0 {
+				return err
+			}
+			return nil
+		}
 	}
-	ok, _, err := procAdjustWindowRectExForDpi.Call(uintptr(unsafe.Pointer(r)), n.style(), 0, 0, uintptr(n.dpi))
-	if ok == 0 {
-		return err
+	var adjustLegacy func(*rect, uintptr) error
+	if procAdjustWindowRectEx.Find() == nil {
+		adjustLegacy = func(target *rect, style uintptr) error {
+			ok, _, err := procAdjustWindowRectEx.Call(uintptr(unsafe.Pointer(target)), style, 0, 0)
+			if ok == 0 {
+				return err
+			}
+			return nil
+		}
 	}
-	if n.options.TitleBar == TitleBarContent {
-		r.Top = top
-	}
-	return nil
+	return adjustWindowRect(r, n.style(), n.dpi, n.options.TitleBar, adjustForDPI, adjustLegacy)
 }

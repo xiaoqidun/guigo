@@ -317,23 +317,28 @@ func stripFragment(raw string) string {
 	return raw
 }
 
-// linuxNavigationRequest 判断自定义协议请求是否属于主文档导航，避免被旧页面上下文截断
+// linuxNavigationRequest 判断自定义协议请求是否属于主文档导航，优先依据Fetch元数据并在缺失时回退WebKit导航状态
 // 入参: req 已解析请求头的HTTP请求, uri 原始请求地址, navigating 是否处于主框架导航阶段, navigatingURI 待匹配导航地址
 // 返回: bool 是否为主文档导航请求
 func linuxNavigationRequest(req *http.Request, uri string, navigating bool, navigatingURI string) bool {
 	if req.URL.Path == "/__guigo/call" {
 		return false
 	}
+	mode := req.Header.Get("Sec-Fetch-Mode")
+	dest := req.Header.Get("Sec-Fetch-Dest")
+	if mode != "" || dest != "" {
+		if strings.EqualFold(dest, "document") {
+			return mode == "" || strings.EqualFold(mode, "navigate")
+		}
+		if dest == "" && strings.EqualFold(mode, "navigate") {
+			return true
+		}
+		return false
+	}
 	if navigating {
 		return true
 	}
-	if navigatingURI != "" && stripFragment(uri) == navigatingURI {
-		return true
-	}
-	if strings.EqualFold(req.Header.Get("Sec-Fetch-Mode"), "navigate") || strings.EqualFold(req.Header.Get("Sec-Fetch-Dest"), "document") {
-		return true
-	}
-	return strings.Contains(strings.ToLower(req.Header.Get("Accept")), "text/html")
+	return navigatingURI != "" && stripFragment(uri) == navigatingURI
 }
 
 // isLinuxPeerCanceled 判断写端错误是否来自WebKit取消单个请求关闭读端
@@ -359,6 +364,235 @@ func linuxHeaders(key, value *byte, data uintptr) {
 	if linuxHeaderTarget != nil {
 		linuxHeaderTarget.Add(nativeString(key), nativeString(value))
 	}
+}
+
+// serveLinuxResource 将Resource交付给WebKit，优先走零拷贝GMemoryInputStream免管道路径并在未命中时回退管道
+// 入参: w 管道写入器, n 所属窗口, request 原生请求, req HTTP请求, resource 资源响应
+func serveLinuxResource(w *linuxWriter, n *nativeWindow, request uintptr, req *http.Request, resource *Resource) {
+	if handled, status := n.tryDeliverLinuxMemoryResource(request, req.Method, resource); handled {
+		w.status = status
+		return
+	}
+	serveLinuxResourceFallback(w, req.Method, resource)
+}
+
+// serveLinuxResourceFallback 当纯内存零拷贝路径不可用或资源为io.ReadSeekCloser时通过linuxWriter管道流式发送
+// 入参: w 管道写入器, method HTTP方法, resource 资源响应
+func serveLinuxResourceFallback(w *linuxWriter, method string, resource *Resource) {
+	if resource.Body != nil {
+		defer resource.Body.Close()
+	}
+	rawStatus := resource.StatusCode
+	if rawStatus == 0 {
+		rawStatus = http.StatusOK
+	}
+	status := normalizeLinuxStatus(rawStatus)
+	if resource.Bytes != nil || resource.Parts != nil {
+		var parts [][]byte
+		var total int64
+		if resource.Bytes != nil {
+			parts = [][]byte{resource.Bytes}
+			total = int64(len(resource.Bytes))
+		} else {
+			parts = resource.Parts
+			total, _, _ = resourcePartsInfo(parts)
+		}
+		spec := linuxHeaderSpecFromResource(resource, total, false)
+		if method == http.MethodHead {
+			invokeDiscard(resource.onDone)
+			applyLinuxHeaderSpecToMap(w.header, spec)
+			w.WriteHeader(status)
+			return
+		}
+		defer invokeDiscard(resource.onDone)
+		applyLinuxHeaderSpecToMap(w.header, spec)
+		w.WriteHeader(status)
+		for _, part := range parts {
+			if len(part) == 0 {
+				continue
+			}
+			if _, w.err = w.Write(part); w.err != nil {
+				invokeDiscard(resource.onFail)
+				return
+			}
+		}
+		return
+	}
+	if resource.Body == nil {
+		invokeDiscard(resource.onDone)
+		invokeDiscard(resource.onFail)
+		w.err = errors.New("missing resource body")
+		http.Error(w, "Missing resource body", 500)
+		return
+	}
+	size, err := resource.Body.Seek(0, io.SeekEnd)
+	if err == nil {
+		_, err = resource.Body.Seek(0, io.SeekStart)
+	}
+	if err != nil || size < 0 {
+		invokeDiscard(resource.onDone)
+		invokeDiscard(resource.onFail)
+		w.err = err
+		if w.err == nil {
+			w.err = errors.New("invalid resource stream")
+		}
+		http.Error(w, "Invalid resource stream", 500)
+		return
+	}
+	applyLinuxHeaderSpecToMap(w.header, linuxHeaderSpecFromResource(resource, size, false))
+	w.WriteHeader(status)
+	if method != http.MethodHead {
+		bufPtr := linuxPipeCopyPool.Get().(*[]byte)
+		_, w.err = io.CopyBuffer(w, resource.Body, *bufPtr)
+		linuxPipeCopyPool.Put(bufPtr)
+	}
+	invokeDiscard(resource.onDone)
+}
+
+// linuxResource 获取原生请求，优先同源校验、/__guigo/call快速分支与FastResourceHandler同步直出，未命中时交给后台Goroutine
+// 入参: request 请求对象, data 用户数据
+func linuxResource(request, data uintptr) {
+	a := activeApp.Load()
+	if a == nil {
+		return
+	}
+	n := a.windowsByView[webkit.RequestView(request)]
+	if n == nil {
+		return
+	}
+	if n.isClosed() {
+		n.finishEmpty(request, 499, nil)
+		return
+	}
+	uri := webkit.RequestURI(request)
+	method := webkit.RequestMethod(request)
+	if !localURL(uri) {
+		n.finishEmpty(request, 403, nil)
+		return
+	}
+	if isCall, queryID := isCallLocalURL(parsedResourceOrigin, uri); isCall && webkit.HeadersGetOne != nil {
+		n.resourceCallFast(request, method, queryID)
+		return
+	}
+	navigatingURI := n.navigatingURI
+	if navigatingURI != "" && stripFragment(uri) == navigatingURI {
+		n.navigatingURI = ""
+	}
+	if n.options.FastResourceHandler != nil && (method == http.MethodGet || method == http.MethodHead) && !isReservedLocalURL(parsedResourceOrigin, uri) && webkit.HeadersGetOne != nil {
+		var rangeHeader, ifNoneMatch string
+		if rawHeaders := webkit.RequestHeaders(request); rawHeaders != 0 {
+			rangeHeader = nativeString(webkit.HeadersGetOne(rawHeaders, "Range"))
+			ifNoneMatch = nativeString(webkit.HeadersGetOne(rawHeaders, "If-None-Match"))
+		}
+		res, hit, fastErr := invokeFastResourceHandler(n.options.FastResourceHandler, method, uri, rangeHeader, ifNoneMatch)
+		if fastErr != nil {
+			if res != nil && res.Body != nil {
+				_ = res.Body.Close()
+			}
+			n.reportError(fastErr)
+			n.finishEmpty(request, 500, nil)
+			return
+		}
+		if hit && res != nil {
+			if n.tryRespondFast(request, method, res) {
+				return
+			}
+			n.resourcePreloaded(request, method, res)
+			return
+		}
+	}
+	req, err := http.NewRequestWithContext(n.ctx, method, uri, nil)
+	if err != nil {
+		n.reportError(err)
+		n.finishEmpty(request, 400, nil)
+		return
+	}
+	req.RequestURI = req.URL.RequestURI()
+	if headers := webkit.RequestHeaders(request); headers != 0 {
+		linuxHeaderTarget = req.Header
+		webkit.HeadersEach(headers, linuxCallbacks.headers, 0)
+		linuxHeaderTarget = nil
+	}
+	if !linuxNavigationRequest(req, uri, n.navigating, navigatingURI) && n.pageCtx != nil {
+		req = req.WithContext(n.pageCtx)
+	}
+	reqCtx, reqCancel := context.WithCancel(req.Context())
+	req = req.WithContext(reqCtx)
+	body := webkit.RequestBody(request)
+	if body != 0 {
+		input := &linuxInput{stream: body, cancel: glib.CancelNew()}
+		input.stop = context.AfterFunc(req.Context(), input.cancelRead)
+		req.Body = input
+		req.ContentLength = -1
+		if value := req.Header.Get("Content-Length"); value != "" {
+			if parsed, parseErr := strconv.ParseInt(value, 10, 64); parseErr == nil && parsed >= 0 {
+				req.ContentLength = parsed
+			}
+		}
+	}
+	glib.Ref(request)
+	n.resources[request] = true
+	calls := n.calls
+	go func() {
+		defer reqCancel()
+		if req.Body != nil {
+			defer req.Body.Close()
+		}
+		w := &linuxWriter{window: n, request: request, method: req.Method, ctx: req.Context(), header: make(http.Header)}
+		defer func() {
+			if v := recover(); v != nil {
+				w.err = fmt.Errorf("resource handler panic: %v", v)
+				if w.status == 0 {
+					http.Error(w, "Internal Server Error", 500)
+				}
+			}
+			if w.status == 0 {
+				w.WriteHeader(200)
+			}
+			if w.pipe != nil {
+				_ = w.pipe.Close()
+			}
+			if w.stop != nil {
+				w.stop()
+			}
+			if w.err != nil && req.Context().Err() == nil && !isLinuxPeerCanceled(w.err) {
+				n.reportError(w.err)
+			}
+		}()
+		if req.URL.Path == "/__guigo/call" {
+			input, _ := req.Body.(*linuxInput)
+			serveLinuxResource(w, n, request, req, n.callResourceMeta(calls, callMetaFromRequest(req), input, req.Body != nil))
+			return
+		}
+		if isReservedPath(req.URL.Path) {
+			http.Error(w, "Not Found", 404)
+			return
+		}
+		if n.options.ResourceHandler != nil {
+			resource, err := n.options.ResourceHandler(req)
+			if err != nil {
+				if resource != nil {
+					if resource.Body != nil {
+						_ = resource.Body.Close()
+					}
+					invokeDiscard(resource.onDone)
+					invokeDiscard(resource.onFail)
+				}
+				w.err = err
+				http.Error(w, "Internal Server Error", 500)
+				return
+			}
+			if resource != nil {
+				serveLinuxResource(w, n, request, req, resource)
+				return
+			}
+		}
+		if _, ok := n.options.Handler.(fileHandler); ok && strings.HasSuffix(req.URL.Path, "/index.html") {
+			req.URL.Path = strings.TrimSuffix(req.URL.Path, "index.html")
+			req.URL.RawPath = ""
+		}
+		n.options.Handler.ServeHTTP(w, req)
+	}()
 }
 
 // callResourceMeta 按协议元信息执行/__guigo/call调用并直接返回带Cache-Control: no-store的纯内存Resource
@@ -597,235 +831,6 @@ func (n *nativeWindow) resourcePreloaded(request uintptr, method string, res *Re
 	}()
 }
 
-// serveLinuxResource 将Resource交付给WebKit，优先走零拷贝GMemoryInputStream免管道路径并在未命中时回退管道
-// 入参: w 管道写入器, n 所属窗口, request 原生请求, req HTTP请求, resource 资源响应
-func serveLinuxResource(w *linuxWriter, n *nativeWindow, request uintptr, req *http.Request, resource *Resource) {
-	if handled, status := n.tryDeliverLinuxMemoryResource(request, req.Method, resource); handled {
-		w.status = status
-		return
-	}
-	serveLinuxResourceFallback(w, req.Method, resource)
-}
-
-// serveLinuxResourceFallback 当纯内存零拷贝路径不可用或资源为io.ReadSeekCloser时通过linuxWriter管道流式发送
-// 入参: w 管道写入器, method HTTP方法, resource 资源响应
-func serveLinuxResourceFallback(w *linuxWriter, method string, resource *Resource) {
-	if resource.Body != nil {
-		defer resource.Body.Close()
-	}
-	rawStatus := resource.StatusCode
-	if rawStatus == 0 {
-		rawStatus = http.StatusOK
-	}
-	status := normalizeLinuxStatus(rawStatus)
-	if resource.Bytes != nil || resource.Parts != nil {
-		var parts [][]byte
-		var total int64
-		if resource.Bytes != nil {
-			parts = [][]byte{resource.Bytes}
-			total = int64(len(resource.Bytes))
-		} else {
-			parts = resource.Parts
-			total, _, _ = resourcePartsInfo(parts)
-		}
-		spec := linuxHeaderSpecFromResource(resource, total, false)
-		if method == http.MethodHead {
-			invokeDiscard(resource.onDone)
-			applyLinuxHeaderSpecToMap(w.header, spec)
-			w.WriteHeader(status)
-			return
-		}
-		defer invokeDiscard(resource.onDone)
-		applyLinuxHeaderSpecToMap(w.header, spec)
-		w.WriteHeader(status)
-		for _, part := range parts {
-			if len(part) == 0 {
-				continue
-			}
-			if _, w.err = w.Write(part); w.err != nil {
-				invokeDiscard(resource.onFail)
-				return
-			}
-		}
-		return
-	}
-	if resource.Body == nil {
-		invokeDiscard(resource.onDone)
-		invokeDiscard(resource.onFail)
-		w.err = errors.New("missing resource body")
-		http.Error(w, "Missing resource body", 500)
-		return
-	}
-	size, err := resource.Body.Seek(0, io.SeekEnd)
-	if err == nil {
-		_, err = resource.Body.Seek(0, io.SeekStart)
-	}
-	if err != nil || size < 0 {
-		invokeDiscard(resource.onDone)
-		invokeDiscard(resource.onFail)
-		w.err = err
-		if w.err == nil {
-			w.err = errors.New("invalid resource stream")
-		}
-		http.Error(w, "Invalid resource stream", 500)
-		return
-	}
-	applyLinuxHeaderSpecToMap(w.header, linuxHeaderSpecFromResource(resource, size, false))
-	w.WriteHeader(status)
-	if method != http.MethodHead {
-		bufPtr := linuxPipeCopyPool.Get().(*[]byte)
-		_, w.err = io.CopyBuffer(w, resource.Body, *bufPtr)
-		linuxPipeCopyPool.Put(bufPtr)
-	}
-	invokeDiscard(resource.onDone)
-}
-
-// linuxResource 获取原生请求，优先同源校验、/__guigo/call快速分支与FastResourceHandler同步直出，未命中时交给后台Goroutine
-// 入参: request 请求对象, data 用户数据
-func linuxResource(request, data uintptr) {
-	a := activeApp.Load()
-	if a == nil {
-		return
-	}
-	n := a.windowsByView[webkit.RequestView(request)]
-	if n == nil {
-		return
-	}
-	if n.isClosed() {
-		n.finishEmpty(request, 499, nil)
-		return
-	}
-	uri := webkit.RequestURI(request)
-	method := webkit.RequestMethod(request)
-	if !localURL(uri) {
-		n.finishEmpty(request, 403, nil)
-		return
-	}
-	if isCall, queryID := isCallLocalURL(parsedResourceOrigin, uri); isCall && webkit.HeadersGetOne != nil {
-		n.resourceCallFast(request, method, queryID)
-		return
-	}
-	navigatingURI := n.navigatingURI
-	if navigatingURI != "" && stripFragment(uri) == navigatingURI {
-		n.navigatingURI = ""
-	}
-	if n.options.FastResourceHandler != nil && (method == http.MethodGet || method == http.MethodHead) && !isReservedLocalURL(parsedResourceOrigin, uri) && webkit.HeadersGetOne != nil {
-		var rangeHeader, ifNoneMatch string
-		if rawHeaders := webkit.RequestHeaders(request); rawHeaders != 0 {
-			rangeHeader = nativeString(webkit.HeadersGetOne(rawHeaders, "Range"))
-			ifNoneMatch = nativeString(webkit.HeadersGetOne(rawHeaders, "If-None-Match"))
-		}
-		res, hit, fastErr := invokeFastResourceHandler(n.options.FastResourceHandler, method, uri, rangeHeader, ifNoneMatch)
-		if fastErr != nil {
-			if res != nil && res.Body != nil {
-				_ = res.Body.Close()
-			}
-			n.reportError(fastErr)
-			n.finishEmpty(request, 500, nil)
-			return
-		}
-		if hit && res != nil {
-			if n.tryRespondFast(request, method, res) {
-				return
-			}
-			n.resourcePreloaded(request, method, res)
-			return
-		}
-	}
-	req, err := http.NewRequestWithContext(n.ctx, method, uri, nil)
-	if err != nil {
-		n.reportError(err)
-		n.finishEmpty(request, 400, nil)
-		return
-	}
-	req.RequestURI = req.URL.RequestURI()
-	if headers := webkit.RequestHeaders(request); headers != 0 {
-		linuxHeaderTarget = req.Header
-		webkit.HeadersEach(headers, linuxCallbacks.headers, 0)
-		linuxHeaderTarget = nil
-	}
-	if !linuxNavigationRequest(req, uri, n.navigating, navigatingURI) && n.pageCtx != nil {
-		req = req.WithContext(n.pageCtx)
-	}
-	reqCtx, reqCancel := context.WithCancel(req.Context())
-	req = req.WithContext(reqCtx)
-	body := webkit.RequestBody(request)
-	if body != 0 {
-		input := &linuxInput{stream: body, cancel: glib.CancelNew()}
-		input.stop = context.AfterFunc(req.Context(), input.cancelRead)
-		req.Body = input
-		req.ContentLength = -1
-		if value := req.Header.Get("Content-Length"); value != "" {
-			if parsed, parseErr := strconv.ParseInt(value, 10, 64); parseErr == nil && parsed >= 0 {
-				req.ContentLength = parsed
-			}
-		}
-	}
-	glib.Ref(request)
-	n.resources[request] = true
-	calls := n.calls
-	go func() {
-		defer reqCancel()
-		if req.Body != nil {
-			defer req.Body.Close()
-		}
-		w := &linuxWriter{window: n, request: request, method: req.Method, ctx: req.Context(), header: make(http.Header)}
-		defer func() {
-			if v := recover(); v != nil {
-				w.err = fmt.Errorf("resource handler panic: %v", v)
-				if w.status == 0 {
-					http.Error(w, "Internal Server Error", 500)
-				}
-			}
-			if w.status == 0 {
-				w.WriteHeader(200)
-			}
-			if w.pipe != nil {
-				_ = w.pipe.Close()
-			}
-			if w.stop != nil {
-				w.stop()
-			}
-			if w.err != nil && req.Context().Err() == nil && !isLinuxPeerCanceled(w.err) {
-				n.reportError(w.err)
-			}
-		}()
-		if req.URL.Path == "/__guigo/call" {
-			input, _ := req.Body.(*linuxInput)
-			serveLinuxResource(w, n, request, req, n.callResourceMeta(calls, callMetaFromRequest(req), input, req.Body != nil))
-			return
-		}
-		if isReservedPath(req.URL.Path) {
-			http.Error(w, "Not Found", 404)
-			return
-		}
-		if n.options.ResourceHandler != nil {
-			resource, err := n.options.ResourceHandler(req)
-			if err != nil {
-				if resource != nil {
-					if resource.Body != nil {
-						_ = resource.Body.Close()
-					}
-					invokeDiscard(resource.onDone)
-					invokeDiscard(resource.onFail)
-				}
-				w.err = err
-				http.Error(w, "Internal Server Error", 500)
-				return
-			}
-			if resource != nil {
-				serveLinuxResource(w, n, request, req, resource)
-				return
-			}
-		}
-		if _, ok := n.options.Handler.(fileHandler); ok && strings.HasSuffix(req.URL.Path, "/index.html") {
-			req.URL.Path = strings.TrimSuffix(req.URL.Path, "index.html")
-			req.URL.RawPath = ""
-		}
-		n.options.Handler.ServeHTTP(w, req)
-	}()
-}
-
 // Read 读取原生流并传递取消或读取错误
 // 入参: data 输出缓冲区
 // 返回: int 读取长度, error 读取错误
@@ -936,7 +941,7 @@ func (w *linuxWriter) ServeStream(status int, stream io.ReadSeekCloser) error {
 	return nil
 }
 
-// WriteHeader 使用pipe2(O_CLOEXEC)单次系统调用创建管道并发布原生响应
+// WriteHeader 对无体状态或HEAD请求直接投递空内存流并跳过管道，其余响应使用pipe2(O_CLOEXEC)创建管道发布
 // 入参: status HTTP状态码
 func (w *linuxWriter) WriteHeader(status int) {
 	if w.status != 0 {
@@ -947,15 +952,19 @@ func (w *linuxWriter) WriteHeader(status int) {
 		status = 500
 	}
 	w.status = status
-	if !statusAllowsBody(rawStatus) {
+	if !statusAllowsBody(rawStatus) || w.method == http.MethodHead {
 		w.noBody = true
 		headers := w.header.Clone()
-		headers.Del("Content-Length")
+		size := int64(0)
+		if !statusAllowsBody(rawStatus) {
+			headers.Del("Content-Length")
+			size = -1
+		}
 		if w.window != nil {
 			stream := glib.MemoryInput()
 			if err := w.window.enqueueCleanup(func() {
 				defer glib.Unref(stream)
-				w.window.respondStream(w.request, stream, -1, status, headers)
+				w.window.respondStream(w.request, stream, size, status, headers)
 			}, func() { glib.Unref(stream) }); err != nil {
 				glib.Unref(stream)
 				w.err = err
@@ -1107,12 +1116,6 @@ func (n *nativeWindow) sendResponseSpec(request, stream uintptr, size int64, sta
 	webkit.ResponseType(response, contentType)
 	webkit.ResponseHeaders(response, nativeHeaders)
 	webkit.FinishResponse(request, response)
-}
-
-// sendResponse 向WebKit提交原生流响应
-// 入参: request 请求对象, stream 原生流, size 响应长度, status 状态码, headers 响应头
-func (n *nativeWindow) sendResponse(request, stream uintptr, size int64, status int, headers http.Header) {
-	n.sendResponseSpec(request, stream, size, status, linuxHeaderSpec{header: headers, contentLength: -1})
 }
 
 // finishEmptySpec 使用空内存流和扁平头规格直接结束尚未登记的原生请求

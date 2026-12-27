@@ -29,9 +29,9 @@ import (
 	"sync"
 )
 
-// 二进制调用体积上限、单块读取尺寸、提前取消ID缓冲容量、通知队列容量、直通待处理余量与JSON临时读缓冲尺寸
+// 可寻址切片上限、单块读取尺寸、提前取消ID缓冲容量、通知队列容量、直通待处理余量与JSON临时读缓冲尺寸
 const (
-	maxBinaryCallSize   int64 = 128 << 20
+	maxCallSliceSize    int64 = int64(int(^uint(0) >> 1))
 	binaryCallChunkSize       = 1 << 20
 	maxPreCanceledIDs         = 1024
 	maxNotifyQueue            = 1024
@@ -205,7 +205,7 @@ func decodeJSONArgs(raw []byte) (any, error) {
 	return args, nil
 }
 
-// readJSONCall 按已知长度精确读满或用池化64KiB缓冲分块读取JSON参数并限制体积与取消响应
+// readJSONCall 按已知长度精确读满或用池化64KiB缓冲分块读取JSON参数并响应取消
 // 入参: ctx 调用上下文, body 请求流, size 请求长度
 // 返回: any 已解码参数, error 读取或解码错误
 func readJSONCall(ctx context.Context, body io.Reader, size int64) (any, error) {
@@ -215,7 +215,7 @@ func readJSONCall(ctx context.Context, body io.Reader, size int64) (any, error) 
 	if body == nil || size == 0 {
 		return nil, nil
 	}
-	if size > maxBinaryCallSize {
+	if size > maxCallSliceSize {
 		return nil, errors.New("invalid call payload size")
 	}
 	if size > 0 {
@@ -249,7 +249,7 @@ func readJSONCall(ctx context.Context, body io.Reader, size int64) (any, error) 
 		}
 		n, err := body.Read(buf)
 		if n > 0 {
-			if int64(len(data)+n) > maxBinaryCallSize {
+			if int64(n) > maxCallSliceSize-int64(len(data)) {
 				return nil, errors.New("invalid call payload size")
 			}
 			data = append(data, buf[:n]...)
@@ -272,11 +272,11 @@ func readBinaryCallBytes(ctx context.Context, raw []byte) (any, error) {
 		return nil, err
 	}
 	size := int64(len(raw))
-	if size < 4 || size > maxBinaryCallSize {
+	if size < 4 {
 		return nil, errors.New("invalid binary size")
 	}
 	length := int64(binary.LittleEndian.Uint32(raw[:4]))
-	if length > 4<<20 || size < length+4 {
+	if length > maxCallSliceSize || size < length+4 {
 		return nil, errors.New("invalid binary header")
 	}
 	var packet binaryCall
@@ -289,7 +289,7 @@ func readBinaryCallBytes(ctx context.Context, raw []byte) (any, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if part.Size < 0 || part.Size > remaining || part.Size > int64(int(^uint(0)>>1)) {
+		if part.Size < 0 || part.Size > remaining || part.Size > maxCallSliceSize {
 			return nil, errors.New("invalid binary size")
 		}
 		data := make([]byte, int(part.Size))
@@ -306,14 +306,14 @@ func readBinaryCallBytes(ctx context.Context, raw []byte) (any, error) {
 	return packet.Args, nil
 }
 
-// readBinaryCall 读取元信息与原始字节并还原参数，限制总体积上限
+// readBinaryCall 读取元信息与原始字节并还原参数
 // 入参: ctx 调用上下文, body 请求流, size 请求长度
 // 返回: any 参数, error 解码错误
 func readBinaryCall(ctx context.Context, body io.Reader, size int64) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if size < 4 || size > maxBinaryCallSize {
+	if size < 4 {
 		return nil, errors.New("invalid binary size")
 	}
 	var prefix [4]byte
@@ -321,7 +321,7 @@ func readBinaryCall(ctx context.Context, body io.Reader, size int64) (any, error
 		return nil, err
 	}
 	length := int64(binary.LittleEndian.Uint32(prefix[:]))
-	if length > 4<<20 || size < length+4 {
+	if length > maxCallSliceSize || size < length+4 {
 		return nil, errors.New("invalid binary header")
 	}
 	var header []byte
@@ -351,7 +351,7 @@ func readBinaryCall(ctx context.Context, body io.Reader, size int64) (any, error
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if part.Size < 0 || part.Size > remaining || part.Size > int64(int(^uint(0)>>1)) {
+		if part.Size < 0 || part.Size > remaining || part.Size > maxCallSliceSize {
 			return nil, errors.New("invalid binary size")
 		}
 		data := make([]byte, int(part.Size))
@@ -457,7 +457,7 @@ func resolveCallMeta(calls *callQueue, meta callRequestMeta, hasBody bool) (*pen
 		}
 		return nil, 0, true, rawMode, http.StatusOK, &reply
 	}
-	if meta.contentLength > maxBinaryCallSize {
+	if meta.contentLength > maxCallSliceSize {
 		calls.finish(call)
 		return nil, 0, true, rawMode, http.StatusBadRequest, nil
 	}
@@ -506,7 +506,7 @@ func resolveBinaryCallMeta(calls *callQueue, meta callRequestMeta, hasBody bool)
 		}
 		size = parsed
 	}
-	if size < 4 || size > maxBinaryCallSize {
+	if size < 4 {
 		calls.finish(call)
 		return nil, 0, http.StatusBadRequest, nil
 	}

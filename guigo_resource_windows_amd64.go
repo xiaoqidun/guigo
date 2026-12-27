@@ -122,6 +122,7 @@ type streamReader struct {
 // resourceWriter 将响应延迟写入1MiB内存优先的共享存储，或通过ServeStream直通免落盘
 type resourceWriter struct {
 	ctx        context.Context
+	method     string
 	temporary  *temporaryDirectory
 	mta        *mtaPool
 	header     http.Header
@@ -605,7 +606,7 @@ func (r *requestBody) Close() error {
 }
 
 // Read 优先从池化缓冲返回已预读字节，大块读取直接直通底层流
-// 入参: p 输出缓冲区
+// 入参: dst 输出缓冲区
 // 返回: int 读取字节数, error 读取错误
 func (p *pooledReader) Read(dst []byte) (int, error) {
 	if len(dst) == 0 {
@@ -666,7 +667,7 @@ func (w *resourceWriter) Header() http.Header {
 	return w.header
 }
 
-// WriteHeader 设置响应状态码
+// WriteHeader 设置响应状态码并对无体状态或HEAD请求禁止写入响应体
 // 入参: status 响应状态码
 func (w *resourceWriter) WriteHeader(status int) {
 	if w.status == 0 {
@@ -677,6 +678,8 @@ func (w *resourceWriter) WriteHeader(status int) {
 		if !statusAllowsBody(rawStatus) {
 			w.noBody = true
 			w.header.Del("Content-Length")
+		} else if w.method == http.MethodHead {
+			w.noBody = true
 		}
 		w.status = normalizeHTTPStatus(rawStatus)
 	}
@@ -720,6 +723,11 @@ func (w *resourceWriter) ServeStream(status int, stream io.ReadSeekCloser) error
 		w.header.Set("Content-Length", strconv.FormatInt(size, 10))
 	}
 	w.status = normalized
+	if w.method == http.MethodHead {
+		_ = stream.Close()
+		w.noBody = true
+		return nil
+	}
 	w.direct = stream
 	w.directSize = size
 	return nil
@@ -1504,7 +1512,7 @@ func (n *nativeWindow) resource(args *comObject) {
 				return
 			}
 		}
-		w := &resourceWriter{ctx: req.Context(), temporary: &n.temporary, mta: n.app.mta, header: make(http.Header)}
+		w := &resourceWriter{ctx: req.Context(), method: req.Method, temporary: &n.temporary, mta: n.app.mta, header: make(http.Header)}
 		func() {
 			defer func() {
 				if v := recover(); v != nil {

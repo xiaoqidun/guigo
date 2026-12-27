@@ -23,11 +23,16 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"time"
 	"unsafe"
 )
 
-// linuxDialogIDs 为原生异步对话框分配进程级递增标识
-var linuxDialogIDs atomic.Uint64
+var (
+	// linuxDialogIDs 为原生异步对话框分配进程级递增标识
+	linuxDialogIDs atomic.Uint64
+	// linuxDialogCancelTimeout 为取消后等待原生清理的超时上限
+	linuxDialogCancelTimeout = 1500 * time.Millisecond
+)
 
 // linuxDialog 保存异步对话框状态及所属窗口
 type linuxDialog struct {
@@ -37,6 +42,7 @@ type linuxDialog struct {
 	ctx            context.Context
 	stop           func() bool
 	result         chan linuxDialogResult
+	canceled       bool
 }
 
 // linuxDialogResult 保存文件路径及结束原因
@@ -79,13 +85,17 @@ func linuxDialogFinished(object, result, id uintptr) {
 			err = dialog.ctx.Err()
 		} else if a.ctx.Err() != nil || dialog.owner != nil && dialog.owner.isClosed() {
 			err = ErrClosed
-		} else if err == nil || canceled {
+		} else if dialog.canceled || err == nil || canceled {
 			err = ErrCanceled
 		}
 		a.finishDialog(id, nil, err)
 		return
 	}
 	defer glib.Unref(value)
+	if dialog.canceled {
+		a.finishDialog(id, nil, ErrCanceled)
+		return
+	}
 	if err := dialog.ctx.Err(); err != nil {
 		a.finishDialog(id, nil, err)
 		return
@@ -181,6 +191,7 @@ func (a *nativeApp) dialogs(ctx context.Context, owner *nativeWindow, o DialogOp
 		return nil, ErrClosed
 	}
 	result := make(chan linuxDialogResult, 1)
+	var dialogID atomic.Uintptr
 	err := a.enqueueCleanup(func() {
 		if err := ctx.Err(); err != nil {
 			result <- linuxDialogResult{err: err}
@@ -208,6 +219,7 @@ func (a *nativeApp) dialogs(ctx context.Context, owner *nativeWindow, o DialogOp
 			})
 		})
 		a.dialogsPending[id] = dialog
+		dialogID.Store(id)
 		gtk.DialogModal(dialog.object, linuxBool(owner != nil))
 		if o.Title != "" {
 			gtk.DialogTitle(dialog.object, o.Title)
@@ -314,6 +326,30 @@ func (a *nativeApp) dialogs(ctx context.Context, owner *nativeWindow, o DialogOp
 	if owner != nil {
 		ownerDone = owner.done
 	}
+	waitCancel := func(retErr error) ([]string, error) {
+		timer := time.NewTimer(linuxDialogCancelTimeout)
+		defer timer.Stop()
+		select {
+		case <-result:
+			return nil, retErr
+		case <-a.done:
+			return nil, ErrClosed
+		case <-timer.C:
+			if id := dialogID.Load(); id != 0 {
+				_ = a.enqueue(func() {
+					if activeDialog := a.dialogsPending[id]; activeDialog != nil {
+						activeDialog.canceled = true
+						if activeDialog.stop != nil {
+							activeDialog.stop()
+							activeDialog.stop = nil
+						}
+						glib.Cancel(activeDialog.cancel)
+					}
+				})
+			}
+			return nil, retErr
+		}
+	}
 	select {
 	case value := <-result:
 		if err := ctx.Err(); err != nil {
@@ -324,9 +360,9 @@ func (a *nativeApp) dialogs(ctx context.Context, owner *nativeWindow, o DialogOp
 		}
 		return value.paths, value.err
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return waitCancel(ctx.Err())
 	case <-ownerDone:
-		return nil, ErrClosed
+		return waitCancel(ErrClosed)
 	case <-a.done:
 		return nil, ErrClosed
 	}
@@ -342,6 +378,7 @@ func (a *nativeApp) finishDialog(id uintptr, paths []string, err error) {
 	delete(a.dialogsPending, id)
 	if dialog.stop != nil {
 		dialog.stop()
+		dialog.stop = nil
 	}
 	glib.Unref(dialog.object)
 	glib.Unref(dialog.cancel)

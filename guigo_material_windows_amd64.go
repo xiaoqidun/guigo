@@ -41,6 +41,24 @@ func systemDark() bool {
 	return err == nil && value == 0
 }
 
+// windowsBackgroundColor 将已校验的CSS十六进制底色编码为COREWEBVIEW2_COLOR寄存器值
+// 入参: raw CSS十六进制颜色，空值返回纯白
+// 返回: uintptr WebView2背景色值
+func windowsBackgroundColor(raw string) uintptr {
+	if raw == "" {
+		return 0xffffffff
+	}
+	c, ok := parseHexColor(raw)
+	if !ok {
+		return 0xffffffff
+	}
+	a := uint8(0xff)
+	if c.a == 0 {
+		a = 0
+	}
+	return uintptr(a) | uintptr(c.r)<<8 | uintptr(c.g)<<16 | uintptr(c.b)<<24
+}
+
 // setWindowMaterial 在宿主线程切换材质并同步标题栏裁剪，失败时恢复当前窗口外观
 // 入参: material 已校验的窗口材质
 // 返回: error 系统材质或WebView错误
@@ -140,24 +158,6 @@ func (n *nativeWindow) applyWindowMaterial() error {
 	}
 	n.titleBarColorApplied = false
 	return n.applyTitleBarColors(n.isActive())
-}
-
-// windowsBackgroundColor 将已校验的CSS十六进制底色编码为COREWEBVIEW2_COLOR寄存器值
-// 入参: raw CSS十六进制颜色，空值返回纯白
-// 返回: uintptr WebView2背景色值
-func windowsBackgroundColor(raw string) uintptr {
-	if raw == "" {
-		return 0xffffffff
-	}
-	c, ok := parseHexColor(raw)
-	if !ok {
-		return 0xffffffff
-	}
-	a := uint8(0xff)
-	if c.a == 0 {
-		a = 0
-	}
-	return uintptr(a) | uintptr(c.r)<<8 | uintptr(c.g)<<16 | uintptr(c.b)<<24
 }
 
 // initializeWindowMaterial 在非纯色模式下初始化窗口材质与透明底色，纯色模式按需预设WebView背景色

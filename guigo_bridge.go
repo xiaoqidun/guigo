@@ -317,9 +317,8 @@ const bridgeScriptCore = `(() => {
 		const value = visit(args);
 		if (!parts.length) return {args:value};
 		const header = textEncoder.encode(JSON.stringify({args:value, parts}));
-		if (header.length > 4 * 1024 * 1024) throw new RangeError("binary header too large");
+		if (header.length > 0xffffffff) throw new RangeError("binary header too large");
 		const size = 4 + header.length + parts.reduce((total, part) => total + part.size, 0);
-		if (size > 128 * 1024 * 1024) throw new RangeError("binary payload too large");
 		if (!hasBlob) {
 			const frame = new Uint8Array(size);
 			new DataView(frame.buffer).setUint32(0, header.length, true);

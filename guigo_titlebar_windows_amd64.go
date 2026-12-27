@@ -46,6 +46,7 @@ var (
 	procDeferWindowPos               = user32.NewProc("DeferWindowPos")
 	procEndDeferWindowPos            = user32.NewProc("EndDeferWindowPos")
 	procGetSystemMetricsForDpi       = user32.NewProc("GetSystemMetricsForDpi")
+	procGetSystemMetrics             = user32.NewProc("GetSystemMetrics")
 	procIsZoomed                     = user32.NewProc("IsZoomed")
 	procClientToScreen               = user32.NewProc("ClientToScreen")
 	procScreenToClient               = user32.NewProc("ScreenToClient")
@@ -164,6 +165,87 @@ func titleBarChildProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 	return result
 }
 
+// validateTitleBarButtons 校验系统标题栏按钮测量矩形在当前DPI与窗口状态下是否合理，并在提供DWM按钮区时执行双向交叉核验
+// 入参: visW 可见客户区宽度, border 顶边框厚度, offset 最大化纵向偏移, caption 标题栏基础高度, minBtnW 单按钮最小宽度, maxBtnW 单按钮最大宽度, visibleCount 可见按钮数, left 最左按钮左缘, right 最右按钮右缘, bottom 按钮底缘, zoomed 是否最大化, dwmBtns DWM按钮区矩形, hasDWM 是否提供DWM按钮区
+// 返回: bool 测量矩形是否有效
+func validateTitleBarButtons(visW, border, offset, caption, minBtnW, maxBtnW int32, visibleCount int, left, right, bottom int32, zoomed bool, dwmBtns rect, hasDWM bool) bool {
+	if visibleCount <= 0 || left < 0 || left >= visW || right < visW-border || right > visW+border {
+		return false
+	}
+	measuredW := visW - left
+	minW := min(int32(visibleCount)*minBtnW, visW)
+	maxW := int32(visibleCount) * maxBtnW
+	if measuredW < minW || measuredW > maxW {
+		return false
+	}
+	minH := max(int32(1), caption-2)
+	maxH := caption + border + max(int32(2), border/2)
+	if zoomed {
+		maxH = caption + max(int32(2), border)
+	}
+	if bottom < minH || bottom > maxH {
+		return false
+	}
+	if hasDWM && dwmBtns.Right > dwmBtns.Left && dwmBtns.Bottom > dwmBtns.Top {
+		dwmW := dwmBtns.Right - dwmBtns.Left
+		dwmH := dwmBtns.Bottom - dwmBtns.Top
+		tolH := max(int32(4), border/2)
+		matchH := bottom >= dwmH-tolH && bottom <= dwmH+tolH
+		if !matchH && zoomed && dwmH > offset {
+			adjH := dwmH - offset
+			matchH = bottom >= adjH-tolH && bottom <= adjH+tolH
+		}
+		if !matchH {
+			return false
+		}
+		tolW := max(border, minBtnW/4)
+		if measuredW < dwmW-tolW || measuredW > dwmW+tolW {
+			return false
+		}
+	}
+	return true
+}
+
+// scaleMetricForDPI 按目标DPI与基准系统DPI比例四舍五入换算系统度量尺寸
+// 入参: base 基准系统度量值, targetDPI 目标窗口DPI, baseDPI 系统基准DPI
+// 返回: int32 换算后的物理像素尺寸
+func scaleMetricForDPI(base int32, targetDPI, baseDPI uint32) int32 {
+	if base == 0 || targetDPI == 0 || baseDPI == 0 || targetDPI == baseDPI {
+		return base
+	}
+	if base > 0 {
+		scaled := int32((int64(base)*int64(targetDPI) + int64(baseDPI)/2) / int64(baseDPI))
+		if scaled < 1 {
+			return 1
+		}
+		return scaled
+	}
+	return int32((int64(base)*int64(targetDPI) - int64(baseDPI)/2) / int64(baseDPI))
+}
+
+// resolveSystemMetricForDPI 按DPI专用接口或旧版GetSystemMetrics按比例换算系统尺寸
+// 入参: index 系统尺寸索引, targetDPI 目标窗口DPI, baseDPI 系统基准DPI, getForDPI Win10+度量回调, getLegacy 旧版度量回调
+// 返回: int32 物理像素尺寸
+func resolveSystemMetricForDPI(index uintptr, targetDPI, baseDPI uint32, getForDPI func(uintptr, uint32) int32, getLegacy func(uintptr) int32) int32 {
+	if targetDPI == 0 {
+		if baseDPI != 0 {
+			targetDPI = baseDPI
+		} else {
+			targetDPI = 96
+		}
+	}
+	if getForDPI != nil {
+		return getForDPI(index, targetDPI)
+	}
+	if getLegacy == nil {
+		return 0
+	}
+	if baseDPI == 0 {
+		baseDPI = 96
+	}
+	return scaleMetricForDPI(getLegacy(index), targetDPI, baseDPI)
+}
+
 // initializeTitleBarZoom 禁止内容标题栏模式的浏览器缩放和捏合缩放，保持网页与原生按钮对齐
 // 入参: settings 当前WebView2设置接口
 // 返回: error WebView接口或缩放设置错误
@@ -264,12 +346,29 @@ func (n *nativeWindow) setDragRegions(regions []Rect) error {
 	})
 }
 
-// titleBarMetric 返回当前DPI下的系统尺寸
+// titleBarMetric 返回当前DPI下的系统尺寸，缺失新版接口时降级调用GetSystemMetrics并按DPI比例换算
 // 入参: index 系统尺寸索引
 // 返回: int32 物理像素尺寸
 func (n *nativeWindow) titleBarMetric(index uintptr) int32 {
-	value, _, _ := procGetSystemMetricsForDpi.Call(index, uintptr(n.dpi))
-	return int32(value)
+	var getForDPI func(uintptr, uint32) int32
+	if procGetSystemMetricsForDpi.Find() == nil {
+		getForDPI = func(idx uintptr, dpi uint32) int32 {
+			value, _, _ := procGetSystemMetricsForDpi.Call(idx, uintptr(dpi))
+			return int32(value)
+		}
+	}
+	var getLegacy func(uintptr) int32
+	if procGetSystemMetrics.Find() == nil {
+		getLegacy = func(idx uintptr) int32 {
+			value, _, _ := procGetSystemMetrics.Call(idx)
+			return int32(value)
+		}
+	}
+	var baseDPI uint32 = 96
+	if n.app != nil && n.app.dpi != 0 {
+		baseDPI = n.app.dpi
+	}
+	return resolveSystemMetricForDPI(index, n.dpi, baseDPI, getForDPI, getLegacy)
 }
 
 // titleBarBorder 返回系统调整大小边缘的物理高度
@@ -296,47 +395,6 @@ func (n *nativeWindow) isActive() bool {
 	}
 	foreground, _, _ := procGetForegroundWindow.Call()
 	return foreground == n.hwnd
-}
-
-// validateTitleBarButtons 校验系统标题栏按钮测量矩形在当前DPI与窗口状态下是否合理，并在提供DWM按钮区时执行双向交叉核验
-// 入参: visW 可见客户区宽度, border 顶边框厚度, offset 最大化纵向偏移, caption 标题栏基础高度, minBtnW 单按钮最小宽度, maxBtnW 单按钮最大宽度, visibleCount 可见按钮数, left 最左按钮左缘, right 最右按钮右缘, bottom 按钮底缘, zoomed 是否最大化, dwmBtns DWM按钮区矩形, hasDWM 是否提供DWM按钮区
-// 返回: bool 测量矩形是否有效
-func validateTitleBarButtons(visW, border, offset, caption, minBtnW, maxBtnW int32, visibleCount int, left, right, bottom int32, zoomed bool, dwmBtns rect, hasDWM bool) bool {
-	if visibleCount <= 0 || left < 0 || left >= visW || right < visW-border || right > visW+border {
-		return false
-	}
-	measuredW := visW - left
-	minW := min(int32(visibleCount)*minBtnW, visW)
-	maxW := int32(visibleCount) * maxBtnW
-	if measuredW < minW || measuredW > maxW {
-		return false
-	}
-	minH := max(int32(1), caption-2)
-	maxH := caption + border + max(int32(2), border/2)
-	if zoomed {
-		maxH = caption + max(int32(2), border)
-	}
-	if bottom < minH || bottom > maxH {
-		return false
-	}
-	if hasDWM && dwmBtns.Right > dwmBtns.Left && dwmBtns.Bottom > dwmBtns.Top {
-		dwmW := dwmBtns.Right - dwmBtns.Left
-		dwmH := dwmBtns.Bottom - dwmBtns.Top
-		tolH := max(int32(4), border/2)
-		matchH := bottom >= dwmH-tolH && bottom <= dwmH+tolH
-		if !matchH && zoomed && dwmH > offset {
-			adjH := dwmH - offset
-			matchH = bottom >= adjH-tolH && bottom <= adjH+tolH
-		}
-		if !matchH {
-			return false
-		}
-		tolW := max(border, minBtnW/4)
-		if measuredW < dwmW-tolW || measuredW > dwmW+tolW {
-			return false
-		}
-	}
-	return true
 }
 
 // computeTitleBarMetrics 一次测算标题栏高度、按钮保留区及各系统按钮的相对客户区矩形
@@ -1058,11 +1116,6 @@ func (n *nativeWindow) clearTitleBarRecheckTimer() {
 	if n.hwnd != 0 {
 		procKillTimer.Call(n.hwnd, titleBarRecheckTimerID)
 	}
-}
-
-// scheduleTitleBarChange 合并宿主消息循环中的普通布局通知
-func (n *nativeWindow) scheduleTitleBarChange() {
-	n.scheduleTitleBarChangeWith(false)
 }
 
 // scheduleTitleBarChangeWith 合并宿主消息循环中的布局变化并按需升级为复测通知

@@ -49,6 +49,7 @@ const (
 	maxPooledLinuxScriptCap    = 2 << 20
 	linuxHardwareAccelAlways   = 0
 	linuxHardwareAccelNever    = 1
+	glibTypeBoolean            = uintptr(20)
 )
 
 // Linux应用宿主全局运行状态、固定原生线程、代际标识、复用缓冲池与原生回调表
@@ -110,6 +111,8 @@ type nativeApp struct {
 	gtkReady            bool
 	lastSystemDark      bool
 	systemThemeKnown    bool
+	preferDarkApplied   bool
+	preferDarkValue     bool
 	windows             map[uintptr]*nativeWindow
 	windowsByWidget     map[uintptr]*nativeWindow
 	windowsByView       map[uintptr]*nativeWindow
@@ -149,6 +152,7 @@ type nativeWindow struct {
 	captionOverlay, dragOverlay                uintptr
 	captionControls                            [2]uintptr
 	captionStyle, captionDisplay               uintptr
+	themeStyle, themeDisplay                   uintptr
 	dragHandles                                []linuxDragHandle
 	dragRegions                                []Rect
 	titleBarColors                             TitleBarColors
@@ -324,6 +328,37 @@ func linuxHardwareAccelPolicy() int32 {
 		return linuxHardwareAccelNever
 	}
 	return linuxHardwareAccelAlways
+}
+
+// linuxWindowThemeCSS 生成窗口级深浅色GTK样式规则，覆盖窗口主体、头部栏、弹出菜单与悬停态
+// 入参: winClass 窗口专属CSS类名, colors 标题栏自定义配色, dark 是否深色外观
+// 返回: string GTK CSS规则文本
+func linuxWindowThemeCSS(winClass string, colors TitleBarColors, dark bool) string {
+	themeClass := "guigo-light"
+	bg, fg, inBg, inFg := "#fafafa", "#2e3436", "#f6f5f4", "#5e5c64"
+	headerBg, headerInBg, menuBg := "#ebebeb", "#f6f5f4", "#ffffff"
+	border, hoverBg := "rgba(0, 0, 0, 0.12)", "rgba(0, 0, 0, 0.08)"
+	if dark {
+		themeClass = "guigo-dark"
+		bg, fg, inBg, inFg = "#242424", "#ffffff", "#2e2e2e", "#cccccc"
+		headerBg, headerInBg, menuBg = "#303030", "#242424", "#303030"
+		border, hoverBg = "rgba(255, 255, 255, 0.12)", "rgba(255, 255, 255, 0.12)"
+	}
+	if colors != (TitleBarColors{}) {
+		bg, fg = colors.Background, colors.Foreground
+		inBg, inFg = colors.InactiveBackground, colors.InactiveForeground
+		headerBg, headerInBg, menuBg = colors.Background, colors.InactiveBackground, colors.Background
+	}
+	sel := "." + winClass + "." + themeClass
+	return fmt.Sprintf(
+		"%s { background-color: %s; color: %s; } %s:backdrop { background-color: %s; color: %s; } %s headerbar { background-color: %s; color: %s; border-bottom-color: %s; } %s headerbar:backdrop { background-color: %s; color: %s; } %s popover > contents, %s menu { background-color: %s; color: %s; border-color: %s; } %s popover modelbutton:hover, %s popover modelbutton:selected, %s menuitem:hover { background-color: %s; color: %s; }",
+		sel, bg, fg,
+		sel, inBg, inFg,
+		sel, headerBg, fg, border,
+		sel, headerInBg, inFg,
+		sel, sel, menuBg, fg, border,
+		sel, sel, sel, hoverBg, fg,
+	)
 }
 
 // supportsWindowMaterial 查询当前平台是否提供指定窗口材质
@@ -656,11 +691,12 @@ func linuxBridgeScript(bridgeToken, receiveToken string, maxPending int, directC
 		`window.fetch = async (input, options) => {`,
 		`const url = new URL(input instanceof Request ? input.url : input, location.href);`,
 		`if (url.protocol === "guigo:" && url.host === "localhost") {`,
+		`const method = String(options?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();`,
 		`if (options?.body instanceof Blob) {`,
 		`const headers = new Headers(options.headers ?? (input instanceof Request ? input.headers : undefined));`,
 		`if (options.body.type && !headers.has("Content-Type")) headers.set("Content-Type", options.body.type);`,
 		`options = {...options, headers, body:await options.body.arrayBuffer()};`,
-		`} else if (input instanceof Request && options?.body === undefined && input.method !== "GET" && input.method !== "HEAD") {`,
+		`} else if (input instanceof Request && options?.body === undefined && method !== "GET" && method !== "HEAD") {`,
 		`const body = await input.clone().arrayBuffer();`,
 		`if (body.byteLength) options = {...options, body};`,
 		`}`,
@@ -1136,6 +1172,7 @@ func (a *nativeApp) ensureGTK() error {
 		return fmt.Errorf("%w: GTK could not open display", ErrRuntimeUnavailable)
 	}
 	a.gtkReady = true
+	a.syncGTKPreferDark(systemDark())
 	return nil
 }
 
@@ -1467,6 +1504,49 @@ func (a *nativeApp) handleSystemThemeChanged() {
 	_ = a.enqueue(a.syncSystemTheme)
 }
 
+// syncGTKPreferDark 按当前活动窗口明暗状态按需同步GTK全局深色偏好，混合明暗时回退跟随系统
+// 入参: sysDark 系统深色外观偏好
+func (a *nativeApp) syncGTKPreferDark(sysDark bool) {
+	if !a.gtkReady || gtk.SettingsDefault == nil || glib.ValueInit == nil || glib.ValueBool == nil || glib.SetProperty == nil || glib.ValueUnset == nil {
+		return
+	}
+	var darkCount, lightCount int
+	for _, w := range a.windows {
+		if w.isClosed() || w.window == 0 {
+			continue
+		}
+		dark := sysDark
+		if w.titleBarColors != (TitleBarColors{}) {
+			dark = titleBarColorsDark(w.titleBarColors)
+		}
+		if dark {
+			darkCount++
+		} else {
+			lightCount++
+		}
+	}
+	preferDark := sysDark
+	if darkCount > 0 && lightCount == 0 {
+		preferDark = true
+	} else if lightCount > 0 && darkCount == 0 {
+		preferDark = false
+	}
+	if a.preferDarkApplied && a.preferDarkValue == preferDark {
+		return
+	}
+	settings := gtk.SettingsDefault()
+	if settings == 0 {
+		return
+	}
+	var value nativeValue
+	glib.ValueInit(&value, glibTypeBoolean)
+	glib.ValueBool(&value, linuxBool(preferDark))
+	glib.SetProperty(settings, "gtk-application-prefer-dark-theme", &value)
+	glib.ValueUnset(&value)
+	a.preferDarkApplied = true
+	a.preferDarkValue = preferDark
+}
+
 // syncSystemTheme 刷新跟随系统配色的GTK窗口设置并在深浅色状态变化时异步触发回调
 func (a *nativeApp) syncSystemTheme() {
 	if a.isClosed() {
@@ -1476,10 +1556,11 @@ func (a *nativeApp) syncSystemTheme() {
 	if a.gtkReady {
 		for _, w := range a.windows {
 			if !w.isClosed() && w.titleBarColors == (TitleBarColors{}) {
-				w.syncDarkTheme()
+				w.applyWindowTheme(dark)
 				w.queueTitleInfo()
 			}
 		}
+		a.syncGTKPreferDark(dark)
 	}
 	if a.systemThemeKnown && dark == a.lastSystemDark {
 		return
@@ -1822,10 +1903,14 @@ func (n *nativeWindow) destroy() {
 			}
 		}
 		n.freeTitleBarColors()
+		n.freeThemeStyle()
 		if n.window != 0 {
 			gtk.Destroy(n.window)
 			glib.Unref(n.window)
 			n.window = 0
+		}
+		if a.gtkReady && !a.isClosed() {
+			a.syncGTKPreferDark(systemDark())
 		}
 		if n.view != 0 {
 			glib.Unref(n.view)
@@ -2440,35 +2525,75 @@ func (n *nativeWindow) initTitleBar() {
 	n.updateTitleInfo()
 }
 
-// syncDarkTheme 同步GTK全局深浅色偏好，使系统对话框与右键菜单跟随当前窗口配色或系统外观
-func (n *nativeWindow) syncDarkTheme() {
-	if n.window == 0 || gtk.SettingsForDisplay == nil && gtk.SettingsDefault == nil || glib.SetProperty == nil {
+// applyWindowTheme 为当前窗口维护专属明暗CSS类并注入完整窗口级配色规则
+// 入参: sysDark 系统深色外观偏好
+func (n *nativeWindow) applyWindowTheme(sysDark bool) {
+	if n.window == 0 {
 		return
 	}
-	var settings uintptr
-	if gtk.SettingsForDisplay != nil && gtk.Display != nil {
-		settings = gtk.SettingsForDisplay(gtk.Display(n.window))
-	}
-	if settings == 0 && gtk.SettingsDefault != nil {
-		settings = gtk.SettingsDefault()
-	}
-	if settings == 0 {
-		return
-	}
-	var dark bool
+	dark := sysDark
 	if n.titleBarColors != (TitleBarColors{}) {
 		dark = titleBarColorsDark(n.titleBarColors)
-	} else {
-		dark = systemDark()
 	}
-	var value nativeValue
-	glib.ValueInit(&value, 20)
-	glib.ValueBool(&value, linuxBool(dark))
-	glib.SetProperty(settings, "gtk-application-prefer-dark-theme", &value)
-	glib.ValueUnset(&value)
+	winClass := fmt.Sprintf("guigo-window-%x", n.window)
+	if gtk.CSSClass != nil {
+		gtk.CSSClass(n.window, winClass)
+		if dark {
+			if gtk.CSSRemoveClass != nil {
+				gtk.CSSRemoveClass(n.window, "guigo-light")
+			}
+			gtk.CSSClass(n.window, "guigo-dark")
+		} else {
+			if gtk.CSSRemoveClass != nil {
+				gtk.CSSRemoveClass(n.window, "guigo-dark")
+			}
+			gtk.CSSClass(n.window, "guigo-light")
+		}
+	}
+	n.freeThemeStyle()
+	if gtk.CSSProviderNew == nil || gtk.CSSLoad == nil || gtk.CSSAdd == nil || gtk.Display == nil {
+		return
+	}
+	display := gtk.Display(n.window)
+	if display == 0 {
+		return
+	}
+	provider := gtk.CSSProviderNew()
+	if provider == 0 {
+		return
+	}
+	css := linuxWindowThemeCSS(winClass, n.titleBarColors, dark)
+	gtk.CSSLoad(provider, css, int64(len(css)))
+	gtk.CSSAdd(display, provider, 600)
+	n.themeStyle, n.themeDisplay = provider, display
 }
 
-// initTitleBarColors 同步GTK深浅色偏好并为当前窗口按钮附加配色，不改动主题按钮的尺寸和交互状态
+// syncDarkTheme 同步当前窗口级深浅色CSS规则并按需协调应用级GTK深色偏好
+func (n *nativeWindow) syncDarkTheme() {
+	if n.window == 0 {
+		return
+	}
+	sysDark := systemDark()
+	n.applyWindowTheme(sysDark)
+	if n.app != nil {
+		n.app.syncGTKPreferDark(sysDark)
+	}
+}
+
+// freeThemeStyle 移除当前窗口专属的局部主题样式提供者并释放引用
+func (n *nativeWindow) freeThemeStyle() {
+	if n.themeStyle != 0 {
+		if gtk.CSSRemove != nil && n.themeDisplay != 0 {
+			gtk.CSSRemove(n.themeDisplay, n.themeStyle)
+		}
+		if glib.Unref != nil {
+			glib.Unref(n.themeStyle)
+		}
+		n.themeStyle, n.themeDisplay = 0, 0
+	}
+}
+
+// initTitleBarColors 同步当前窗口深浅色局部样式并为窗口按钮附加配色，不改动主题按钮的尺寸和交互状态
 func (n *nativeWindow) initTitleBarColors() {
 	n.syncDarkTheme()
 	colors := n.titleBarColors
@@ -2481,13 +2606,23 @@ func (n *nativeWindow) initTitleBarColors() {
 	gtk.CSSLoad(n.captionStyle, css, int64(len(css)))
 	gtk.CSSAdd(n.captionDisplay, n.captionStyle, 600)
 	for _, controls := range n.captionControls {
-		gtk.CSSClass(controls, class)
+		if controls != 0 && gtk.CSSClass != nil {
+			gtk.CSSClass(controls, class)
+		}
 	}
 }
 
 // freeTitleBarColors 移除显示器上的临时样式并释放当前窗口持有的引用
 func (n *nativeWindow) freeTitleBarColors() {
 	if n.captionStyle != 0 {
+		if n.window != 0 && gtk.CSSRemoveClass != nil {
+			class := fmt.Sprintf("guigo-caption-%x", n.window)
+			for _, controls := range n.captionControls {
+				if controls != 0 {
+					gtk.CSSRemoveClass(controls, class)
+				}
+			}
+		}
 		gtk.CSSRemove(n.captionDisplay, n.captionStyle)
 		glib.Unref(n.captionStyle)
 		n.captionStyle, n.captionDisplay = 0, 0

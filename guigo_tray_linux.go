@@ -172,13 +172,6 @@ func trayBuildVariants(options TrayOptions, pixmap string) (uintptr, uintptr, er
 	return pixmapVar, tooltipVar, nil
 }
 
-// notifyUnavailable 异步通知调用方托盘宿主已不可用
-func (t *linuxTray) notifyUnavailable() {
-	if fn := t.options.OnUnavailable; fn != nil {
-		t.runTrayCallback(fn)
-	}
-}
-
 // linuxTrayHostChanged 响应监视服务或宿主离线上线，离线时通知调用方，重建时自动重新注册
 // 入参: connection 总线连接, sender 发送者, path 对象路径, iface 接口, signal 信号名, params 信号参数, data 托盘标识
 func linuxTrayHostChanged(connection uintptr, sender, path, iface, signal *byte, params, data uintptr) {
@@ -321,6 +314,13 @@ func linuxTrayProperty(connection uintptr, sender, path, iface, property *byte, 
 		return 0
 	}
 	return gdbus.Parse(0, text, 0, 0, failure)
+}
+
+// notifyUnavailable 异步通知调用方托盘宿主已不可用
+func (t *linuxTray) notifyUnavailable() {
+	if fn := t.options.OnUnavailable; fn != nil {
+		t.runTrayCallback(fn)
+	}
 }
 
 // newTray 导出对象后在后台注册宿主，不依赖GTK或WebKitGTK，通过队列移交全部原生资源所有权

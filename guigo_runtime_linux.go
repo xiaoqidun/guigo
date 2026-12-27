@@ -89,11 +89,11 @@ type glibAPI struct {
 	Prgname              func(*byte)                                                         `symbol:"g_set_prgname"`
 	GetPrgname           func() *byte                                                        `symbol:"g_get_prgname"`
 	ValueInit            func(*nativeValue, uintptr) *nativeValue                            `symbol:"g_value_init"`
-	ValueBool            func(*nativeValue, int32)                                           `symbol:"g_value_set_boolean"`
+	ValueBool            func(*nativeValue, int32)                                           `symbol:"g_value_set_boolean" optional:"true"`
 	ValueObject          func(*nativeValue, uintptr)                                         `symbol:"g_value_set_object"`
 	ValueBoxed           func(uintptr) uintptr                                               `symbol:"g_value_get_boxed"`
 	ValueUnset           func(*nativeValue)                                                  `symbol:"g_value_unset"`
-	SetProperty          func(uintptr, string, *nativeValue)                                 `symbol:"g_object_set_property"`
+	SetProperty          func(uintptr, string, *nativeValue)                                 `symbol:"g_object_set_property" optional:"true"`
 	Idle                 func(int32, uintptr, uintptr, uintptr) uint32                       `symbol:"g_idle_add_full"`
 	IOErrorQuark         func() uint32                                                       `symbol:"g_io_error_quark"`
 	UnixInput            func(int32, int32) uintptr                                          `symbol:"g_unix_input_stream_new"`
@@ -169,8 +169,8 @@ type gtkAPI struct {
 	CSSAdd              func(uintptr, uintptr, uint32)                              `symbol:"gtk_style_context_add_provider_for_display"`
 	CSSRemove           func(uintptr, uintptr)                                      `symbol:"gtk_style_context_remove_provider_for_display"`
 	CSSClass            func(uintptr, string)                                       `symbol:"gtk_widget_add_css_class"`
-	SettingsForDisplay  func(uintptr) uintptr                                       `symbol:"gtk_settings_get_for_display"`
-	SettingsDefault     func() uintptr                                              `symbol:"gtk_settings_get_default"`
+	CSSRemoveClass      func(uintptr, string)                                       `symbol:"gtk_widget_remove_css_class" optional:"true"`
+	SettingsDefault     func() uintptr                                              `symbol:"gtk_settings_get_default" optional:"true"`
 	WindowHandle        func() uintptr                                              `symbol:"gtk_window_handle_new"`
 	QueueAllocate       func(uintptr)                                               `symbol:"gtk_widget_queue_allocate"`
 	WidgetWidth         func(uintptr) int32                                         `symbol:"gtk_widget_get_width"`
