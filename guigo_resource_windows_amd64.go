@@ -75,18 +75,35 @@ var (
 			return b
 		},
 	}
-	wideEmpty             = wide("")
-	wideStatusTexts       [600]*uint16
-	wideHeaderRange       = wide("Range")
-	wideHeaderIfNoneMatch = wide("If-None-Match")
-	wideHeaderToken       = wide("X-Guigo-Token")
-	wideHeaderID          = wide("X-Guigo-Id")
-	wideHeaderName        = wide("X-Guigo-Name")
-	wideHeaderRaw         = wide("X-Guigo-Raw")
-	wideHeaderFormat      = wide("X-Guigo-Format")
-	wideHeaderLength      = wide("X-Guigo-Length")
-	wideHeaderContentType = wide("Content-Type")
+	wideEmpty                 = wide("")
+	wideStatusTexts           [600]*uint16
+	wideHeaderRange           = wide("Range")
+	wideHeaderIfNoneMatch     = wide("If-None-Match")
+	wideHeaderIfModifiedSince = wide("If-Modified-Since")
+	wideHeaderOrigin          = wide("Origin")
+	wideHeaderReferer         = wide("Referer")
+	wideHeaderSecFetchMode    = wide("Sec-Fetch-Mode")
+	wideHeaderSecFetchDest    = wide("Sec-Fetch-Dest")
+	wideHeaderSecFetchSite    = wide("Sec-Fetch-Site")
+	wideHeaderAccept          = wide("Accept")
+	wideHeaderAcceptEncoding  = wide("Accept-Encoding")
+	wideHeaderContentLength   = wide("Content-Length")
+	wideHeaderUserAgent       = wide("User-Agent")
+	wideHeaderToken           = wide("X-Guigo-Token")
+	wideHeaderID              = wide("X-Guigo-Id")
+	wideHeaderName            = wide("X-Guigo-Name")
+	wideHeaderRaw             = wide("X-Guigo-Raw")
+	wideHeaderFormat          = wide("X-Guigo-Format")
+	wideHeaderLength          = wide("X-Guigo-Length")
+	wideHeaderContentType     = wide("Content-Type")
 )
+
+// fastResourceHeaders 保存Windows同步快路径按需懒加载的原生请求与请求头COM接口
+type fastResourceHeaders struct {
+	request      *comObject
+	headers      *comObject
+	headersReady bool
+}
 
 // resourceRequest 保存异步资源请求、所属线程请求流及单请求取消状态
 type resourceRequest struct {
@@ -310,6 +327,42 @@ func comMethodString(object *comObject, index int) (string, error) {
 	}
 	defer procCoTaskMemFree.Call(uintptr(unsafe.Pointer(p)))
 	return wideHTTPMethod(p), nil
+}
+
+// lookupWideHeaderName 返回常见HTTP请求头对应的预缓存UTF16只读名称指针，未命中返回nil
+// 入参: name 请求头名称
+// 返回: *uint16 预缓存UTF16名称指针
+func lookupWideHeaderName(name string) *uint16 {
+	switch name {
+	case "Range":
+		return wideHeaderRange
+	case "If-None-Match":
+		return wideHeaderIfNoneMatch
+	case "If-Modified-Since":
+		return wideHeaderIfModifiedSince
+	case "Origin":
+		return wideHeaderOrigin
+	case "Referer":
+		return wideHeaderReferer
+	case "Sec-Fetch-Mode":
+		return wideHeaderSecFetchMode
+	case "Sec-Fetch-Dest":
+		return wideHeaderSecFetchDest
+	case "Sec-Fetch-Site":
+		return wideHeaderSecFetchSite
+	case "Accept":
+		return wideHeaderAccept
+	case "Accept-Encoding":
+		return wideHeaderAcceptEncoding
+	case "Content-Type":
+		return wideHeaderContentType
+	case "Content-Length":
+		return wideHeaderContentLength
+	case "User-Agent":
+		return wideHeaderUserAgent
+	default:
+		return nil
+	}
 }
 
 // comRequestHeader 按名称直接查询单条WebView2请求头，避免整表枚举
@@ -557,6 +610,46 @@ func formatHeadersWithLength(headers http.Header, contentLength int64, omitLengt
 	text := buf.String()
 	releaseHeaderBuf(buf)
 	return text
+}
+
+// active 判断当前同步快路径请求是否绑定原生WebView2请求句柄
+// 返回: bool 是否绑定原生请求
+func (h *fastResourceHeaders) active() bool {
+	return h.request != nil || h.headers != nil
+}
+
+// header 懒获取WebView2请求头集合并按名称定向调用GetHeader，避免全量GetIterator枚举
+// 入参: name 请求头名称
+// 返回: string 请求头值，未命中返回空字符串
+func (h *fastResourceHeaders) header(name string) string {
+	if !h.headersReady {
+		h.headersReady = true
+		if h.request != nil {
+			var raw *comObject
+			if hresult(com1(h.request, 9, uintptr(unsafe.Pointer(&raw)))) == nil {
+				h.headers = raw
+			}
+		}
+	}
+	if h.headers == nil {
+		return ""
+	}
+	if wideName := lookupWideHeaderName(name); wideName != nil {
+		return comRequestHeader(h.headers, wideName)
+	}
+	wb := acquireWideString(name)
+	value := comRequestHeader(h.headers, &wb.data[0])
+	runtime.KeepAlive(wb)
+	releaseWideBuffer(wb)
+	return value
+}
+
+// close 释放懒获取的WebView2请求头COM引用并清空原生句柄
+func (h *fastResourceHeaders) close() {
+	release(h.headers)
+	h.headers = nil
+	h.request = nil
+	h.headersReady = false
 }
 
 // Read 按需读取请求内容并在块间归还窗口线程
@@ -915,10 +1008,7 @@ func (n *nativeWindow) tryRespondFast(args *comObject, method string, res *Resou
 		if res.Body != nil {
 			_ = res.Body.Close()
 		}
-		hdrBuf := acquireHeaderBuf()
-		writeResourceHeaders(hdrBuf, res, -1, true)
-		hdrWide := acquireWideBytes(hdrBuf.Bytes())
-		releaseHeaderBuf(hdrBuf)
+		hdrWide := encodeResourceHeadersWide(res, -1, true)
 		ok := n.setResponseWide(args, nil, status, hdrWide)
 		releaseWideBuffer(hdrWide)
 		if !ok {
@@ -934,10 +1024,7 @@ func (n *nativeWindow) tryRespondFast(args *comObject, method string, res *Resou
 		if res.Body != nil {
 			_ = res.Body.Close()
 		}
-		hdrBuf := acquireHeaderBuf()
-		writeResourceHeaders(hdrBuf, res, int64(len(res.Bytes)), false)
-		hdrWide := acquireWideBytes(hdrBuf.Bytes())
-		releaseHeaderBuf(hdrBuf)
+		hdrWide := encodeResourceHeadersWide(res, int64(len(res.Bytes)), false)
 		if method == http.MethodHead {
 			ok := n.setResponseWide(args, nil, status, hdrWide)
 			releaseWideBuffer(hdrWide)
@@ -972,10 +1059,7 @@ func (n *nativeWindow) tryRespondFast(args *comObject, method string, res *Resou
 		if res.Body != nil {
 			_ = res.Body.Close()
 		}
-		hdrBuf := acquireHeaderBuf()
-		writeResourceHeaders(hdrBuf, res, total, false)
-		hdrWide := acquireWideBytes(hdrBuf.Bytes())
-		releaseHeaderBuf(hdrBuf)
+		hdrWide := encodeResourceHeadersWide(res, total, false)
 		if method == http.MethodHead {
 			ok := n.setResponseWide(args, nil, status, hdrWide)
 			releaseWideBuffer(hdrWide)
@@ -1362,14 +1446,12 @@ func (n *nativeWindow) resource(args *comObject) {
 		return
 	}
 	if n.options.FastResourceHandler != nil && (method == http.MethodGet || method == http.MethodHead) && !isReservedLocalURL(parsedResourceOrigin, uri) {
-		var rangeHeader, ifNoneMatch string
-		var fastHeaders *comObject
-		if hresult(com1(request, 9, uintptr(unsafe.Pointer(&fastHeaders)))) == nil && fastHeaders != nil {
-			rangeHeader = comRequestHeader(fastHeaders, wideHeaderRange)
-			ifNoneMatch = comRequestHeader(fastHeaders, wideHeaderIfNoneMatch)
-			release(fastHeaders)
+		fastReq := FastResourceRequest{
+			Method: method,
+			URL:    uri,
+			native: fastResourceHeaders{request: request},
 		}
-		res, hit, fastErr := invokeFastResourceHandler(n.options.FastResourceHandler, method, uri, rangeHeader, ifNoneMatch)
+		res, hit, fastErr := invokeFastResourceHandler(n.options.FastResourceHandler, &fastReq)
 		if fastErr != nil {
 			if res != nil && res.Body != nil {
 				_ = res.Body.Close()

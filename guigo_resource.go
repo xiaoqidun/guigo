@@ -40,6 +40,15 @@ type StreamWriter interface {
 	ServeStream(status int, stream io.ReadSeekCloser) error
 }
 
+// FastResourceRequest 表示原生UI线程同步快路径接收的只读资源请求，仅在FastResourceHandler单次调用期间有效
+// Header按名称大小写不敏感定向查询单条原生请求头，避免全量枚举；单元测试可直接构造并设置Headers模拟请求头
+type FastResourceRequest struct {
+	Method  string
+	URL     string
+	Headers http.Header
+	native  fastResourceHeaders
+}
+
 // fileHandler 标识由宿主选项自动创建的静态文件处理器及底层只读文件系统
 type fileHandler struct {
 	http.Handler
@@ -95,16 +104,17 @@ func ServeStream(w http.ResponseWriter, status int, stream io.ReadSeekCloser) er
 	return err
 }
 
-// invokeFastResourceHandler 调用同步快路径资源处理器并隔离业务异常
-// 入参: fn 快路径处理器, method 请求方法, rawURL 完整请求地址, rangeHeader Range请求头, ifNoneMatch If-None-Match请求头
+// invokeFastResourceHandler 调用同步快路径资源处理器、释放原生请求头引用并隔离业务异常
+// 入参: fn 快路径处理器, req 同步快路径资源请求
 // 返回: *Resource 资源响应, bool 是否命中, error 处理器异常
-func invokeFastResourceHandler(fn func(method, rawURL, rangeHeader, ifNoneMatch string) (*Resource, bool), method, rawURL, rangeHeader, ifNoneMatch string) (res *Resource, hit bool, err error) {
+func invokeFastResourceHandler(fn func(*FastResourceRequest) (*Resource, bool), req *FastResourceRequest) (res *Resource, hit bool, err error) {
 	defer func() {
+		req.close()
 		if v := recover(); v != nil {
 			err = fmt.Errorf("resource handler panic: %v", v)
 		}
 	}()
-	res, hit = fn(method, rawURL, rangeHeader, ifNoneMatch)
+	res, hit = fn(req)
 	return res, hit, nil
 }
 
@@ -597,4 +607,35 @@ func (o parsedOrigin) match(raw string) bool {
 		return false
 	}
 	return target.port == o.port && strings.EqualFold(target.scheme, o.scheme) && strings.EqualFold(target.host, o.host)
+}
+
+// Header 按名称大小写不敏感定向查询单条请求头，未命中或请求已结束时返回空字符串
+// 入参: name 请求头名称
+// 返回: string 请求头值
+func (r *FastResourceRequest) Header(name string) string {
+	if r == nil || name == "" || strings.IndexByte(name, 0) >= 0 {
+		return ""
+	}
+	if r.native.active() {
+		return r.native.header(name)
+	}
+	if len(r.Headers) == 0 {
+		return ""
+	}
+	if value := r.Headers.Get(name); value != "" {
+		return value
+	}
+	for key, values := range r.Headers {
+		if len(values) > 0 && strings.EqualFold(key, name) {
+			return values[0]
+		}
+	}
+	return ""
+}
+
+// close 释放同步快路径请求持有的原生请求头句柄，防止回调外误用失效指针
+func (r *FastResourceRequest) close() {
+	if r != nil {
+		r.native.close()
+	}
 }

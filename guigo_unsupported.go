@@ -24,6 +24,9 @@ type nativeApp struct{}
 // nativeWindow 提供未适配平台的窗口宿主占位类型
 type nativeWindow struct{}
 
+// fastResourceHeaders 提供未适配平台的同步快路径请求头占位类型
+type fastResourceHeaders struct{}
+
 // supportsWindowMaterial 查询当前平台是否提供指定窗口材质
 // 入参: material 窗口材质
 // 返回: bool 未适配平台返回false
@@ -260,3 +263,19 @@ func (n *nativeWindow) setWindowMaterial(material WindowMaterial) error {
 func (n *nativeWindow) setBackgroundColor(color string) error {
 	return ErrUnsupportedPlatform
 }
+
+// active 返回未适配平台的原生请求头可用状态
+// 返回: bool 固定返回false
+func (h *fastResourceHeaders) active() bool {
+	return false
+}
+
+// header 返回未适配平台的空请求头值
+// 入参: name 请求头名称
+// 返回: string 空字符串
+func (h *fastResourceHeaders) header(name string) string {
+	return ""
+}
+
+// close 释放未适配平台的占位请求头状态
+func (h *fastResourceHeaders) close() {}

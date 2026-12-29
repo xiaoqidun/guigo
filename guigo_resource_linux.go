@@ -50,6 +50,13 @@ var (
 	}
 )
 
+// fastResourceHeaders 保存Linux同步快路径按需懒加载的原生请求与SoupMessageHeaders句柄
+type fastResourceHeaders struct {
+	request      uintptr
+	headers      uintptr
+	headersReady bool
+}
+
 // pinnedLinuxBytes 保存零拷贝GMemoryInputStream固定内存句柄、引用计数与释放回调
 type pinnedLinuxBytes struct {
 	pin    runtime.Pinner
@@ -479,12 +486,12 @@ func linuxResource(request, data uintptr) {
 		n.navigatingURI = ""
 	}
 	if n.options.FastResourceHandler != nil && (method == http.MethodGet || method == http.MethodHead) && !isReservedLocalURL(parsedResourceOrigin, uri) && webkit.HeadersGetOne != nil {
-		var rangeHeader, ifNoneMatch string
-		if rawHeaders := webkit.RequestHeaders(request); rawHeaders != 0 {
-			rangeHeader = nativeString(webkit.HeadersGetOne(rawHeaders, "Range"))
-			ifNoneMatch = nativeString(webkit.HeadersGetOne(rawHeaders, "If-None-Match"))
+		fastReq := FastResourceRequest{
+			Method: method,
+			URL:    uri,
+			native: fastResourceHeaders{request: request},
 		}
-		res, hit, fastErr := invokeFastResourceHandler(n.options.FastResourceHandler, method, uri, rangeHeader, ifNoneMatch)
+		res, hit, fastErr := invokeFastResourceHandler(n.options.FastResourceHandler, &fastReq)
 		if fastErr != nil {
 			if res != nil && res.Body != nil {
 				_ = res.Body.Close()
@@ -593,6 +600,35 @@ func linuxResource(request, data uintptr) {
 		}
 		n.options.Handler.ServeHTTP(w, req)
 	}()
+}
+
+// active 判断当前同步快路径请求是否绑定原生WebKit请求句柄
+// 返回: bool 是否绑定原生请求
+func (h *fastResourceHeaders) active() bool {
+	return h.request != 0 || h.headers != 0
+}
+
+// header 懒获取WebKit请求头集合并按名称调用soup_message_headers_get_one，避免全量遍历
+// 入参: name 请求头名称
+// 返回: string 请求头值，未命中返回空字符串
+func (h *fastResourceHeaders) header(name string) string {
+	if !h.headersReady {
+		h.headersReady = true
+		if h.request != 0 && webkit.RequestHeaders != nil {
+			h.headers = webkit.RequestHeaders(h.request)
+		}
+	}
+	if h.headers == 0 || webkit.HeadersGetOne == nil {
+		return ""
+	}
+	return nativeString(webkit.HeadersGetOne(h.headers, name))
+}
+
+// close 清空原生WebKit请求与请求头借用句柄，防止回调外误用
+func (h *fastResourceHeaders) close() {
+	h.headers = 0
+	h.request = 0
+	h.headersReady = false
 }
 
 // callResourceMeta 按协议元信息执行/__guigo/call调用并直接返回带Cache-Control: no-store的纯内存Resource

@@ -337,9 +337,12 @@ func (n *nativeWindow) setDragRegions(regions []Rect) error {
 			return nil
 		}
 		previous := n.dragRegions
+		prevValid := n.dragRgnValid
 		n.dragRegions = regions
+		n.dragRgnValid = false
 		if err := n.layoutDragRegions(); err != nil {
 			n.dragRegions = previous
+			n.dragRgnValid = prevValid
 			return err
 		}
 		return nil
@@ -783,6 +786,7 @@ func (n *nativeWindow) layoutDragRegionsWith(bounds, buttons rect, zoomed bool, 
 	}
 	if n.titleBarInSizeMove {
 		n.dragRgnDeferred = true
+		n.dragRgnValid = false
 		return nil
 	}
 	top := rect{Right: bounds.Right}
@@ -797,6 +801,9 @@ func (n *nativeWindow) layoutDragRegionsWith(bounds, buttons rect, zoomed bool, 
 		}
 	}
 	if n.dragRgnApplied && n.dragRgnTop == top && n.dragRgnButtons == buttons && slices.Equal(n.dragRgnRects, n.dragRgnScratch) {
+		n.dragRgnBounds = bounds
+		n.dragRgnDPI = n.dpi
+		n.dragRgnValid = true
 		n.dragRgnDeferred = false
 		return nil
 	}
@@ -819,10 +826,34 @@ func (n *nativeWindow) layoutDragRegionsWith(bounds, buttons rect, zoomed bool, 
 	}
 	n.dragRgnTop = top
 	n.dragRgnButtons = buttons
+	n.dragRgnBounds = bounds
+	n.dragRgnDPI = n.dpi
 	n.dragRgnRects = append(n.dragRgnRects[:0], n.dragRgnScratch...)
 	n.dragRgnApplied = true
+	n.dragRgnValid = true
 	n.dragRgnDeferred = false
 	return nil
+}
+
+// hitTestDragRegion 判断内容客户区物理坐标是否命中拖动区域，优先纯整数比对预计算的dragRgnRects
+// 入参: p 内容客户区物理像素坐标, client 内容客户区物理尺寸
+// 返回: bool 是否命中拖动区域
+func (n *nativeWindow) hitTestDragRegion(p point, client rect) bool {
+	if n.dragRgnValid && n.dragRgnBounds == client && n.dragRgnDPI == n.dpi {
+		for _, r := range n.dragRgnRects {
+			if p.X >= r.Left && p.X < r.Right && p.Y >= r.Top && p.Y < r.Bottom {
+				return true
+			}
+		}
+		return false
+	}
+	for _, region := range n.dragRegions {
+		r := dragRegionPixels(region, client, n.dpi)
+		if p.X >= r.Left && p.X < r.Right && p.Y >= r.Top && p.Y < r.Bottom {
+			return true
+		}
+	}
+	return false
 }
 
 // flushDeferredTitleBarRegions 在拖拽缩放结束后按最新几何补应用推迟的窗口区域
@@ -1046,11 +1077,8 @@ func (n *nativeWindow) titleBarProc(hwnd, msg, wparam, lparam uintptr) (uintptr,
 				}
 				return n.cachedButtonHit(p), true
 			}
-			for _, region := range n.dragRegions {
-				r := dragRegionPixels(region, client, n.dpi)
-				if p.X >= r.Left && p.X < r.Right && p.Y >= r.Top && p.Y < r.Bottom {
-					return 2, true
-				}
+			if n.hitTestDragRegion(p, client) {
+				return 2, true
 			}
 			return 1, true
 		}

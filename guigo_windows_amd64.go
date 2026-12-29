@@ -329,8 +329,11 @@ type nativeWindow struct {
 	contentRgnButtons    rect
 	dragRgnApplied       bool
 	dragRgnDeferred      bool
+	dragRgnValid         bool
 	dragRgnTop           rect
 	dragRgnButtons       rect
+	dragRgnBounds        rect
+	dragRgnDPI           uint32
 	dragRgnRects         []rect
 	dragRgnScratch       []rect
 	cachedTitleHeight    int32

@@ -169,7 +169,7 @@ type AppOptions struct {
 // BackgroundColor使用CSS十六进制颜色(#RGB/#RGBA/#RRGGBB/#RRGGBBAA)预设原生背景色以消除冷启动闪白，运行期可用SetBackgroundColor更新
 // Icon与IconPath互斥且为空时沿用应用默认图标；Hidden为真时首屏加载完成后保持隐藏，可用Activate恢复
 // Width/Height零值默认1024x768，Min/Max零值不限，FixedSize生效时忽略Maximized
-// Handler非空时忽略FS；FastResourceHandler在原生UI线程同步调用，不可阻塞或重入窗口方法，命中纯内存或无体响应时免后台调度直出，未命中时依次回退ResourceHandler、Handler或FS
+// Handler非空时忽略FS；FastResourceHandler在原生UI线程同步调用，不可阻塞或重入窗口方法，可经FastResourceRequest.Header按需定向查询请求头，命中纯内存或无体响应时免后台调度直出，未命中时依次回退ResourceHandler、Handler或FS
 // MaxFastMemoryStreamBytes限制纯内存原生流直出阈值，零值默认4MiB；MaxConcurrentCalls限制页面调用并发上限，非正值默认max(32,GOMAXPROCS*2)；DirectCalls指定不占并发槽并享有额外待处理余量的轻量调用名
 // DevTools为假时按桌面应用关闭开发者工具、浏览器状态条、滑动导航、浏览器快捷键并仅保留编辑区右键菜单
 // OnNotify异步保序处理页面通过window.guigo.notify(name, args)发出的单向无回包通知
@@ -198,7 +198,7 @@ type WindowOptions struct {
 	EntryPath                string
 	FS                       fs.FS
 	Handler                  http.Handler
-	FastResourceHandler      func(method, rawURL, rangeHeader, ifNoneMatch string) (*Resource, bool)
+	FastResourceHandler      func(*FastResourceRequest) (*Resource, bool)
 	ResourceHandler          func(*http.Request) (*Resource, error)
 	Bindings                 map[string]HandlerFunc
 	MaxFastMemoryStreamBytes int
