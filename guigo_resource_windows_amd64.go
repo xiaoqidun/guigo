@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -29,14 +29,18 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-// Windows资源请求流块尺寸、STA内联小请求体上限、默认纯内存流直出上限及分级内存流缓冲池规格
+// Windows资源请求流块尺寸、STA时间片预算、STA内联小请求体上限、默认纯内存流直出上限及分级缓冲池规格
 const (
-	requestBodyChunkSize     = 1 << 20
+	requestBodyChunkSize     = 4 << 20
+	requestCopyChunkSize     = 1 << 20
+	requestBodySTATimeSlice  = 2 * time.Millisecond
+	requestBodyPoolMaxBytes  = 16 << 20
 	windowsMemStreamLimit    = 4 << 20
 	inlineRequestBodyLimit   = 256 << 10
 	memStreamTierSmallSize   = 256 << 10
@@ -48,14 +52,20 @@ const (
 	memStreamPoolMaxBytes    = 24 << 20
 )
 
-// 池化拷贝缓冲、分级内存流缓冲池、响应头编码缓冲、预缓存状态文本与协议头UTF16名称表
+// 池化拷贝缓冲、有界请求预读缓冲池、分级内存流缓冲池、响应头编码缓冲、预缓存状态文本与协议头UTF16名称表
 var (
 	requestCopyPool = sync.Pool{
 		New: func() any {
-			b := make([]byte, requestBodyChunkSize)
+			b := make([]byte, requestCopyChunkSize)
 			return &b
 		},
 	}
+	requestBodyPool = newMemStreamBufferPool(
+		requestBodyPoolMaxBytes,
+		memStreamTierSpec{size: 256 << 10, maxItems: 8},
+		memStreamTierSpec{size: 1 << 20, maxItems: 4},
+		memStreamTierSpec{size: requestBodyChunkSize, maxItems: 4},
+	)
 	smallBodyPool = sync.Pool{
 		New: func() any {
 			b := make([]byte, inlineRequestBodyLimit)
@@ -113,13 +123,36 @@ type resourceRequest struct {
 	delivered bool
 }
 
-// requestBody 按块在窗口线程读取请求内容，closed避免重复投递关闭释放
+// requestBodySlot 保存STA双缓冲预读的单个缓冲槽状态
+type requestBodySlot struct {
+	bufPtr *[]byte
+	tier   int
+	data   []byte
+	pos    int
+	err    error
+	ready  bool
+}
+
+// requestBody 优先通过敏捷封送移交MTA后台直读，不可敏捷流采用4MiB双缓冲预读与非抢占式时间片STA派发
 type requestBody struct {
-	mu     sync.Mutex
-	closed atomic.Bool
-	window *nativeWindow
-	ctx    context.Context
-	object *comObject
+	mu            sync.Mutex
+	closed        atomic.Bool
+	window        *nativeWindow
+	mta           *mtaPool
+	ctx           context.Context
+	object        *comObject
+	agile         bool
+	agileRefs     atomic.Int32
+	agileMu       sync.Mutex
+	agileRef      *comObject
+	marshalStream *comObject
+	mtaStream     *comObject
+	remaining     int64
+	slots         [2]requestBodySlot
+	readIdx       int
+	inflight      bool
+	eof           bool
+	notify        chan struct{}
 }
 
 // pooledReader 使用1MiB池化缓冲批量预读大请求体，减少小片段多次切STA
@@ -522,33 +555,84 @@ func readInlineStream(content *comObject, size int64) (*[]byte, int, error) {
 	return bufPtr, total, nil
 }
 
-// createMemStreamParts 将多段只读切片构造为进程内纯内存IStream，未超最高档位时从分级池复用缓冲
-// 入参: parts 多段切片, total 总字节数, single 唯一非空分片
-// 返回: *comObject 原生IStream对象, error 创建错误
-func createMemStreamParts(parts [][]byte, total int64, single []byte) (*comObject, error) {
-	if total <= 0 {
-		return createMemStream(nil)
+// isAgileCOMObject 检测COM对象是否实现IAgileObject或自由线程封送器，确保跨套间调用不回弹STA
+// 入参: obj 原生COM对象
+// 返回: bool 是否真正敏捷可跨线程直读
+func isAgileCOMObject(obj *comObject) bool {
+	if obj == nil {
+		return false
 	}
-	if single != nil && int64(len(single)) == total {
-		return createMemStream(single)
+	var agile *comObject
+	if hresult(com2(obj, 0, uintptr(unsafe.Pointer(&iidAgileObject)), uintptr(unsafe.Pointer(&agile)))) == nil && agile != nil {
+		release(agile)
+		return true
 	}
-	bufPtr, tier := memStreamPool.acquire(total)
-	var dst []byte
-	if bufPtr != nil {
-		dst = (*bufPtr)[:int(total)]
-	} else {
-		dst = make([]byte, int(total))
-	}
-	off := 0
-	for _, part := range parts {
-		if len(part) == 0 {
-			continue
+	var marshal *comObject
+	if hresult(com2(obj, 0, uintptr(unsafe.Pointer(&iidMarshal)), uintptr(unsafe.Pointer(&marshal)))) == nil && marshal != nil {
+		defer release(marshal)
+		var clsid syscall.GUID
+		hr := com6(marshal, 3, uintptr(unsafe.Pointer(&iidStream)), uintptr(unsafe.Pointer(obj)), 3, 0, 0, uintptr(unsafe.Pointer(&clsid)))
+		if hresult(hr) == nil && clsid == clsidFreeThreadedMarshaler {
+			return true
 		}
-		off += copy(dst[off:], part)
 	}
-	stream, err := createMemStream(dst[:off])
-	memStreamPool.release(tier, bufPtr)
-	return stream, err
+	return false
+}
+
+// marshalAgileStream 优先经RoGetAgileReference，失败时经CoMarshalInterThreadInterfaceInStream封送敏捷IStream
+// 入参: content 原生IStream对象
+// 返回: *comObject IAgileReference指针, *comObject 跨线程封送流, bool 是否封送成功
+func marshalAgileStream(content *comObject) (*comObject, *comObject, bool) {
+	if procRoGetAgileReference.Find() == nil {
+		var agileRef *comObject
+		hr, _, _ := procRoGetAgileReference.Call(0, uintptr(unsafe.Pointer(&iidStream)), uintptr(unsafe.Pointer(content)), uintptr(unsafe.Pointer(&agileRef)))
+		if hresult(hr) == nil && agileRef != nil {
+			return agileRef, nil, true
+		}
+	}
+	if procCoMarshalInterThreadInterfaceInStream.Find() == nil && procCoGetInterfaceAndReleaseStream.Find() == nil {
+		var marshalStream *comObject
+		hr, _, _ := procCoMarshalInterThreadInterfaceInStream.Call(uintptr(unsafe.Pointer(&iidStream)), uintptr(unsafe.Pointer(content)), uintptr(unsafe.Pointer(&marshalStream)))
+		if hresult(hr) == nil && marshalStream != nil {
+			return nil, marshalStream, true
+		}
+	}
+	return nil, nil, false
+}
+
+// newRequestBody 在STA构造请求体读取器，超256KiB且可敏捷封送的流移交MTA直读，否则走4MiB双缓冲STA预读
+// 入参: n 所属窗口, ctx 请求上下文, content 原生IStream对象, contentLength 已知长度，未知传-1
+// 返回: *requestBody 请求体读取器
+func newRequestBody(n *nativeWindow, ctx context.Context, content *comObject, contentLength int64) *requestBody {
+	if content == nil {
+		return &requestBody{window: n, ctx: ctx, remaining: contentLength}
+	}
+	var mta *mtaPool
+	if n != nil && n.app != nil {
+		mta = n.app.mta
+	}
+	if mta != nil && (contentLength < 0 || contentLength > inlineRequestBodyLimit) && isAgileCOMObject(content) {
+		if agileRef, marshalStream, ok := marshalAgileStream(content); ok {
+			rb := &requestBody{
+				window:        n,
+				mta:           mta,
+				ctx:           ctx,
+				agile:         true,
+				agileRef:      agileRef,
+				marshalStream: marshalStream,
+				remaining:     contentLength,
+			}
+			rb.agileRefs.Store(1)
+			return rb
+		}
+	}
+	com0(content, 1)
+	return &requestBody{
+		window:    n,
+		ctx:       ctx,
+		object:    content,
+		remaining: contentLength,
+	}
 }
 
 // writeHeadersWithLength 将安全HTTP响应头写入目标缓冲并按需补齐或剔除Content-Length
@@ -652,29 +736,367 @@ func (h *fastResourceHeaders) close() {
 	h.headersReady = false
 }
 
-// Read 按需读取请求内容并在块间归还窗口线程
+// setContext 并发安全地更新请求体关联的取消上下文
+// 入参: ctx 新取消上下文
+func (r *requestBody) setContext(ctx context.Context) {
+	r.mu.Lock()
+	r.ctx = ctx
+	r.mu.Unlock()
+}
+
+// getContext 并发安全地读取请求体当前取消上下文
+// 返回: context.Context 当前上下文
+func (r *requestBody) getContext() context.Context {
+	r.mu.Lock()
+	ctx := r.ctx
+	r.mu.Unlock()
+	return ctx
+}
+
+// notifyLocked 非阻塞唤醒等待STA双缓冲槽就绪的消费者
+func (r *requestBody) notifyLocked() {
+	if r.notify != nil {
+		select {
+		case r.notify <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// releaseSlotLocked 归还单个双缓冲槽持有的池化缓冲并重置槽位
+// 入参: idx 槽位下标
+func (r *requestBody) releaseSlotLocked(idx int) {
+	slot := &r.slots[idx]
+	if slot.bufPtr != nil {
+		requestBodyPool.release(slot.tier, slot.bufPtr)
+	}
+	*slot = requestBodySlot{}
+}
+
+// allocPrefetchBufferLocked 按剩余长度估算档位借出不超过4MiB的预读缓冲
+// 返回: *[]byte 池化缓冲指针, int 档位下标, int 本次读块上限
+func (r *requestBody) allocPrefetchBufferLocked() (*[]byte, int, int) {
+	want := int64(requestBodyChunkSize)
+	if r.remaining > 0 {
+		want = min(r.remaining, int64(requestBodyChunkSize))
+	} else if r.remaining == 0 {
+		want = 256 << 10
+	}
+	bufPtr, tier := requestBodyPool.acquire(want)
+	if bufPtr == nil {
+		b := make([]byte, int(want))
+		return &b, -1, int(want)
+	}
+	return bufPtr, tier, min(len(*bufPtr), int(want))
+}
+
+// dispatchSTASlot 向窗口STA队列尾异步派发单次非抢占式时间片读块任务
+// 入参: slotIdx 目标缓冲槽下标, bufPtr 预读缓冲指针, tier 缓冲池档位, limit 本次读块字节上限
+func (r *requestBody) dispatchSTASlot(slotIdx int, bufPtr *[]byte, tier int, limit int) {
+	discard := func() {
+		requestBodyPool.release(tier, bufPtr)
+		r.mu.Lock()
+		r.inflight = false
+		r.eof = true
+		if !r.slots[slotIdx].ready {
+			r.slots[slotIdx] = requestBodySlot{err: ErrClosed, ready: true}
+		}
+		r.notifyLocked()
+		r.mu.Unlock()
+	}
+	if r.window == nil {
+		discard()
+		return
+	}
+	if err := r.window.enqueueCleanup(func() {
+		r.readSTASlot(slotIdx, bufPtr, tier, limit)
+	}, discard); err != nil {
+		requestBodyPool.release(tier, bufPtr)
+		r.mu.Lock()
+		r.inflight = false
+		r.eof = true
+		if !r.slots[slotIdx].ready {
+			r.slots[slotIdx] = requestBodySlot{err: err, ready: true}
+		}
+		r.notifyLocked()
+		r.mu.Unlock()
+	}
+}
+
+// readSTASlot 在STA单次时间片内最多读取limit字节至目标双缓冲槽，完成后非抢占式异步派发另一空闲槽
+// 入参: slotIdx 目标缓冲槽下标, bufPtr 预读缓冲指针, tier 缓冲池档位, limit 本次读块字节上限
+func (r *requestBody) readSTASlot(slotIdx int, bufPtr *[]byte, tier int, limit int) {
+	ctx := r.getContext()
+	if r.closed.Load() || r.object == nil {
+		requestBodyPool.release(tier, bufPtr)
+		r.mu.Lock()
+		r.inflight = false
+		r.eof = true
+		if !r.slots[slotIdx].ready {
+			r.slots[slotIdx] = requestBodySlot{err: io.ErrClosedPipe, ready: true}
+		}
+		r.notifyLocked()
+		r.mu.Unlock()
+		return
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			requestBodyPool.release(tier, bufPtr)
+			r.mu.Lock()
+			r.inflight = false
+			r.eof = true
+			if !r.slots[slotIdx].ready {
+				r.slots[slotIdx] = requestBodySlot{err: err, ready: true}
+			}
+			r.notifyLocked()
+			r.mu.Unlock()
+			return
+		}
+	}
+	buf := (*bufPtr)[:limit]
+	sr := streamReader{object: r.object}
+	sliceEnd := time.Now().Add(requestBodySTATimeSlice)
+	n := 0
+	var readErr error
+	for n < limit {
+		k, err := sr.Read(buf[n:limit])
+		n += k
+		if err != nil {
+			readErr = err
+			break
+		}
+		if n > 0 && time.Now().After(sliceEnd) {
+			break
+		}
+	}
+	var nextSlot int
+	var nextBuf *[]byte
+	var nextTier, nextLimit int
+	scheduleNext := false
+	r.mu.Lock()
+	r.inflight = false
+	if r.closed.Load() {
+		r.eof = true
+		r.notifyLocked()
+		r.mu.Unlock()
+		requestBodyPool.release(tier, bufPtr)
+		return
+	}
+	if r.remaining > 0 {
+		r.remaining = max(int64(0), r.remaining-int64(n))
+	}
+	if readErr != nil {
+		r.eof = true
+	}
+	if n == 0 {
+		requestBodyPool.release(tier, bufPtr)
+		r.slots[slotIdx] = requestBodySlot{err: readErr, ready: true}
+	} else {
+		r.slots[slotIdx] = requestBodySlot{
+			bufPtr: bufPtr,
+			tier:   tier,
+			data:   buf[:n],
+			err:    readErr,
+			ready:  true,
+		}
+	}
+	other := slotIdx ^ 1
+	if !r.eof && !r.slots[other].ready && r.slots[other].bufPtr == nil && (ctx == nil || ctx.Err() == nil) {
+		r.inflight = true
+		nextSlot = other
+		nextBuf, nextTier, nextLimit = r.allocPrefetchBufferLocked()
+		scheduleNext = true
+	}
+	r.notifyLocked()
+	r.mu.Unlock()
+	if scheduleNext {
+		r.dispatchSTASlot(nextSlot, nextBuf, nextTier, nextLimit)
+	}
+}
+
+// releaseAgileRef 递减敏捷流引用计数并在归零时于MTA安全释放封送对象
+// 入参: async 是否在后台异步投递释放以避免阻塞STA主线程
+func (r *requestBody) releaseAgileRef(async bool) {
+	refs, decremented := releaseRefPositive(&r.agileRefs)
+	if !decremented || refs != 0 {
+		return
+	}
+	cleanup := func() error {
+		r.agileMu.Lock()
+		mtaStream := r.mtaStream
+		agileRef := r.agileRef
+		marshalStream := r.marshalStream
+		r.mtaStream = nil
+		r.agileRef = nil
+		r.marshalStream = nil
+		r.agileMu.Unlock()
+		release(mtaStream)
+		release(agileRef)
+		if marshalStream != nil {
+			if procCoReleaseMarshalData.Find() == nil {
+				procCoReleaseMarshalData.Call(uintptr(unsafe.Pointer(marshalStream)))
+			}
+			release(marshalStream)
+		}
+		return nil
+	}
+	runRelease := func() {
+		if r.mta != nil && !r.mta.closing.Load() {
+			if r.mta.submit(mtaTask{fn: cleanup}) == nil {
+				return
+			}
+		}
+		_ = cleanup()
+	}
+	if async {
+		go runRelease()
+		return
+	}
+	runRelease()
+}
+
+// readAgile 在MTA后台线程池直接解析并读取敏捷IStream，全程零STA阻塞
+// 入参: b 输出缓冲区
+// 返回: int 读取字节数, error 读取错误
+func (r *requestBody) readAgile(b []byte) (int, error) {
+	ctx := r.getContext()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
+	if r.closed.Load() || addRefPositive(&r.agileRefs) == 0 {
+		return 0, io.ErrClosedPipe
+	}
+	defer r.releaseAgileRef(false)
+	r.agileMu.Lock()
+	defer r.agileMu.Unlock()
+	buffer := b[:min(len(b), requestBodyChunkSize)]
+	var count int
+	err := r.mta.submit(mtaTask{fn: func() error {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if r.closed.Load() {
+			return io.ErrClosedPipe
+		}
+		if r.mtaStream == nil {
+			if r.agileRef != nil {
+				if err := hresult(com2(r.agileRef, 3, uintptr(unsafe.Pointer(&iidStream)), uintptr(unsafe.Pointer(&r.mtaStream)))); err != nil {
+					return err
+				}
+			} else if r.marshalStream != nil {
+				stm := r.marshalStream
+				r.marshalStream = nil
+				hr, _, _ := procCoGetInterfaceAndReleaseStream.Call(uintptr(unsafe.Pointer(stm)), uintptr(unsafe.Pointer(&iidStream)), uintptr(unsafe.Pointer(&r.mtaStream)))
+				if err := hresult(hr); err != nil {
+					return err
+				}
+			}
+		}
+		if r.mtaStream == nil {
+			return io.ErrClosedPipe
+		}
+		var readErr error
+		count, readErr = (streamReader{r.mtaStream}).Read(buffer)
+		return readErr
+	}})
+	return count, err
+}
+
+// Read 优先在MTA后台线程直读敏捷流，不可敏捷流从4MiB双缓冲预读槽消费并异步接力预读
 // 入参: b 输出缓冲区
 // 返回: int 读取字节数, error 读取错误
 func (r *requestBody) Read(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	buffer := b[:min(len(b), requestBodyChunkSize)]
-	var count int
-	err := r.window.invoke(func() error {
-		if err := r.ctx.Err(); err != nil {
-			return err
+	if r.agile {
+		return r.readAgile(b)
+	}
+	for {
+		var dispatchSlot int
+		var dispatchBuf *[]byte
+		var dispatchTier, dispatchLimit int
+		needDispatch := false
+		r.mu.Lock()
+		ctx := r.ctx
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				r.mu.Unlock()
+				return 0, err
+			}
 		}
-		if r.object == nil {
-			return io.ErrClosedPipe
+		if r.notify == nil {
+			r.notify = make(chan struct{}, 1)
 		}
-		var err error
-		count, err = (streamReader{r.object}).Read(buffer)
-		return err
-	})
-	return count, err
+		idx := r.readIdx
+		slot := &r.slots[idx]
+		if slot.ready {
+			if slot.pos < len(slot.data) {
+				n := copy(b, slot.data[slot.pos:])
+				slot.pos += n
+				if slot.pos >= len(slot.data) {
+					slotErr := slot.err
+					r.releaseSlotLocked(idx)
+					r.readIdx = idx ^ 1
+					if !r.eof && !r.inflight && !r.closed.Load() && !r.slots[idx].ready {
+						r.inflight = true
+						dispatchSlot = idx
+						dispatchBuf, dispatchTier, dispatchLimit = r.allocPrefetchBufferLocked()
+						needDispatch = true
+					}
+					r.mu.Unlock()
+					if needDispatch {
+						r.dispatchSTASlot(dispatchSlot, dispatchBuf, dispatchTier, dispatchLimit)
+					}
+					if slotErr != nil && slotErr != io.EOF {
+						return n, slotErr
+					}
+					return n, nil
+				}
+				r.mu.Unlock()
+				return n, nil
+			}
+			slotErr := slot.err
+			r.releaseSlotLocked(idx)
+			r.mu.Unlock()
+			if slotErr == nil {
+				return 0, io.EOF
+			}
+			return 0, slotErr
+		}
+		if r.closed.Load() {
+			r.mu.Unlock()
+			return 0, io.ErrClosedPipe
+		}
+		if !r.inflight {
+			if r.eof {
+				r.mu.Unlock()
+				return 0, io.EOF
+			}
+			r.inflight = true
+			dispatchSlot = idx
+			dispatchBuf, dispatchTier, dispatchLimit = r.allocPrefetchBufferLocked()
+			needDispatch = true
+		}
+		notify := r.notify
+		r.mu.Unlock()
+		if needDispatch {
+			r.dispatchSTASlot(dispatchSlot, dispatchBuf, dispatchTier, dispatchLimit)
+		}
+		if ctx != nil {
+			select {
+			case <-notify:
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			}
+		} else {
+			<-notify
+		}
+	}
 }
 
 // WriteTo 分块传输请求内容
@@ -686,10 +1108,50 @@ func (r *requestBody) WriteTo(w io.Writer) (int64, error) {
 	return io.CopyBuffer(struct{ io.Writer }{w}, struct{ io.Reader }{r}, *bufPtr)
 }
 
-// Close 在窗口线程释放请求流，已释放时直接返回避免冗余enqueue
+// closeFromSTA 在STA线程完成请求时非阻塞清理请求流与双缓冲槽，避免重复enqueue或阻塞主线程
+func (r *requestBody) closeFromSTA() {
+	first := r.closed.CompareAndSwap(false, true)
+	if r.agile {
+		if first {
+			r.releaseAgileRef(true)
+		}
+		return
+	}
+	r.mu.Lock()
+	r.eof = true
+	if r.slots[0].ready {
+		r.releaseSlotLocked(0)
+	}
+	if r.slots[1].ready {
+		r.releaseSlotLocked(1)
+	}
+	r.notifyLocked()
+	r.mu.Unlock()
+	release(r.object)
+	r.object = nil
+}
+
+// Close 释放请求流与预读缓冲，已释放时直接返回避免冗余enqueue
 // 返回: error 关闭错误
 func (r *requestBody) Close() error {
 	if !r.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	if r.agile {
+		r.releaseAgileRef(false)
+		return nil
+	}
+	r.mu.Lock()
+	r.eof = true
+	if r.slots[0].ready {
+		r.releaseSlotLocked(0)
+	}
+	if r.slots[1].ready {
+		r.releaseSlotLocked(1)
+	}
+	r.notifyLocked()
+	r.mu.Unlock()
+	if r.window == nil {
 		return nil
 	}
 	return r.window.enqueue(func() {
@@ -949,10 +1411,10 @@ func (n *nativeWindow) callResourceMeta(calls *callQueue, meta callRequestMeta, 
 		return &Resource{StatusCode: status, Bytes: []byte{}}, nil
 	}
 	if rb, ok := body.(*requestBody); ok {
-		rb.ctx = call.ctx
+		rb.setContext(call.ctx)
 	} else if pr, ok := body.(*pooledReader); ok {
 		if rb, ok := pr.r.(*requestBody); ok {
-			rb.ctx = call.ctx
+			rb.setContext(call.ctx)
 		}
 	}
 	outcome := calls.runCallData(call, n.options.Bindings, body, inlineBytes, size, jsonBody, rawMode)
@@ -1052,10 +1514,7 @@ func (n *nativeWindow) tryRespondFast(args *comObject, method string, res *Resou
 		return true
 	}
 	if res.Parts != nil {
-		total, _, single := resourcePartsInfo(res.Parts)
-		if total > limit {
-			return false
-		}
+		total, nonEmpty, single := resourcePartsInfo(res.Parts)
 		if res.Body != nil {
 			_ = res.Body.Close()
 		}
@@ -1069,8 +1528,25 @@ func (n *nativeWindow) tryRespondFast(args *comObject, method string, res *Resou
 			invokeDiscard(res.onDone)
 			return true
 		}
-		stream, err := createMemStreamParts(res.Parts, total, single)
-		invokeDiscard(res.onDone)
+		var stream *comObject
+		var err error
+		if total == 0 {
+			stream, err = createMemStream(nil)
+			invokeDiscard(res.onDone)
+		} else if nonEmpty == 1 && total <= 64<<10 {
+			stream, err = createMemStream(single)
+			invokeDiscard(res.onDone)
+		} else {
+			var pool *mtaPool
+			if n.app != nil {
+				pool = n.app.mta
+			}
+			if nonEmpty == 1 {
+				stream, err = newImmutableNativeStreamDirect(pool, single, nil, total, nil, res.onDone)
+			} else {
+				stream, err = newImmutableNativeStreamDirect(pool, nil, res.Parts, total, nil, res.onDone)
+			}
+		}
 		if err != nil {
 			releaseWideBuffer(hdrWide)
 			invokeDiscard(res.onFail)
@@ -1164,8 +1640,12 @@ func (n *nativeWindow) deliverResourceMethod(args *comObject, method string, req
 			n.deliverNativeStreamWide(args, nil, status, hdrWide, resource.onFail)
 			return false
 		}
-		if total <= limit {
-			stream, err := createMemStreamParts(resource.Parts, total, single)
+		if total == 0 || (nonEmpty == 1 && total <= 64<<10) {
+			var data []byte
+			if total > 0 {
+				data = single
+			}
+			stream, err := createMemStream(data)
 			invokeDiscard(resource.onDone)
 			if err != nil {
 				releaseWideBuffer(hdrWide)
@@ -1304,11 +1784,14 @@ func (n *nativeWindow) resourceCallFast(args, request *comObject, method, queryI
 				inlineBytes = []byte{}
 			}
 		} else {
-			body = &requestBody{window: n, ctx: reqCtx, object: content}
+			body = newRequestBody(n, reqCtx, content, meta.contentLength)
 		}
 	}
 	var deferral *comObject
 	if err := hresult(com1(args, 6, uintptr(unsafe.Pointer(&deferral)))); err != nil {
+		if body != nil {
+			body.closeFromSTA()
+		}
 		if inlineBufPtr != nil {
 			smallBodyPool.Put(inlineBufPtr)
 		}
@@ -1320,9 +1803,6 @@ func (n *nativeWindow) resourceCallFast(args, request *comObject, method, queryI
 	com0(args, 1)
 	if n.resources == nil {
 		n.resources = make(map[*comObject]resourceRequest)
-	}
-	if body != nil {
-		com0(content, 1)
 	}
 	n.resources[args] = resourceRequest{deferral: deferral, body: body, cancel: reqCancel}
 	go func() {
@@ -1337,10 +1817,14 @@ func (n *nativeWindow) resourceCallFast(args, request *comObject, method, queryI
 		}
 		var reader io.Reader
 		if body != nil {
-			pr := acquirePooledReader(body)
-			defer pr.release()
 			defer body.Close()
-			reader = pr
+			if body.agile {
+				pr := acquirePooledReader(body)
+				defer pr.release()
+				reader = pr
+			} else {
+				reader = body
+			}
 		}
 		var resource *Resource
 		var handlerErr error
@@ -1483,12 +1967,20 @@ func (n *nativeWindow) resource(args *comObject) {
 	reqCtx, reqCancel := context.WithCancel(parentContext)
 	var body *requestBody
 	var input io.Reader
+	var bodyLength int64 = -1
 	if content != nil {
-		body = &requestBody{window: n, ctx: reqCtx, object: content}
+		var stat streamStat
+		if hresult(com2(content, 12, uintptr(unsafe.Pointer(&stat)), 1)) == nil && int64(stat.Size) >= 0 {
+			bodyLength = int64(stat.Size)
+		}
+		body = newRequestBody(n, reqCtx, content, bodyLength)
 		input = body
 	}
 	req, err := http.NewRequestWithContext(reqCtx, method, uri, input)
 	if err != nil {
+		if body != nil {
+			body.closeFromSTA()
+		}
 		reqCancel()
 		n.reportError(err)
 		n.setResponse(args, nil, 500, "")
@@ -1496,11 +1988,7 @@ func (n *nativeWindow) resource(args *comObject) {
 	}
 	req.RequestURI = req.URL.RequestURI()
 	if body != nil {
-		req.ContentLength = -1
-		var stat streamStat
-		if hresult(com2(content, 12, uintptr(unsafe.Pointer(&stat)), 1)) == nil && int64(stat.Size) >= 0 {
-			req.ContentLength = int64(stat.Size)
-		}
+		req.ContentLength = bodyLength
 	}
 	var headers, iterator *comObject
 	if hresult(com1(request, 9, uintptr(unsafe.Pointer(&headers)))) == nil && headers != nil {
@@ -1527,6 +2015,9 @@ func (n *nativeWindow) resource(args *comObject) {
 	}
 	var deferral *comObject
 	if err := hresult(com1(args, 6, uintptr(unsafe.Pointer(&deferral)))); err != nil {
+		if body != nil {
+			body.closeFromSTA()
+		}
 		reqCancel()
 		n.reportError(err)
 		n.setResponse(args, nil, 500, "")
@@ -1535,9 +2026,6 @@ func (n *nativeWindow) resource(args *comObject) {
 	com0(args, 1)
 	if n.resources == nil {
 		n.resources = make(map[*comObject]resourceRequest)
-	}
-	if content != nil {
-		com0(content, 1)
 	}
 	n.resources[args] = resourceRequest{deferral: deferral, body: body, cancel: reqCancel}
 	go func() {
@@ -1828,9 +2316,7 @@ func (n *nativeWindow) finishResource(args *comObject) {
 			request.cancel()
 		}
 		if request.body != nil {
-			request.body.closed.Store(true)
-			release(request.body.object)
-			request.body.object = nil
+			request.body.closeFromSTA()
 		}
 		com0(request.deferral, 3)
 		release(request.deferral)

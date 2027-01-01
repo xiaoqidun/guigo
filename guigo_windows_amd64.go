@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -55,66 +55,71 @@ const (
 
 // Win32与COM延迟加载库、预缓存过程入口、当前应用宿主状态及原生回调入口
 var (
-	user32                            = windows.NewLazySystemDLL("user32.dll")
-	ole32                             = windows.NewLazySystemDLL("ole32.dll")
-	shell32                           = windows.NewLazySystemDLL("shell32.dll")
-	shlwapi                           = windows.NewLazySystemDLL("shlwapi.dll")
-	shcore                            = windows.NewLazySystemDLL("shcore.dll")
-	kernel32                          = windows.NewLazySystemDLL("kernel32.dll")
-	procGetMessageW                   = user32.NewProc("GetMessageW")
-	procPeekMessageW                  = user32.NewProc("PeekMessageW")
-	procTranslateMessage              = user32.NewProc("TranslateMessage")
-	procDispatchMessageW              = user32.NewProc("DispatchMessageW")
-	procDefWindowProcW                = user32.NewProc("DefWindowProcW")
-	procPostMessageW                  = user32.NewProc("PostMessageW")
-	procSendMessageW                  = user32.NewProc("SendMessageW")
-	procPostQuitMessage               = user32.NewProc("PostQuitMessage")
-	procMsgWaitForMultipleObjects     = user32.NewProc("MsgWaitForMultipleObjects")
-	procRegisterClassExW              = user32.NewProc("RegisterClassExW")
-	procUnregisterClassW              = user32.NewProc("UnregisterClassW")
-	procCreateWindowExW               = user32.NewProc("CreateWindowExW")
-	procDestroyWindow                 = user32.NewProc("DestroyWindow")
-	procLoadCursorW                   = user32.NewProc("LoadCursorW")
-	procGetClientRect                 = user32.NewProc("GetClientRect")
-	procGetWindowRect                 = user32.NewProc("GetWindowRect")
-	procFillRect                      = user32.NewProc("FillRect")
-	procSetWindowPos                  = user32.NewProc("SetWindowPos")
-	procSetWindowTextW                = user32.NewProc("SetWindowTextW")
-	procShowWindow                    = user32.NewProc("ShowWindow")
-	procIsIconic                      = user32.NewProc("IsIconic")
-	procSetForegroundWindow           = user32.NewProc("SetForegroundWindow")
-	procEndMenu                       = user32.NewProc("EndMenu")
-	procMonitorFromWindow             = user32.NewProc("MonitorFromWindow")
-	procGetMonitorInfoW               = user32.NewProc("GetMonitorInfoW")
-	procSetThreadDpiAwarenessContext  = user32.NewProc("SetThreadDpiAwarenessContext")
-	procSetProcessDPIAware            = user32.NewProc("SetProcessDPIAware")
-	procSetProcessDpiAwareness        = shcore.NewProc("SetProcessDpiAwareness")
-	procGetDpiForMonitor              = shcore.NewProc("GetDpiForMonitor")
-	procGetDpiForSystem               = user32.NewProc("GetDpiForSystem")
-	procGetDpiForWindow               = user32.NewProc("GetDpiForWindow")
-	procAdjustWindowRectExForDpi      = user32.NewProc("AdjustWindowRectExForDpi")
-	procAdjustWindowRectEx            = user32.NewProc("AdjustWindowRectEx")
-	procGetDC                         = user32.NewProc("GetDC")
-	procReleaseDC                     = user32.NewProc("ReleaseDC")
-	procGetDeviceCaps                 = gdi32.NewProc("GetDeviceCaps")
-	procCoInitializeEx                = ole32.NewProc("CoInitializeEx")
-	procCoUninitialize                = ole32.NewProc("CoUninitialize")
-	procCoTaskMemFree                 = ole32.NewProc("CoTaskMemFree")
-	procCoCreateFreeThreadedMarshaler = ole32.NewProc("CoCreateFreeThreadedMarshaler")
-	procGetCurrentThreadId            = kernel32.NewProc("GetCurrentThreadId")
-	procGetModuleHandleW              = kernel32.NewProc("GetModuleHandleW")
-	procOpenProcess                   = kernel32.NewProc("OpenProcess")
-	procCloseHandle                   = kernel32.NewProc("CloseHandle")
-	procDragAcceptFiles               = shell32.NewProc("DragAcceptFiles")
-	procDragQueryFileW                = shell32.NewProc("DragQueryFileW")
-	procDragFinish                    = shell32.NewProc("DragFinish")
-	procShellExecuteW                 = shell32.NewProc("ShellExecuteW")
-	procSHGetPropertyStoreForWindow   = shell32.NewProc("SHGetPropertyStoreForWindow")
-	procSHCreateMemStream             = shlwapi.NewProc("SHCreateMemStream")
-	procGetStockObject                = gdi32.NewProc("GetStockObject")
-	procCreateSolidBrush              = gdi32.NewProc("CreateSolidBrush")
-	procDwmGetWindowAttribute         = dwmapi.NewProc("DwmGetWindowAttribute")
-	wideBufferPool                    = sync.Pool{
+	user32                                    = windows.NewLazySystemDLL("user32.dll")
+	ole32                                     = windows.NewLazySystemDLL("ole32.dll")
+	combase                                   = windows.NewLazySystemDLL("combase.dll")
+	shell32                                   = windows.NewLazySystemDLL("shell32.dll")
+	shlwapi                                   = windows.NewLazySystemDLL("shlwapi.dll")
+	shcore                                    = windows.NewLazySystemDLL("shcore.dll")
+	kernel32                                  = windows.NewLazySystemDLL("kernel32.dll")
+	procGetMessageW                           = user32.NewProc("GetMessageW")
+	procPeekMessageW                          = user32.NewProc("PeekMessageW")
+	procTranslateMessage                      = user32.NewProc("TranslateMessage")
+	procDispatchMessageW                      = user32.NewProc("DispatchMessageW")
+	procDefWindowProcW                        = user32.NewProc("DefWindowProcW")
+	procPostMessageW                          = user32.NewProc("PostMessageW")
+	procSendMessageW                          = user32.NewProc("SendMessageW")
+	procPostQuitMessage                       = user32.NewProc("PostQuitMessage")
+	procMsgWaitForMultipleObjects             = user32.NewProc("MsgWaitForMultipleObjects")
+	procRegisterClassExW                      = user32.NewProc("RegisterClassExW")
+	procUnregisterClassW                      = user32.NewProc("UnregisterClassW")
+	procCreateWindowExW                       = user32.NewProc("CreateWindowExW")
+	procDestroyWindow                         = user32.NewProc("DestroyWindow")
+	procLoadCursorW                           = user32.NewProc("LoadCursorW")
+	procGetClientRect                         = user32.NewProc("GetClientRect")
+	procGetWindowRect                         = user32.NewProc("GetWindowRect")
+	procFillRect                              = user32.NewProc("FillRect")
+	procSetWindowPos                          = user32.NewProc("SetWindowPos")
+	procSetWindowTextW                        = user32.NewProc("SetWindowTextW")
+	procShowWindow                            = user32.NewProc("ShowWindow")
+	procIsIconic                              = user32.NewProc("IsIconic")
+	procSetForegroundWindow                   = user32.NewProc("SetForegroundWindow")
+	procEndMenu                               = user32.NewProc("EndMenu")
+	procMonitorFromWindow                     = user32.NewProc("MonitorFromWindow")
+	procGetMonitorInfoW                       = user32.NewProc("GetMonitorInfoW")
+	procSetThreadDpiAwarenessContext          = user32.NewProc("SetThreadDpiAwarenessContext")
+	procSetProcessDPIAware                    = user32.NewProc("SetProcessDPIAware")
+	procSetProcessDpiAwareness                = shcore.NewProc("SetProcessDpiAwareness")
+	procGetDpiForMonitor                      = shcore.NewProc("GetDpiForMonitor")
+	procGetDpiForSystem                       = user32.NewProc("GetDpiForSystem")
+	procGetDpiForWindow                       = user32.NewProc("GetDpiForWindow")
+	procAdjustWindowRectExForDpi              = user32.NewProc("AdjustWindowRectExForDpi")
+	procAdjustWindowRectEx                    = user32.NewProc("AdjustWindowRectEx")
+	procGetDC                                 = user32.NewProc("GetDC")
+	procReleaseDC                             = user32.NewProc("ReleaseDC")
+	procGetDeviceCaps                         = gdi32.NewProc("GetDeviceCaps")
+	procCoInitializeEx                        = ole32.NewProc("CoInitializeEx")
+	procCoUninitialize                        = ole32.NewProc("CoUninitialize")
+	procCoTaskMemFree                         = ole32.NewProc("CoTaskMemFree")
+	procCoCreateFreeThreadedMarshaler         = ole32.NewProc("CoCreateFreeThreadedMarshaler")
+	procCoMarshalInterThreadInterfaceInStream = ole32.NewProc("CoMarshalInterThreadInterfaceInStream")
+	procCoGetInterfaceAndReleaseStream        = ole32.NewProc("CoGetInterfaceAndReleaseStream")
+	procCoReleaseMarshalData                  = ole32.NewProc("CoReleaseMarshalData")
+	procRoGetAgileReference                   = combase.NewProc("RoGetAgileReference")
+	procGetCurrentThreadId                    = kernel32.NewProc("GetCurrentThreadId")
+	procGetModuleHandleW                      = kernel32.NewProc("GetModuleHandleW")
+	procOpenProcess                           = kernel32.NewProc("OpenProcess")
+	procCloseHandle                           = kernel32.NewProc("CloseHandle")
+	procDragAcceptFiles                       = shell32.NewProc("DragAcceptFiles")
+	procDragQueryFileW                        = shell32.NewProc("DragQueryFileW")
+	procDragFinish                            = shell32.NewProc("DragFinish")
+	procShellExecuteW                         = shell32.NewProc("ShellExecuteW")
+	procSHGetPropertyStoreForWindow           = shell32.NewProc("SHGetPropertyStoreForWindow")
+	procSHCreateMemStream                     = shlwapi.NewProc("SHCreateMemStream")
+	procGetStockObject                        = gdi32.NewProc("GetStockObject")
+	procCreateSolidBrush                      = gdi32.NewProc("CreateSolidBrush")
+	procDwmGetWindowAttribute                 = dwmapi.NewProc("DwmGetWindowAttribute")
+	wideBufferPool                            = sync.Pool{
 		New: func() any {
 			return &wideBuffer{data: make([]uint16, 0, 4096)}
 		},
@@ -243,7 +248,7 @@ type nativeApp struct {
 	contentClassAtom          uintptr
 	titleClassAtom            uintptr
 	mu                        sync.Mutex
-	queue                     []queuedCall
+	queue                     ringQueue[queuedCall]
 	drain                     []queuedCall
 	queuePosted               bool
 	postMessage               func(uintptr, uintptr) error
@@ -365,6 +370,8 @@ type nativeWindow struct {
 	calls                *callQueue
 	events               eventQueue
 	eventFlusher         eventFlusher
+	replies              replyQueue
+	replyFlusher         eventFlusher
 	webMessages          webMessageQueue
 	resources            map[*comObject]resourceRequest
 	temporary            temporaryDirectory
@@ -783,6 +790,18 @@ func com3(object *comObject, index int, a1, a2, a3 uintptr) uintptr {
 func com5(object *comObject, index int, a1, a2, a3, a4, a5 uintptr) uintptr {
 	fn := *(*uintptr)(unsafe.Add(unsafe.Pointer(object.table), uintptr(index)*unsafe.Sizeof(uintptr(0))))
 	r, _, _ := syscall.SyscallN(fn, uintptr(unsafe.Pointer(object)), a1, a2, a3, a4, a5)
+	runtime.KeepAlive(object)
+	return r
+}
+
+// com6 调用六参数COM虚函数，避免变参切片在调用点逃逸分配
+// 入参: object 接口对象, index 方法索引, a1 第一参数, a2 第二参数, a3 第三参数, a4 第四参数, a5 第五参数, a6 第六参数
+// 返回: uintptr 调用结果
+//
+//go:uintptrescapes
+func com6(object *comObject, index int, a1, a2, a3, a4, a5, a6 uintptr) uintptr {
+	fn := *(*uintptr)(unsafe.Add(unsafe.Pointer(object.table), uintptr(index)*unsafe.Sizeof(uintptr(0))))
+	r, _, _ := syscall.SyscallN(fn, uintptr(unsafe.Pointer(object)), a1, a2, a3, a4, a5, a6)
 	runtime.KeepAlive(object)
 	return r
 }
@@ -1255,8 +1274,7 @@ func runApp(parent context.Context, o AppOptions) error {
 		a.mu.Lock()
 		a.closed = true
 		close(a.done)
-		queue := a.queue
-		a.queue = nil
+		queue := a.queue.drainAll()
 		a.drain = nil
 		a.queuePosted = false
 		a.topQueue = nil
@@ -2015,6 +2033,8 @@ func (a *nativeApp) newWindow(ctx context.Context, o WindowOptions) (*Window, er
 	}); err != nil {
 		n.events.close()
 		n.eventFlusher.close()
+		n.replies.close()
+		n.replyFlusher.close()
 		n.cancel()
 		return nil, err
 	}
@@ -2262,7 +2282,7 @@ func (a *nativeApp) postWakeMessage(msg uintptr) error {
 func (a *nativeApp) resumeQueueAfterExit() {
 	var drop []queuedCall
 	a.mu.Lock()
-	if len(a.queue) > 0 && !a.closed {
+	if a.queue.len() > 0 && !a.closed {
 		posted := false
 		for range 3 {
 			if a.postWakeMessage(0x8001) == nil {
@@ -2273,8 +2293,7 @@ func (a *nativeApp) resumeQueueAfterExit() {
 		if posted {
 			a.queuePosted = true
 		} else {
-			drop = a.queue
-			a.queue = nil
+			drop = a.queue.drainAll()
 			a.queuePosted = false
 		}
 	} else {
@@ -2309,12 +2328,10 @@ func (a *nativeApp) enqueueCleanup(fn, discard func()) error {
 		a.mu.Unlock()
 		return ErrClosed
 	}
-	a.queue = append(a.queue, queuedCall{run: fn, discard: discard})
+	a.queue.push(queuedCall{run: fn, discard: discard})
 	if !a.queuePosted {
 		if err := a.postWakeMessage(0x8001); err != nil {
-			last := len(a.queue) - 1
-			a.queue[last] = queuedCall{}
-			a.queue = a.queue[:last]
+			a.queue.popBack()
 			a.mu.Unlock()
 			return err
 		}
@@ -2324,22 +2341,13 @@ func (a *nativeApp) enqueueCleanup(fn, discard func()) error {
 	return nil
 }
 
-// drainQueue 使用双缓冲切片与单批条数时间预算平滑排空主线程队列，超出预算后重投唤醒
+// drainQueue 使用有界环形队列与单批条数时间预算平滑排空主线程队列，超时O(1)逆推留队首并每8条检查一次时间
 func (a *nativeApp) drainQueue() {
 	a.mu.Lock()
 	var batch []queuedCall
-	if len(a.queue) > 0 {
-		if len(a.queue) <= maxQueuedDrainBatch {
-			batch = a.queue
-			a.queue = a.drain[:0]
-			a.drain = nil
-		} else {
-			batch = append(a.drain[:0], a.queue[:maxQueuedDrainBatch]...)
-			a.drain = nil
-			remain := copy(a.queue, a.queue[maxQueuedDrainBatch:])
-			clear(a.queue[remain:])
-			a.queue = a.queue[:remain]
-		}
+	if a.queue.len() > 0 {
+		batch = a.queue.popBatch(a.drain, maxQueuedDrainBatch)
+		a.drain = nil
 	}
 	a.queuePosted = false
 	a.mu.Unlock()
@@ -2349,7 +2357,7 @@ func (a *nativeApp) drainQueue() {
 	deadline := time.Now().Add(maxQueuedDrainTime)
 	executed := 0
 	for i := range batch {
-		if i > 0 && time.Now().After(deadline) {
+		if i > 0 && i&7 == 0 && time.Now().After(deadline) {
 			break
 		}
 		fn := batch[i]
@@ -2367,25 +2375,17 @@ func (a *nativeApp) drainQueue() {
 		if a.closed {
 			drop = append(drop, leftover...)
 		} else {
-			existing := len(a.queue)
-			total := len(leftover) + existing
-			if cap(a.queue) < total {
-				merged := make([]queuedCall, total)
-				copy(merged, leftover)
-				copy(merged[len(leftover):], a.queue)
-				a.queue = merged
-			} else {
-				a.queue = a.queue[:total]
-				copy(a.queue[len(leftover):], a.queue[:existing])
-				copy(a.queue, leftover)
-			}
+			a.queue.pushFrontSlice(leftover)
 		}
 	}
 	clear(batch)
-	if a.drain == nil && cap(batch) <= 1024 {
+	if a.drain == nil && cap(batch) <= maxRetainedRingCap {
 		a.drain = batch[:0]
 	}
-	if !a.closed && len(a.queue) > 0 && !a.queuePosted {
+	if a.queue.len() == 0 {
+		a.queue.shrink(maxRetainedRingCap)
+	}
+	if !a.closed && a.queue.len() > 0 && !a.queuePosted {
 		posted := false
 		for range 3 {
 			if a.postWakeMessage(0x8001) == nil {
@@ -2396,9 +2396,7 @@ func (a *nativeApp) drainQueue() {
 		if posted {
 			a.queuePosted = true
 		} else {
-			drop = append(drop, a.queue...)
-			clear(a.queue)
-			a.queue = a.queue[:0]
+			drop = append(drop, a.queue.drainAll()...)
 		}
 	}
 	a.mu.Unlock()
@@ -2746,6 +2744,8 @@ func (n *nativeWindow) destroy() {
 	n.closeRequested = false
 	n.events.close()
 	n.eventFlusher.close()
+	n.replies.close()
+	n.replyFlusher.close()
 	n.webMessages.close()
 	n.cancel()
 	if n.pageCancel != nil {
@@ -3011,10 +3011,129 @@ func (n *nativeWindow) postWebMessage(msg []uint16) error {
 	return hresult(hr)
 }
 
-// postEnvelopeAsync 在后台完成JSON编码与UTF16转换后投递至STA发送，发送失败时按需取消关联调用
+// enqueueReply 将已编码的RPC响应压入窗口微批合包队列并按需唤醒后台预编码循环
+// 入参: generation 页面代际, jb 池化JSON编码缓冲, raw 已编码JSON字节, cancelQueue 失败待取消调用队列, cancelID 失败待取消调用标识
+func (n *nativeWindow) enqueueReply(generation uint64, jb *jsonBuffer, raw []byte, cancelQueue *callQueue, cancelID string) {
+	if n.closed.Load() {
+		releaseJSONBuffer(jb)
+		if cancelQueue != nil {
+			cancelQueue.remove(cancelID)
+		}
+		return
+	}
+	item := replyItem{generation: generation, cancelQueue: cancelQueue, cancelID: cancelID}
+	if len(raw) <= replyCopyThreshold {
+		copied := make([]byte, len(raw))
+		copy(copied, raw)
+		releaseJSONBuffer(jb)
+		item.raw = copied
+	} else {
+		item.raw = raw
+		item.jb = jb
+	}
+	needWake, ok := n.replies.push(item)
+	if !ok {
+		if item.jb != nil {
+			releaseJSONBuffer(item.jb)
+		}
+		if cancelQueue != nil {
+			cancelQueue.remove(cancelID)
+		}
+		return
+	}
+	if needWake {
+		if err := n.replyFlusher.wake(n.flushReplies); err != nil {
+			n.replies.clearScheduled()
+			if errors.Is(err, ErrClosed) {
+				n.replies.close()
+			}
+		}
+	}
+}
+
+// flushReplies 在后台Goroutine微批合并并发RPC响应、预编码UTF16并串行投递STA，以单在途回执大幅降低COM IPC次数
+// 入参: notify 入队唤醒通道, posted STA投递完成回执通道, stop 窗口关闭停止通道
+func (n *nativeWindow) flushReplies(notify, posted, stop chan struct{}) {
+	type replyAck struct {
+		queue *callQueue
+		id    string
+	}
+	cancelAcks := func(acks []replyAck) {
+		for _, ack := range acks {
+			ack.queue.remove(ack.id)
+		}
+	}
+	signalPosted := func() {
+		select {
+		case posted <- struct{}{}:
+		default:
+		}
+	}
+	var batch []replyItem
+	for {
+		select {
+		case <-stop:
+			return
+		case <-notify:
+		}
+		for {
+			if n.closed.Load() {
+				return
+			}
+			var generation uint64
+			batch, generation = n.replies.drainBatch(batch)
+			if len(batch) == 0 {
+				break
+			}
+			var acks []replyAck
+			for i := range batch {
+				if batch[i].cancelQueue != nil {
+					acks = append(acks, replyAck{queue: batch[i].cancelQueue, id: batch[i].cancelID})
+				}
+			}
+			jb, raw := buildReplyBatchBuffer(batch)
+			msgBuf := acquireWideBytes(raw)
+			releaseJSONBuffer(jb)
+			releaseReplyItems(batch, false)
+			if err := n.enqueueCleanup(func() {
+				defer releaseWideBuffer(msgBuf)
+				defer signalPosted()
+				if !n.closed.Load() && n.webview != nil && generation == n.generation {
+					if n.postWebMessage(msgBuf.data) != nil {
+						cancelAcks(acks)
+					}
+				} else {
+					cancelAcks(acks)
+				}
+			}, func() {
+				releaseWideBuffer(msgBuf)
+				cancelAcks(acks)
+				signalPosted()
+			}); err != nil {
+				releaseWideBuffer(msgBuf)
+				cancelAcks(acks)
+				if errors.Is(err, ErrClosed) {
+					return
+				}
+				continue
+			}
+			select {
+			case <-posted:
+			case <-stop:
+				return
+			}
+		}
+	}
+}
+
+// postEnvelopeAsync 在后台完成JSON编码，reply类型接入微批合包，其余控制信封直接转UTF16投递至STA发送
 // 入参: generation 页面代际, reply 待发送信封, cancelQueue 失败待取消调用队列, cancelID 失败待取消调用标识
 func (n *nativeWindow) postEnvelopeAsync(generation uint64, reply envelope, cancelQueue *callQueue, cancelID string) {
 	buf, raw, _ := marshalReplyBuffer(reply)
+	if reply.Type == "reply" {
+		n.enqueueReply(generation, buf, raw, cancelQueue, cancelID)
+		return
+	}
 	msgBuf := acquireWideBytes(raw)
 	releaseJSONBuffer(buf)
 	err := n.enqueueCleanup(func() {
@@ -3040,39 +3159,20 @@ func (n *nativeWindow) postEnvelopeAsync(generation uint64, reply envelope, canc
 	}
 }
 
-// runWebMessageCall 在工作Goroutine执行业务调用并将结果编码转UTF16后投递回STA发送
+// runWebMessageCall 在工作Goroutine执行业务调用并将编码结果接入微批合包队列投递STA
 // 入参: calls 页面调用队列, call 待执行调用, generation 页面代际, id 调用标识
 func (n *nativeWindow) runWebMessageCall(calls *callQueue, call *pendingCall, generation uint64, id string) {
 	reply := calls.run(call, n.options.Bindings, nil, 0)
-	needAck := reply.NeedAck
+	var cancelQueue *callQueue
 	buf, raw, ok := marshalReplyBuffer(reply)
-	if needAck && !ok {
-		calls.finish(call)
-		needAck = false
-	}
-	msgBuf := acquireWideBytes(raw)
-	releaseJSONBuffer(buf)
-	err := n.enqueueCleanup(func() {
-		defer releaseWideBuffer(msgBuf)
-		if !n.closed.Load() && n.webview != nil && generation == n.generation {
-			if n.postWebMessage(msgBuf.data) != nil && needAck {
-				calls.remove(id)
-			}
-		} else if needAck {
-			calls.remove(id)
-		}
-	}, func() {
-		releaseWideBuffer(msgBuf)
-		if needAck {
-			calls.remove(id)
-		}
-	})
-	if err != nil {
-		releaseWideBuffer(msgBuf)
-		if needAck {
-			calls.remove(id)
+	if reply.NeedAck {
+		if !ok {
+			calls.finish(call)
+		} else {
+			cancelQueue = calls
 		}
 	}
+	n.enqueueReply(generation, buf, raw, cancelQueue, id)
 }
 
 // handleWebMessage 在后台工作Goroutine执行JSON反序列化、凭据校验与命令路由

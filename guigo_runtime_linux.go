@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -119,7 +119,9 @@ type glibAPI struct {
 	MemoryInputFromBytes func(uintptr) uintptr                                               `symbol:"g_memory_input_stream_new_from_bytes"`
 	MemoryInputAddBytes  func(uintptr, uintptr)                                              `symbol:"g_memory_input_stream_add_bytes" optional:"true"`
 	FileNew              func(string) uintptr                                                `symbol:"g_file_new_for_path"`
+	FileRead             func(uintptr, uintptr, **linuxError) uintptr                        `symbol:"g_file_read" optional:"true"`
 	FilePath             func(uintptr) *byte                                                 `symbol:"g_file_get_path"`
+	ObjectSetDataFull    func(uintptr, string, uintptr, uintptr)                             `symbol:"g_object_set_data_full" optional:"true"`
 	CancelNew            func() uintptr                                                      `symbol:"g_cancellable_new"`
 	Cancel               func(uintptr)                                                       `symbol:"g_cancellable_cancel"`
 	ListNew              func(uintptr) uintptr                                               `symbol:"g_list_store_new"`

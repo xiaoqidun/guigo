@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -52,12 +52,16 @@ const (
 	WindowAcrylic WindowMaterial = "acrylic"
 )
 
-// 内部缓冲池上限、事件队列容量与主线程单批调度预算常量
+// 内部缓冲池上限、事件队列容量、主线程单批调度预算与RPC响应微批常量
 const (
 	maxPooledJSONBuffer = 4 << 20
 	maxPendingEvents    = 1024
 	maxQueuedDrainBatch = 64
 	maxQueuedDrainTime  = 4 * time.Millisecond
+	maxRetainedRingCap  = 1024
+	maxReplyBatchCount  = 64
+	maxReplyBatchBytes  = 2 << 20
+	replyCopyThreshold  = 64 << 10
 )
 
 // 宿主公开错误值与内部复用对象池
@@ -298,6 +302,31 @@ type eventQueue struct {
 	ready      bool
 	scheduled  bool
 	closed     bool
+}
+
+// ringQueue 实现支持O(1)头尾推进、超时逆推留队首及有界缩容的环形队列
+type ringQueue[T any] struct {
+	buf   []T
+	head  int
+	tail  int
+	count int
+}
+
+// replyItem 保存待微批合包发送的单条RPC响应载荷、页面代际及失败取消回调信息
+type replyItem struct {
+	raw         []byte
+	jb          *jsonBuffer
+	generation  uint64
+	cancelQueue *callQueue
+	cancelID    string
+}
+
+// replyQueue 管理窗口RPC响应微批队列与单次合并唤醒状态
+type replyQueue struct {
+	mu        sync.Mutex
+	items     ringQueue[replyItem]
+	scheduled bool
+	closed    bool
 }
 
 // jsonBuffer 绑定池化字节缓冲与关闭HTML转义的JSON编码器
@@ -609,6 +638,52 @@ func buildEventBatchBuffer(items [][]byte) (*jsonBuffer, []byte) {
 	}
 	jb.buf.WriteString(`]}`)
 	return jb, jb.buf.Bytes()
+}
+
+// buildReplyBatchBuffer 将单条或多条RPC响应载荷写入池化缓冲，多条时合并为replies微批信封
+// 入参: items 非空RPC响应项切片
+// 返回: *jsonBuffer 池化缓冲, []byte 合并后的JSON字节
+func buildReplyBatchBuffer(items []replyItem) (*jsonBuffer, []byte) {
+	if len(items) == 1 {
+		item := items[0]
+		if item.jb != nil {
+			return nil, item.raw
+		}
+		jb := acquireJSONBuffer()
+		jb.buf.Grow(len(item.raw))
+		jb.buf.Write(item.raw)
+		return jb, jb.buf.Bytes()
+	}
+	total := 30
+	for i := range items {
+		total += len(items[i].raw) + 1
+	}
+	jb := acquireJSONBuffer()
+	jb.buf.Grow(total)
+	jb.buf.WriteString(`{"type":"replies","items":[`)
+	for i := range items {
+		if i > 0 {
+			jb.buf.WriteByte(',')
+		}
+		jb.buf.Write(items[i].raw)
+	}
+	jb.buf.WriteString(`]}`)
+	return jb, jb.buf.Bytes()
+}
+
+// releaseReplyItems 归还批内附带的池化JSON编码缓冲并按需触发失败取消
+// 入参: items 响应项切片, cancel 是否触发待确认调用取消
+func releaseReplyItems(items []replyItem, cancel bool) {
+	for i := range items {
+		if items[i].jb != nil {
+			releaseJSONBuffer(items[i].jb)
+			items[i].jb = nil
+		}
+		if cancel && items[i].cancelQueue != nil {
+			items[i].cancelQueue.remove(items[i].cancelID)
+		}
+		items[i] = replyItem{}
+	}
 }
 
 // acquireJSONBuffer 从缓冲池取出已复位的JSON编码缓冲与编码器
@@ -1379,4 +1454,215 @@ func (q *eventQueue) close() {
 	q.drain = nil
 	q.notifyWaitersLocked()
 	q.mu.Unlock()
+}
+
+// len 返回环形队列当前元素数量
+// 返回: int 元素数量
+func (q *ringQueue[T]) len() int {
+	return q.count
+}
+
+// cap 返回环形队列当前底层数组容量
+// 返回: int 数组容量
+func (q *ringQueue[T]) cap() int {
+	return len(q.buf)
+}
+
+// grow 扩容环形缓冲为不小于minCap的2的幂并保持元素FIFO顺序
+// 入参: minCap 所需最小容量
+func (q *ringQueue[T]) grow(minCap int) {
+	newCap := len(q.buf)
+	if newCap == 0 {
+		newCap = maxQueuedDrainBatch
+	}
+	for newCap < minCap {
+		newCap <<= 1
+	}
+	next := make([]T, newCap)
+	if q.count > 0 {
+		first := min(q.count, len(q.buf)-q.head)
+		copy(next, q.buf[q.head:q.head+first])
+		if first < q.count {
+			copy(next[first:], q.buf[:q.count-first])
+		}
+	}
+	q.buf = next
+	q.head = 0
+	q.tail = q.count
+}
+
+// push 在队尾O(1)追加单个元素，满容时按2的幂扩容
+// 入参: item 待入队元素
+func (q *ringQueue[T]) push(item T) {
+	if q.count == len(q.buf) {
+		q.grow(q.count + 1)
+	}
+	q.buf[q.tail] = item
+	q.tail = (q.tail + 1) & (len(q.buf) - 1)
+	q.count++
+}
+
+// popBack 在队尾O(1)回滚刚追加的元素并清零槽位
+func (q *ringQueue[T]) popBack() {
+	if q.count == 0 {
+		return
+	}
+	mask := len(q.buf) - 1
+	q.tail = (q.tail - 1) & mask
+	var zero T
+	q.buf[q.tail] = zero
+	q.count--
+}
+
+// popBatch 从队首O(batch)弹出不超过limit个元素至目标切片并清零已弹出槽位
+// 入参: dst 可复用的目标切片, limit 单批最大条数
+// 返回: []T 弹出的元素批次
+func (q *ringQueue[T]) popBatch(dst []T, limit int) []T {
+	n := min(q.count, limit)
+	if n <= 0 {
+		return dst[:0]
+	}
+	if cap(dst) < n {
+		dst = make([]T, n)
+	} else {
+		dst = dst[:n]
+	}
+	first := min(n, len(q.buf)-q.head)
+	copy(dst, q.buf[q.head:q.head+first])
+	clear(q.buf[q.head : q.head+first])
+	if first < n {
+		rest := n - first
+		copy(dst[first:], q.buf[:rest])
+		clear(q.buf[:rest])
+	}
+	q.head = (q.head + n) & (len(q.buf) - 1)
+	q.count -= n
+	return dst
+}
+
+// pushFrontSlice 将超时未执行的剩余批次以O(len(items))逆推head游标归还队首，免O(N)平移
+// 入参: items 按原FIFO顺序排列的剩余任务切片
+func (q *ringQueue[T]) pushFrontSlice(items []T) {
+	n := len(items)
+	if n == 0 {
+		return
+	}
+	if q.count+n > len(q.buf) {
+		q.grow(q.count + n)
+	}
+	mask := len(q.buf) - 1
+	q.head = (q.head - n) & mask
+	first := min(n, len(q.buf)-q.head)
+	copy(q.buf[q.head:q.head+first], items[:first])
+	if first < n {
+		copy(q.buf[:n-first], items[first:])
+	}
+	q.count += n
+}
+
+// drainAll 按FIFO顺序线性取出全部剩余元素并彻底释放底层数组
+// 返回: []T 全部剩余元素
+func (q *ringQueue[T]) drainAll() []T {
+	if q.count == 0 {
+		q.buf = nil
+		q.head = 0
+		q.tail = 0
+		return nil
+	}
+	out := make([]T, q.count)
+	first := min(q.count, len(q.buf)-q.head)
+	copy(out, q.buf[q.head:q.head+first])
+	if first < q.count {
+		copy(out[first:], q.buf[:q.count-first])
+	}
+	clear(q.buf)
+	q.buf = nil
+	q.head = 0
+	q.tail = 0
+	q.count = 0
+	return out
+}
+
+// shrink 在队列排空且容量超过驻留上限时释放超大底层数组，避免长期占用堆内存
+// 入参: maxCap 允许长期驻留的最大容量
+func (q *ringQueue[T]) shrink(maxCap int) {
+	if q.count == 0 && len(q.buf) > maxCap {
+		q.buf = nil
+		q.head = 0
+		q.tail = 0
+	}
+}
+
+// push 将单条已编码RPC响应入队并返回是否需要触发微批发送唤醒
+// 入参: item RPC响应项
+// 返回: bool 是否需要唤醒发送器, bool 是否入队成功
+func (q *replyQueue) push(item replyItem) (bool, bool) {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return false, false
+	}
+	q.items.push(item)
+	needWake := !q.scheduled
+	if needWake {
+		q.scheduled = true
+	}
+	q.mu.Unlock()
+	return needWake, true
+}
+
+// clearScheduled 在唤醒投递失败时复位调度标记
+func (q *replyQueue) clearScheduled() {
+	q.mu.Lock()
+	q.scheduled = false
+	q.mu.Unlock()
+}
+
+// drainBatch 取出同页面代际且受条数与字节预算限制的一批RPC响应，仅在队列真正排空时复位调度标记
+// 入参: dst 可复用的目标切片
+// 返回: []replyItem 待发送批次, uint64 所属页面代际
+func (q *replyQueue) drainBatch(dst []replyItem) ([]replyItem, uint64) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed || q.items.len() == 0 {
+		q.scheduled = false
+		q.items.shrink(maxRetainedRingCap)
+		return dst[:0], 0
+	}
+	dst = dst[:0]
+	mask := len(q.items.buf) - 1
+	gen := q.items.buf[q.items.head].generation
+	bytes := 0
+	for q.items.count > 0 && len(dst) < maxReplyBatchCount {
+		cur := q.items.buf[q.items.head]
+		if cur.generation != gen {
+			break
+		}
+		if len(dst) > 0 && bytes+len(cur.raw) > maxReplyBatchBytes {
+			break
+		}
+		dst = append(dst, cur)
+		q.items.buf[q.items.head] = replyItem{}
+		q.items.head = (q.items.head + 1) & mask
+		q.items.count--
+		bytes += len(cur.raw)
+		if len(cur.raw) >= maxReplyBatchBytes {
+			break
+		}
+	}
+	return dst, gen
+}
+
+// close 关闭RPC响应微批队列并释放全部尚未发送的缓冲与待确认调用
+func (q *replyQueue) close() {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return
+	}
+	q.closed = true
+	q.scheduled = false
+	leftover := q.items.drainAll()
+	q.mu.Unlock()
+	releaseReplyItems(leftover, true)
 }

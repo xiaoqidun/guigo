@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -319,7 +319,7 @@ const bridgeScriptCore = `(() => {
 		const header = textEncoder.encode(JSON.stringify({args:value, parts}));
 		if (header.length > 0xffffffff) throw new RangeError("binary header too large");
 		const size = 4 + header.length + parts.reduce((total, part) => total + part.size, 0);
-		if (!hasBlob) {
+		if (!hasBlob && size <= 65536) {
 			const frame = new Uint8Array(size);
 			new DataView(frame.buffer).setUint32(0, header.length, true);
 			frame.set(header, 4);
@@ -376,6 +376,11 @@ const bridgeScriptCore = `(() => {
 		const message = event.data;
 		if (!message || typeof message !== "object") return;
 		if (message.type === "reply") settle(message);
+		else if (message.type === "replies" && Array.isArray(message.items)) {
+			for (const item of message.items) {
+				if (item && typeof item === "object") settle(item);
+			}
+		}
 		else if (message.type === "upload") pending.get(message.id)?.upload();
 		else if (message.type === "event") dispatchEvent(message.name, message.value);
 		else if (message.type === "events" && Array.isArray(message.items)) {

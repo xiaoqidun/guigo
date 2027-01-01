@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -373,10 +373,105 @@ func linuxHeaders(key, value *byte, data uintptr) {
 	}
 }
 
-// serveLinuxResource 将Resource交付给WebKit，优先走零拷贝GMemoryInputStream免管道路径并在未命中时回退管道
+// extractLinuxFileFD 提取具体*os.File底层普通文件描述符及本地路径，严禁绕过自定义流包装器且不改变句柄状态
+// 入参: body 可寻址只读流
+// 返回: int 文件描述符, string 本地路径, bool 是否提取成功
+func extractLinuxFileFD(body io.ReadSeekCloser) (int, string, bool) {
+	f, ok := body.(*os.File)
+	if !ok || f == nil {
+		return -1, "", false
+	}
+	raw, err := f.SyscallConn()
+	if err != nil {
+		return -1, "", false
+	}
+	fd := -1
+	if ctrlErr := raw.Control(func(u uintptr) { fd = int(u) }); ctrlErr != nil || fd < 0 {
+		return -1, "", false
+	}
+	return fd, f.Name(), true
+}
+
+// attachLinuxStreamOnDone 通过g_object_set_data_full将完成回调绑定至原生GInputStream销毁生命周期
+// 入参: stream 原生GInputStream句柄, onDone 流释放后回调
+// 返回: bool 是否成功绑定
+func attachLinuxStreamOnDone(stream uintptr, onDone func()) bool {
+	if onDone == nil {
+		return true
+	}
+	if stream == 0 || glib.ObjectSetDataFull == nil {
+		return false
+	}
+	holder := &pinnedLinuxBytes{onDone: onDone}
+	holder.refs.Store(1)
+	id := linuxBytesSeq.Add(1)
+	linuxPinnedBytes.Store(id, holder)
+	glib.ObjectSetDataFull(stream, "guigo-done", id, linuxCallbacks.bytesFree)
+	return true
+}
+
+// tryOpenLinuxDirectStream 对处于起始偏移的*os.File常规文件优先构造GFileInputStream，次优通过dup FD构造GUnixInputStream零拷贝直供WebKit
+// 入参: body 可寻址只读流，成功时所有权移交并关闭原Go文件句柄
+// 返回: uintptr 原生GInputStream句柄, int64 文件字节长度, bool 是否成功直供
+func tryOpenLinuxDirectStream(body io.ReadSeekCloser) (uintptr, int64, bool) {
+	f, ok := body.(*os.File)
+	if !ok || f == nil {
+		return 0, 0, false
+	}
+	cur, err := f.Seek(0, io.SeekCurrent)
+	if err != nil || cur != 0 {
+		return 0, 0, false
+	}
+	fd, path, ok := extractLinuxFileFD(f)
+	if !ok {
+		return 0, 0, false
+	}
+	var fdStat unix.Stat_t
+	if err := unix.Fstat(fd, &fdStat); err != nil || fdStat.Mode&unix.S_IFMT != unix.S_IFREG || fdStat.Size < 0 {
+		return 0, 0, false
+	}
+	size := fdStat.Size
+	if path != "" && strings.IndexByte(path, 0) < 0 && glib.FileNew != nil && glib.FileRead != nil {
+		var pathStat unix.Stat_t
+		if err := unix.Stat(path, &pathStat); err == nil && pathStat.Dev == fdStat.Dev && pathStat.Ino == fdStat.Ino && pathStat.Size == size {
+			if gfile := glib.FileNew(path); gfile != 0 {
+				var nativeErr *linuxError
+				stream := glib.FileRead(gfile, 0, &nativeErr)
+				glib.Unref(gfile)
+				if nativeErr != nil && glib.ErrorFree != nil {
+					glib.ErrorFree(nativeErr)
+				}
+				if stream != 0 {
+					_ = f.Close()
+					return stream, size, true
+				}
+			}
+		}
+	}
+	if glib.UnixInput != nil {
+		dupFd, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 0)
+		if err == nil && dupFd >= 0 {
+			if _, seekErr := unix.Seek(dupFd, 0, io.SeekStart); seekErr == nil {
+				if stream := glib.UnixInput(int32(dupFd), 1); stream != 0 {
+					_ = f.Close()
+					return stream, size, true
+				}
+			}
+			_ = unix.Close(dupFd)
+			_, _ = f.Seek(0, io.SeekStart)
+		}
+	}
+	return 0, 0, false
+}
+
+// serveLinuxResource 将Resource交付给WebKit，优先走零拷贝GMemoryInputStream与GFileInputStream/FD直供并在未命中时回退管道
 // 入参: w 管道写入器, n 所属窗口, request 原生请求, req HTTP请求, resource 资源响应
 func serveLinuxResource(w *linuxWriter, n *nativeWindow, request uintptr, req *http.Request, resource *Resource) {
 	if handled, status := n.tryDeliverLinuxMemoryResource(request, req.Method, resource); handled {
+		w.status = status
+		return
+	}
+	if handled, status := n.tryDeliverLinuxDirectResource(request, req.Method, resource); handled {
 		w.status = status
 		return
 	}
@@ -594,9 +689,14 @@ func linuxResource(request, data uintptr) {
 				return
 			}
 		}
-		if _, ok := n.options.Handler.(fileHandler); ok && strings.HasSuffix(req.URL.Path, "/index.html") {
-			req.URL.Path = strings.TrimSuffix(req.URL.Path, "index.html")
-			req.URL.RawPath = ""
+		if fh, ok := n.options.Handler.(fileHandler); ok {
+			if strings.HasSuffix(req.URL.Path, "/index.html") {
+				req.URL.Path = strings.TrimSuffix(req.URL.Path, "index.html")
+				req.URL.RawPath = ""
+			}
+			if tryServeFSStream(w, w, req, fh.fsys) {
+				return
+			}
 		}
 		n.options.Handler.ServeHTTP(w, req)
 	}()
@@ -753,10 +853,80 @@ func (n *nativeWindow) tryDeliverLinuxMemoryResource(request uintptr, method str
 	return false, status
 }
 
-// deliverLinuxResource 绕过linuxWriter与os.Pipe将Resource纯内存体零拷贝交付WebKit，非内存体或失败时按需回退管道
+// tryDeliverLinuxDirectResource 对带本地路径或FD的Resource.Body优先经GFileInputStream/GUnixInputStream零拷贝直供WebKit
+// 入参: request 原生请求对象, method HTTP方法, resource 响应资源
+// 返回: bool 是否已完成交付, int 实际提交的HTTP状态码
+func (n *nativeWindow) tryDeliverLinuxDirectResource(request uintptr, method string, resource *Resource) (bool, int) {
+	if resource.Bytes != nil || resource.Parts != nil || resource.Body == nil {
+		return false, 0
+	}
+	rawStatus := resource.StatusCode
+	if rawStatus == 0 {
+		rawStatus = http.StatusOK
+	}
+	status := normalizeLinuxStatus(rawStatus)
+	if !statusAllowsBody(rawStatus) {
+		return false, status
+	}
+	if method == http.MethodHead {
+		size, err := resource.Body.Seek(0, io.SeekEnd)
+		if err != nil || size < 0 {
+			_, _ = resource.Body.Seek(0, io.SeekStart)
+			return false, status
+		}
+		spec := linuxHeaderSpecFromResource(resource, size, false)
+		if n.respondMemoryParts(request, nil, 0, status, spec, resource.onDone, resource.onFail) {
+			_ = resource.Body.Close()
+			resource.Body = nil
+			return true, status
+		}
+		_, _ = resource.Body.Seek(0, io.SeekStart)
+		return false, status
+	}
+	if resource.onDone != nil && glib.ObjectSetDataFull == nil {
+		return false, status
+	}
+	stream, size, ok := tryOpenLinuxDirectStream(resource.Body)
+	if !ok {
+		return false, status
+	}
+	resource.Body = nil
+	if !attachLinuxStreamOnDone(stream, resource.onDone) {
+		glib.Unref(stream)
+		invokeDiscard(resource.onDone)
+		invokeDiscard(resource.onFail)
+		_ = n.enqueue(func() { n.finishResponse(request, 500, nil) })
+		return true, 500
+	}
+	spec := linuxHeaderSpecFromResource(resource, size, false)
+	if spec.header != nil {
+		spec.header = spec.header.Clone()
+	}
+	onFail := resource.onFail
+	discard := func() {
+		glib.Unref(stream)
+		invokeDiscard(onFail)
+	}
+	if err := n.enqueueCleanup(func() {
+		defer glib.Unref(stream)
+		if !n.resources[request] {
+			invokeDiscard(onFail)
+			return
+		}
+		n.respondStreamSpec(request, stream, size, status, spec)
+	}, discard); err != nil {
+		discard()
+	}
+	return true, status
+}
+
+// deliverLinuxResource 绕过linuxWriter与os.Pipe将Resource纯内存体及文件流零拷贝交付WebKit，非直供体或失败时按需回退管道
 // 入参: request 原生请求对象, method HTTP方法, reqCtx 请求上下文, resource 响应资源
 func (n *nativeWindow) deliverLinuxResource(request uintptr, method string, reqCtx context.Context, resource *Resource) {
 	if handled, _ := n.tryDeliverLinuxMemoryResource(request, method, resource); handled {
+		return
+	}
+	if handled, _ := n.tryDeliverLinuxDirectResource(request, method, resource); handled {
 		return
 	}
 	w := &linuxWriter{window: n, request: request, method: method, ctx: reqCtx, header: make(http.Header)}
@@ -926,7 +1096,7 @@ func (r *linuxInput) cancelRead() {
 // 返回: http.Header 响应头
 func (w *linuxWriter) Header() http.Header { return w.header }
 
-// ServeStream 直接流式发送可寻址只读流并负责关闭流
+// ServeStream 优先以GFileInputStream/FD零拷贝直供WebKit，不可直供时回退管道流式发送并负责关闭流
 // 入参: status 响应状态码, stream 可寻址只读流
 // 返回: error 定位或传输错误
 func (w *linuxWriter) ServeStream(status int, stream io.ReadSeekCloser) error {
@@ -949,6 +1119,27 @@ func (w *linuxWriter) ServeStream(status int, stream io.ReadSeekCloser) error {
 	}
 	if stream == nil {
 		return errors.New("missing resource body")
+	}
+	if w.method != http.MethodHead && w.window != nil {
+		if nativeStream, size, ok := tryOpenLinuxDirectStream(stream); ok {
+			if w.header.Get("Content-Length") == "" {
+				w.header.Set("Content-Length", strconv.FormatInt(size, 10))
+			}
+			normalized := normalizeLinuxStatus(status)
+			w.status = normalized
+			w.noBody = true
+			headers := w.header.Clone()
+			discard := func() { glib.Unref(nativeStream) }
+			if err := w.window.enqueueCleanup(func() {
+				defer glib.Unref(nativeStream)
+				w.window.respondStream(w.request, nativeStream, size, normalized, headers)
+			}, discard); err != nil {
+				discard()
+				w.err = err
+				return err
+			}
+			return nil
+		}
 	}
 	defer stream.Close()
 	size, err := stream.Seek(0, io.SeekEnd)
@@ -1255,6 +1446,35 @@ func (n *nativeWindow) tryRespondFast(request uintptr, method string, res *Resou
 		invokeDiscard(res.onFail)
 		n.reportError(errors.New("missing resource body"))
 		n.finishEmpty(request, 500, nil)
+		return true
+	}
+	if method == http.MethodHead {
+		if size, err := res.Body.Seek(0, io.SeekEnd); err == nil && size >= 0 {
+			_ = res.Body.Close()
+			res.Body = nil
+			stream := glib.MemoryInput()
+			defer glib.Unref(stream)
+			n.sendResponseSpec(request, stream, 0, status, linuxHeaderSpecFromResource(res, size, false))
+			invokeDiscard(res.onDone)
+			return true
+		}
+		_, _ = res.Body.Seek(0, io.SeekStart)
+		return false
+	}
+	if res.onDone != nil && glib.ObjectSetDataFull == nil {
+		return false
+	}
+	if stream, size, ok := tryOpenLinuxDirectStream(res.Body); ok {
+		res.Body = nil
+		if !attachLinuxStreamOnDone(stream, res.onDone) {
+			glib.Unref(stream)
+			invokeDiscard(res.onDone)
+			invokeDiscard(res.onFail)
+			n.finishEmpty(request, 500, nil)
+			return true
+		}
+		defer glib.Unref(stream)
+		n.sendResponseSpec(request, stream, size, status, linuxHeaderSpecFromResource(res, size, false))
 		return true
 	}
 	return false

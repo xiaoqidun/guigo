@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -50,6 +50,7 @@ const (
 	linuxHardwareAccelAlways   = 0
 	linuxHardwareAccelNever    = 1
 	glibTypeBoolean            = uintptr(20)
+	linuxReplyFlushBudget      = 4 * time.Millisecond
 )
 
 // Linux应用宿主全局运行状态、固定原生线程、代际标识、复用缓冲池与原生回调表
@@ -99,7 +100,7 @@ type nativeApp struct {
 	iconData            []byte
 	appID               uintptr
 	mu                  sync.Mutex
-	queue               []linuxJob
+	queue               ringQueue[linuxJob]
 	drain               []linuxJob
 	source              uint32
 	closed              bool
@@ -175,6 +176,7 @@ type nativeWindow struct {
 	processFailing                             bool
 	printTrack                                 printTracker
 	events                                     eventQueue
+	replies                                    replyQueue
 	webMessages                                linuxWebMessageQueue
 	resources                                  map[uintptr]bool
 	printModalDepth                            int
@@ -688,6 +690,38 @@ func linuxBridgeScript(bridgeToken, receiveToken string, maxPending int, directC
 		`const receiveToken = `+encodedReceive+`;`,
 		`const dropEnabled = false;`,
 		`const nativeFetch = window.fetch.bind(window);`,
+		`const readBlobBody = async blob => {`,
+		`if (blob.size <= 262144) return blob.arrayBuffer();`,
+		`let out = new Uint8Array(blob.size);`,
+		`let offset = 0;`,
+		`const append = chunk => {`,
+		`if (!chunk.byteLength) return;`,
+		`if (offset + chunk.byteLength > out.byteLength) {`,
+		`const grown = new Uint8Array(Math.max(out.byteLength * 2, offset + chunk.byteLength));`,
+		`grown.set(out.subarray(0, offset));`,
+		`out = grown;`,
+		`}`,
+		`out.set(chunk, offset);`,
+		`offset += chunk.byteLength;`,
+		`};`,
+		`if (typeof blob.stream === "function") {`,
+		`const reader = blob.stream().getReader();`,
+		`try {`,
+		`for (;;) {`,
+		`const {done, value} = await reader.read();`,
+		`if (done) break;`,
+		`if (value) append(value);`,
+		`}`,
+		`} finally { reader.releaseLock(); }`,
+		`} else {`,
+		`const step = 1048576;`,
+		`for (let pos = 0; pos < blob.size; pos += step) {`,
+		`const part = await blob.slice(pos, Math.min(pos + step, blob.size)).arrayBuffer();`,
+		`append(new Uint8Array(part));`,
+		`}`,
+		`}`,
+		`return offset === out.byteLength ? out : out.subarray(0, offset);`,
+		`};`,
 		`window.fetch = async (input, options) => {`,
 		`const url = new URL(input instanceof Request ? input.url : input, location.href);`,
 		`if (url.protocol === "guigo:" && url.host === "localhost") {`,
@@ -695,7 +729,7 @@ func linuxBridgeScript(bridgeToken, receiveToken string, maxPending int, directC
 		`if (options?.body instanceof Blob) {`,
 		`const headers = new Headers(options.headers ?? (input instanceof Request ? input.headers : undefined));`,
 		`if (options.body.type && !headers.has("Content-Type")) headers.set("Content-Type", options.body.type);`,
-		`options = {...options, headers, body:await options.body.arrayBuffer()};`,
+		`options = {...options, headers, body:await readBlobBody(options.body)};`,
 		`} else if (input instanceof Request && options?.body === undefined && method !== "GET" && method !== "HEAD") {`,
 		`const body = await input.clone().arrayBuffer();`,
 		`if (body.byteLength) options = {...options, body};`,
@@ -708,7 +742,7 @@ func linuxBridgeScript(bridgeToken, receiveToken string, maxPending int, directC
 		`fetch: nativeFetch,`,
 		`postMessage: message => window.webkit.messageHandlers.guigo.postMessage(JSON.stringify({...message, token: bridgeToken})),`,
 		`addEventListener: (name, listener) => { receive = listener; },`,
-		`body: blob => blob.arrayBuffer()`,
+		`body: readBlobBody`,
 		`};`,
 		`Object.defineProperty(window, "__guigoReceive", {`,
 		`value: (token, message) => { if (token === receiveToken) receive?.({data: message}); },`,
@@ -719,7 +753,7 @@ func linuxBridgeScript(bridgeToken, receiveToken string, maxPending int, directC
 	)
 }
 
-// linuxTick 使用双缓冲切片与单批条数时间预算平滑排空主线程队列，超出预算后重投空闲源
+// linuxTick 使用有界环形队列与单批条数时间预算平滑排空主线程队列，超时O(1)逆推留队首并每8条检查一次时间
 // 入参: data 应用代际标识
 // 返回: uintptr 是否继续计时
 func linuxTick(data uintptr) uintptr {
@@ -729,25 +763,16 @@ func linuxTick(data uintptr) uintptr {
 	}
 	a.mu.Lock()
 	var work []linuxJob
-	if len(a.queue) > 0 {
-		if len(a.queue) <= maxQueuedDrainBatch {
-			work = a.queue
-			a.queue = a.drain[:0]
-			a.drain = nil
-		} else {
-			work = append(a.drain[:0], a.queue[:maxQueuedDrainBatch]...)
-			a.drain = nil
-			remain := copy(a.queue, a.queue[maxQueuedDrainBatch:])
-			clear(a.queue[remain:])
-			a.queue = a.queue[:remain]
-		}
+	if a.queue.len() > 0 {
+		work = a.queue.popBatch(a.drain, maxQueuedDrainBatch)
+		a.drain = nil
 	}
 	a.source = 0
 	a.mu.Unlock()
 	deadline := time.Now().Add(maxQueuedDrainTime)
 	executed := 0
 	for i := range work {
-		if i > 0 && time.Now().After(deadline) {
+		if i > 0 && i&7 == 0 && time.Now().After(deadline) {
 			break
 		}
 		job := work[i]
@@ -765,25 +790,17 @@ func linuxTick(data uintptr) uintptr {
 		if a.closed {
 			drop = append(drop, leftover...)
 		} else {
-			existing := len(a.queue)
-			total := len(leftover) + existing
-			if cap(a.queue) < total {
-				merged := make([]linuxJob, total)
-				copy(merged, leftover)
-				copy(merged[len(leftover):], a.queue)
-				a.queue = merged
-			} else {
-				a.queue = a.queue[:total]
-				copy(a.queue[len(leftover):], a.queue[:existing])
-				copy(a.queue, leftover)
-			}
+			a.queue.pushFrontSlice(leftover)
 		}
 	}
 	clear(work)
-	if a.drain == nil && cap(work) <= 1024 {
+	if a.drain == nil && cap(work) <= maxRetainedRingCap {
 		a.drain = work[:0]
 	}
-	if !a.closed && len(a.queue) > 0 && a.source == 0 {
+	if a.queue.len() == 0 {
+		a.queue.shrink(maxRetainedRingCap)
+	}
+	if !a.closed && a.queue.len() > 0 && a.source == 0 {
 		a.source = glib.Idle(0, linuxCallbacks.tick, a.appID, 0)
 	}
 	a.mu.Unlock()
@@ -1409,7 +1426,7 @@ func (a *nativeApp) enqueueCleanup(fn, discard func()) error {
 	if a.closed {
 		return ErrClosed
 	}
-	a.queue = append(a.queue, linuxJob{run: fn, discard: discard})
+	a.queue.push(linuxJob{run: fn, discard: discard})
 	if a.source == 0 {
 		a.source = glib.Idle(0, linuxCallbacks.tick, a.appID, 0)
 	}
@@ -1445,8 +1462,8 @@ func (a *nativeApp) shutdown() {
 	first := !a.closed
 	a.closed = true
 	a.quitting = true
-	work := a.queue
-	a.queue = nil
+	work := a.queue.drainAll()
+	a.drain = nil
 	source := a.source
 	a.source = 0
 	var live []*nativeWindow
@@ -1841,6 +1858,7 @@ func (n *nativeWindow) destroy() {
 		n.clearCloseTimer()
 		n.closeRequested = false
 		n.events.close()
+		n.replies.close()
 		n.webMessages.close()
 		n.cancel()
 		if n.pageCancel != nil {
@@ -2127,10 +2145,86 @@ func (n *nativeWindow) evaluateBuffer(buf *linuxByteBuffer) {
 	runtime.KeepAlive(buf)
 }
 
-// evaluateEnvelopeAsync 在后台完成信封JSON编码与池化脚本拼接后投递GTK主线程执行
+// enqueueReply 将已编码的RPC响应压入窗口微批合包队列并合并唤醒GTK主线程求值投递
+// 入参: generation 页面代际, jb 池化JSON编码缓冲, raw 已编码JSON字节, cancelQueue 失败待取消调用队列, cancelID 失败待取消调用标识
+func (n *nativeWindow) enqueueReply(generation uint64, jb *jsonBuffer, raw []byte, cancelQueue *callQueue, cancelID string) {
+	if n.isClosed() {
+		releaseJSONBuffer(jb)
+		if cancelQueue != nil {
+			cancelQueue.remove(cancelID)
+		}
+		return
+	}
+	item := replyItem{generation: generation, cancelQueue: cancelQueue, cancelID: cancelID}
+	if len(raw) <= replyCopyThreshold {
+		copied := make([]byte, len(raw))
+		copy(copied, raw)
+		releaseJSONBuffer(jb)
+		item.raw = copied
+	} else {
+		item.raw = raw
+		item.jb = jb
+	}
+	needWake, ok := n.replies.push(item)
+	if !ok {
+		if item.jb != nil {
+			releaseJSONBuffer(item.jb)
+		}
+		if cancelQueue != nil {
+			cancelQueue.remove(cancelID)
+		}
+		return
+	}
+	if needWake {
+		if err := n.enqueue(n.flushReplies); err != nil {
+			n.replies.clearScheduled()
+			if errors.Is(err, ErrClosed) {
+				n.replies.close()
+			}
+		}
+	}
+}
+
+// flushReplies 在GTK主线程按4ms公平时间预算将同代际积压RPC响应合并为replies信封发送，超预算重投避免主循环饥饿
+func (n *nativeWindow) flushReplies() {
+	start := time.Now()
+	var batch []replyItem
+	for {
+		var generation uint64
+		batch, generation = n.replies.drainBatch(batch)
+		if len(batch) == 0 {
+			return
+		}
+		if !n.isClosed() && generation == n.generation && n.pageCtx != nil && n.pageCtx.Err() == nil {
+			jb, raw := buildReplyBatchBuffer(batch)
+			scriptBuf := n.acquireReceiveScript(raw)
+			releaseJSONBuffer(jb)
+			releaseReplyItems(batch, false)
+			n.evaluateBuffer(scriptBuf)
+			releaseLinuxScriptBuffer(scriptBuf)
+		} else {
+			releaseReplyItems(batch, true)
+		}
+		if time.Since(start) >= linuxReplyFlushBudget {
+			if err := n.enqueue(n.flushReplies); err != nil {
+				n.replies.clearScheduled()
+				if errors.Is(err, ErrClosed) {
+					n.replies.close()
+				}
+			}
+			return
+		}
+	}
+}
+
+// evaluateEnvelopeAsync 在后台完成信封JSON编码，reply类型接入微批合包，其余控制信封直接拼接脚本投递GTK主线程执行
 // 入参: generation 页面代际, reply 待发送信封, cancelQueue 失败待取消调用队列, cancelID 失败待取消调用标识
 func (n *nativeWindow) evaluateEnvelopeAsync(generation uint64, reply envelope, cancelQueue *callQueue, cancelID string) {
 	jb, raw, _ := marshalReplyBuffer(reply)
+	if reply.Type == "reply" {
+		n.enqueueReply(generation, jb, raw, cancelQueue, cancelID)
+		return
+	}
 	scriptBuf := n.acquireReceiveScript(raw)
 	releaseJSONBuffer(jb)
 	err := n.enqueueCleanup(func() {
@@ -2154,37 +2248,20 @@ func (n *nativeWindow) evaluateEnvelopeAsync(generation uint64, reply envelope, 
 	}
 }
 
-// runWebMessageCall 在后台Goroutine执行业务调用并将结果池化编码后投递GTK主线程发送
+// runWebMessageCall 在后台Goroutine执行业务调用并将结果池化编码后接入微批合包队列投递GTK主线程发送
 // 入参: calls 页面调用队列, call 待执行调用, generation 页面代际, id 调用标识
 func (n *nativeWindow) runWebMessageCall(calls *callQueue, call *pendingCall, generation uint64, id string) {
 	reply := calls.run(call, n.options.Bindings, nil, 0)
-	needAck := reply.NeedAck
+	var cancelQueue *callQueue
 	jb, raw, ok := marshalReplyBuffer(reply)
-	if needAck && !ok {
-		calls.finish(call)
-		needAck = false
-	}
-	scriptBuf := n.acquireReceiveScript(raw)
-	releaseJSONBuffer(jb)
-	err := n.enqueueCleanup(func() {
-		defer releaseLinuxScriptBuffer(scriptBuf)
-		if !n.isClosed() && generation == n.generation && n.pageCtx != nil && n.pageCtx.Err() == nil {
-			n.evaluateBuffer(scriptBuf)
-		} else if needAck {
-			calls.remove(id)
-		}
-	}, func() {
-		releaseLinuxScriptBuffer(scriptBuf)
-		if needAck {
-			calls.remove(id)
-		}
-	})
-	if err != nil {
-		releaseLinuxScriptBuffer(scriptBuf)
-		if needAck {
-			calls.remove(id)
+	if reply.NeedAck {
+		if !ok {
+			calls.finish(call)
+		} else {
+			cancelQueue = calls
 		}
 	}
+	n.enqueueReply(generation, jb, raw, cancelQueue, id)
 }
 
 // handleWebMessage 在后台工作Goroutine执行JSON反序列化、凭据校验与命令路由

@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -43,17 +43,18 @@ const (
 
 // 原生IStream分段原子槽位表、溢出表、虚函数表、标准COM接口标识与MTA任务结果Channel池
 var (
-	streamBuckets       [streamBucketCount]streamBucket
-	streamOverflowMu    sync.RWMutex
-	streamOverflow      = make(map[uintptr]*nativeStream)
-	streamOverflowCount atomic.Int32
-	streamTable         [14]uintptr
-	iidUnknown          = syscall.GUID{Data1: 0x00000000, Data2: 0x0000, Data3: 0x0000, Data4: [8]byte{0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}}
-	iidMarshal          = syscall.GUID{Data1: 0x00000003, Data2: 0x0000, Data3: 0x0000, Data4: [8]byte{0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}}
-	iidStream           = syscall.GUID{Data1: 0x0000000C, Data2: 0x0000, Data3: 0x0000, Data4: [8]byte{0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}}
-	iidSequentialStream = syscall.GUID{Data1: 0x0C733A30, Data2: 0x2A1C, Data3: 0x11CE, Data4: [8]byte{0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D}}
-	iidAgileObject      = syscall.GUID{Data1: 0x94EA2B94, Data2: 0xE9CC, Data3: 0x49E0, Data4: [8]byte{0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90}}
-	mtaDonePool         = sync.Pool{
+	streamBuckets              [streamBucketCount]streamBucket
+	streamOverflowMu           sync.RWMutex
+	streamOverflow             = make(map[uintptr]*nativeStream)
+	streamOverflowCount        atomic.Int32
+	streamTable                [14]uintptr
+	iidUnknown                 = syscall.GUID{Data1: 0x00000000, Data2: 0x0000, Data3: 0x0000, Data4: [8]byte{0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}}
+	iidMarshal                 = syscall.GUID{Data1: 0x00000003, Data2: 0x0000, Data3: 0x0000, Data4: [8]byte{0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}}
+	iidStream                  = syscall.GUID{Data1: 0x0000000C, Data2: 0x0000, Data3: 0x0000, Data4: [8]byte{0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}}
+	iidSequentialStream        = syscall.GUID{Data1: 0x0C733A30, Data2: 0x2A1C, Data3: 0x11CE, Data4: [8]byte{0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D}}
+	iidAgileObject             = syscall.GUID{Data1: 0x94EA2B94, Data2: 0xE9CC, Data3: 0x49E0, Data4: [8]byte{0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90}}
+	clsidFreeThreadedMarshaler = syscall.GUID{Data1: 0x0000033A, Data2: 0x0000, Data3: 0x0000, Data4: [8]byte{0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}}
+	mtaDonePool                = sync.Pool{
 		New: func() any {
 			return make(chan error, 1)
 		},
@@ -130,6 +131,7 @@ type responseSpool struct {
 type immutableStreamOwner struct {
 	refs   atomic.Int32
 	pool   *mtaPool
+	direct bool
 	cancel context.CancelFunc
 	onDone func()
 }
@@ -208,6 +210,19 @@ func newMTAPool(maxWorkers int) *mtaPool {
 	}
 }
 
+// createFTMDirect 优先在当前线程直接创建自由线程封送器，未初始化COM失败时回退MTA工作池
+// 入参: obj 外部COM对象指针, out 封送器输出地址, pool 可选MTA工作池
+// 返回: error 创建错误
+func createFTMDirect(obj uintptr, out **comObject, pool *mtaPool) error {
+	hr, _, _ := procCoCreateFreeThreadedMarshaler.Call(obj, uintptr(unsafe.Pointer(out)))
+	if err := hresult(hr); err == nil {
+		return nil
+	} else if pool == nil {
+		return err
+	}
+	return pool.createFTM(obj, out)
+}
+
 // newImmutableNativeStream 为不可变单块或多段只读切片直接构造零拷贝MTA原生IStream，绕过responseSpool分配与锁竞争
 // 入参: pool MTA工作池, mem 单块只读切片, parts 多段只读切片, size 总字节数, cancel 关联请求取消函数, onDone 流全部释放后回调
 // 返回: *comObject 原生流, error 创建错误
@@ -219,6 +234,13 @@ func newImmutableNativeStream(pool *mtaPool, mem []byte, parts [][]byte, size in
 		invokeDiscard(onDone)
 		return nil, ErrClosed
 	}
+	return newImmutableNativeStreamDirect(pool, mem, parts, size, cancel, onDone)
+}
+
+// newImmutableNativeStreamDirect 为不可变单块或多段只读切片零双拷直接构造分段只读IStream，支持同步直出免大块拼接与MTA切换
+// 入参: pool 可选MTA工作池, mem 单块只读切片, parts 多段只读切片, size 总字节数, cancel 关联请求取消函数, onDone 流全部释放后回调
+// 返回: *comObject 原生流, error 创建错误
+func newImmutableNativeStreamDirect(pool *mtaPool, mem []byte, parts [][]byte, size int64, cancel context.CancelFunc, onDone func()) (*comObject, error) {
 	if len(parts) > 0 {
 		total, nonEmpty, single := resourcePartsInfo(parts)
 		size = total
@@ -230,7 +252,7 @@ func newImmutableNativeStream(pool *mtaPool, mem []byte, parts [][]byte, size in
 	} else {
 		size = int64(len(mem))
 	}
-	owner := &immutableStreamOwner{pool: pool, cancel: cancel, onDone: onDone}
+	owner := &immutableStreamOwner{pool: pool, direct: true, cancel: cancel, onDone: onDone}
 	owner.refs.Store(1)
 	return owner.open(0, mem, parts, size)
 }
@@ -1149,7 +1171,13 @@ func (o *immutableStreamOwner) open(offset int64, mem []byte, parts [][]byte, si
 	stream.pin.Pin(stream)
 	p := uintptr(unsafe.Pointer(stream))
 	registerStream(p, stream)
-	if err := o.pool.createFTM(p, &stream.marshal); err != nil {
+	var err error
+	if o.direct {
+		err = createFTMDirect(p, &stream.marshal, o.pool)
+	} else {
+		err = o.pool.createFTM(p, &stream.marshal)
+	}
+	if err != nil {
 		releaseDirect(p, stream)
 		return nil, err
 	}
