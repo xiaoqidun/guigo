@@ -131,12 +131,11 @@ type responseSpool struct {
 type immutableStreamOwner struct {
 	refs   atomic.Int32
 	pool   *mtaPool
-	direct bool
 	cancel context.CancelFunc
 	onDone func()
 }
 
-// nativeStream 实现可跨线程读取和克隆的只读IStream，不可变单块与多段分片走无spool锁直读快路径
+// nativeStream 实现可跨线程读取和克隆的只读IStream，不可变单块与多段分片走无spool锁直读快路径，FTM在首次查询IID_IMarshal时懒创建
 type nativeStream struct {
 	table     *[14]uintptr
 	refs      atomic.Int32
@@ -152,7 +151,9 @@ type nativeStream struct {
 	partOff   int64
 	spool     *responseSpool
 	owner     *immutableStreamOwner
-	marshal   *comObject
+	pool      *mtaPool
+	marshalMu sync.Mutex
+	marshal   atomic.Pointer[comObject]
 	pin       runtime.Pinner
 }
 
@@ -252,7 +253,7 @@ func newImmutableNativeStreamDirect(pool *mtaPool, mem []byte, parts [][]byte, s
 	} else {
 		size = int64(len(mem))
 	}
-	owner := &immutableStreamOwner{pool: pool, direct: true, cancel: cancel, onDone: onDone}
+	owner := &immutableStreamOwner{pool: pool, cancel: cancel, onDone: onDone}
 	owner.refs.Store(1)
 	return owner.open(0, mem, parts, size)
 }
@@ -340,8 +341,8 @@ func releaseDirect(self uintptr, stream *nativeStream) uintptr {
 	}
 	if refs == 0 {
 		if unregisterStream(self, stream) {
-			release(stream.marshal)
-			stream.marshal = nil
+			release(stream.marshal.Swap(nil))
+			stream.pool = nil
 			stream.mem = nil
 			stream.parts = nil
 			if stream.owner != nil {
@@ -360,7 +361,27 @@ func releaseDirect(self uintptr, stream *nativeStream) uintptr {
 	return uintptr(refs)
 }
 
-// streamQuery 提供流接口和敏捷对象标记并隔离异常
+// ensureMarshal 在首次查询IID_IMarshal时就地懒创建自由线程封送器，未初始化COM线程回退MTA工作池
+// 入参: self 原生流地址
+// 返回: *comObject 自由线程封送器对象，失败返回nil
+func (s *nativeStream) ensureMarshal(self uintptr) *comObject {
+	if m := s.marshal.Load(); m != nil {
+		return m
+	}
+	s.marshalMu.Lock()
+	defer s.marshalMu.Unlock()
+	if m := s.marshal.Load(); m != nil {
+		return m
+	}
+	var m *comObject
+	if err := createFTMDirect(self, &m, s.pool); err != nil || m == nil {
+		return nil
+	}
+	s.marshal.Store(m)
+	return m
+}
+
+// streamQuery 提供流接口和敏捷对象标记，仅在查询IID_IMarshal时懒创建FTM并隔离异常
 // 入参: self 原生流地址, iid 接口标识, out 接口输出
 // 返回: uintptr HRESULT结果
 func streamQuery(self uintptr, iid *syscall.GUID, out *uintptr) (result uintptr) {
@@ -385,7 +406,7 @@ func streamQuery(self uintptr, iid *syscall.GUID, out *uintptr) (result uintptr)
 		return 0x80004005
 	}
 	if g == iidMarshal {
-		marshal := stream.marshal
+		marshal := stream.ensureMarshal(self)
 		if marshal == nil {
 			releaseDirect(self, stream)
 			return 0x80004002
@@ -1153,7 +1174,7 @@ func (s *responseSpool) dropStream() {
 	}
 }
 
-// open 创建共享不可变切片与所有权计数的原生IStream，调用方需预先持有refs计数
+// open 创建共享不可变切片与所有权计数的零拷贝原生IStream，延迟至IID_IMarshal首次查询再建FTM
 // 入参: offset 初始偏移, mem 单块只读切片, parts 多段只读切片, size 总字节数
 // 返回: *comObject 原生流, error 创建错误
 func (o *immutableStreamOwner) open(offset int64, mem []byte, parts [][]byte, size int64) (*comObject, error) {
@@ -1166,21 +1187,12 @@ func (o *immutableStreamOwner) open(offset int64, mem []byte, parts [][]byte, si
 		parts:     parts,
 		partIdx:   -1,
 		owner:     o,
+		pool:      o.pool,
 	}
 	stream.refs.Store(1)
 	stream.pin.Pin(stream)
 	p := uintptr(unsafe.Pointer(stream))
 	registerStream(p, stream)
-	var err error
-	if o.direct {
-		err = createFTMDirect(p, &stream.marshal, o.pool)
-	} else {
-		err = o.pool.createFTM(p, &stream.marshal)
-	}
-	if err != nil {
-		releaseDirect(p, stream)
-		return nil, err
-	}
 	return (*comObject)(unsafe.Pointer(stream)), nil
 }
 
@@ -1198,7 +1210,7 @@ func (o *immutableStreamOwner) release() {
 	}
 }
 
-// native 在并发MTA工作池创建支持跨线程封送的COM只读流
+// native 创建支持跨线程按需封送的COM只读流，免跨OS线程同步预建FTM
 // 入参: offset 初始偏移
 // 返回: *comObject 原生流, error 创建错误
 func (s *responseSpool) native(offset int64) (*comObject, error) {
@@ -1229,6 +1241,7 @@ func (s *responseSpool) native(offset int64) (*comObject, error) {
 		table:     &streamTable,
 		immutable: immutable,
 		spool:     s,
+		pool:      s.pool,
 		offset:    offset,
 		size:      size,
 		mem:       mem,
@@ -1239,9 +1252,5 @@ func (s *responseSpool) native(offset int64) (*comObject, error) {
 	stream.pin.Pin(stream)
 	p := uintptr(unsafe.Pointer(stream))
 	registerStream(p, stream)
-	if err := s.pool.createFTM(p, &stream.marshal); err != nil {
-		releaseDirect(p, stream)
-		return nil, err
-	}
 	return (*comObject)(unsafe.Pointer(stream)), nil
 }

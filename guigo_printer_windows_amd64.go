@@ -59,7 +59,7 @@ func windowsDefaultPrinter() string {
 	var size uint32
 	proc := winspool.NewProc("GetDefaultPrinterW")
 	proc.Call(0, uintptr(unsafe.Pointer(&size)))
-	if size == 0 || size > 32768 {
+	if size == 0 || int64(size) > maxCallSliceSize {
 		return ""
 	}
 	buffer := make([]uint16, size)
@@ -91,7 +91,7 @@ func windowsPrintMode(name string) ([]byte, uintptr, error) {
 	}
 	proc := winspool.NewProc("DocumentPropertiesW")
 	size, _, _ := proc.Call(0, printer, uintptr(unsafe.Pointer(wide(name))), 0, 0, 0)
-	if int32(size) < 220 || size > 1<<20 {
+	if int32(size) < 220 || int64(int32(size)) > maxCallSliceSize {
 		winspool.NewProc("ClosePrinter").Call(printer)
 		return nil, 0, fmt.Errorf("invalid printer settings size")
 	}
@@ -120,10 +120,10 @@ func enumWindowsPrinters() ([]PrinterInfo, error) {
 		return []PrinterInfo{}, nil
 	}
 	for range 3 {
-		if size > 64<<20 {
+		if int64(size) > maxCallSliceSize-7 {
 			return nil, fmt.Errorf("printer list too large")
 		}
-		buffer := make([]uint64, (size+7)/8)
+		buffer := make([]uint64, (uint64(size)+7)/8)
 		var needed uint32
 		ok, _, err := proc.Call(6, 0, 4, uintptr(unsafe.Pointer(&buffer[0])), uintptr(len(buffer)*8), uintptr(unsafe.Pointer(&needed)), uintptr(unsafe.Pointer(&count)))
 		if ok == 0 {
@@ -161,7 +161,7 @@ func windowsPrinterPapers(name string, data []byte) ([]PrintPaper, error) {
 	}
 	papers := []PrintPaper{}
 	idCount, sizeCount, nameCount := capability(2, nil), capability(3, nil), capability(16, nil)
-	if idCount > 0 && idCount < 4096 && sizeCount > 0 && sizeCount < 4096 && nameCount > 0 && nameCount < 4096 && idCount == sizeCount && idCount == nameCount {
+	if idCount > 0 && idCount == sizeCount && idCount == nameCount && int64(nameCount) <= maxCallSliceSize/64 {
 		ids := make([]uint16, idCount)
 		sizes := make([]point, sizeCount)
 		names := make([]uint16, nameCount*64)

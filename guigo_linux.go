@@ -50,7 +50,6 @@ const (
 	linuxHardwareAccelAlways   = 0
 	linuxHardwareAccelNever    = 1
 	glibTypeBoolean            = uintptr(20)
-	linuxReplyFlushBudget      = 4 * time.Millisecond
 )
 
 // Linux应用宿主全局运行状态、固定原生线程、代际标识、复用缓冲池与原生回调表
@@ -163,6 +162,12 @@ type nativeWindow struct {
 	titleCallbacksReady                        bool
 	titleInfoSet, titleUpdatePending           bool
 	titleCallbackRunning, titleCallbackPending bool
+	titleMetricsValid                          bool
+	titleControlsHeight                        int32
+	titleControlsWidths                        [2]int32
+	captionMinSet                              bool
+	captionMinWidth                            int32
+	captionMinHeight                           int32
 	pageCtx                                    context.Context
 	pageCancel                                 context.CancelFunc
 	calls                                      *callQueue
@@ -176,7 +181,9 @@ type nativeWindow struct {
 	processFailing                             bool
 	printTrack                                 printTracker
 	events                                     eventQueue
+	eventFlusher                               eventFlusher
 	replies                                    replyQueue
+	replyFlusher                               eventFlusher
 	webMessages                                linuxWebMessageQueue
 	resources                                  map[uintptr]bool
 	printModalDepth                            int
@@ -678,13 +685,13 @@ func linuxStartupTimeout(data uintptr) uintptr {
 	return 0
 }
 
-// linuxBridgeScript 适配WebKit消息入口、双向凭据校验、动态挂起上限、直通白名单与公共桥接协议
-// 入参: bridgeToken 顶层页面向宿主发送消息的随机凭据, receiveToken 宿主向页面投递消息的随机凭据, maxPending 挂起调用上限, directCalls 享有独立待处理余量的直通调用名
+// linuxBridgeScript 适配WebKit消息入口、双向凭据校验与公共桥接协议
+// 入参: bridgeToken 顶层页面向宿主发送消息的随机凭据, receiveToken 宿主向页面投递消息的随机凭据
 // 返回: string 文档初始化脚本
-func linuxBridgeScript(bridgeToken, receiveToken string, maxPending int, directCalls []string) string {
+func linuxBridgeScript(bridgeToken, receiveToken string) string {
 	encodedBridge := bridgeScriptQuoted(bridgeToken)
 	encodedReceive := bridgeScriptQuoted(receiveToken)
-	return bridgeScript(maxPending, directCalls,
+	return bridgeScript(
 		`if (location.protocol !== "guigo:" || location.host !== "localhost" || window !== window.top) return;`,
 		`const bridgeToken = `+encodedBridge+`;`,
 		`const receiveToken = `+encodedReceive+`;`,
@@ -853,10 +860,11 @@ func linuxLoadedPage(view uintptr, event int32, data uintptr) {
 				gtk.Present(n.window)
 			}
 		}
-		n.ready = true
-		if batch := n.events.setReady(true); len(batch) > 0 {
-			n.evaluateEventBatch(batch)
-			n.events.recycleBatch(batch)
+		if !n.ready {
+			n.ready = true
+			if n.events.markReady(n.generation) {
+				_ = n.wakeEvents()
+			}
 		}
 	}
 }
@@ -944,7 +952,7 @@ func linuxCloseTimeout(data uintptr) uintptr {
 	return 0
 }
 
-// linuxTitleChanged 跟踪对应窗口及原生按钮布局变化
+// linuxTitleChanged 跟踪对应窗口及原生按钮布局变化并失效测量缓存
 // 入参: object 原生对象, property 属性定义, data 用户数据
 func linuxTitleChanged(object, property, data uintptr) {
 	a := activeApp.Load()
@@ -956,11 +964,12 @@ func linuxTitleChanged(object, property, data uintptr) {
 		n = a.windowsByControl[object]
 	}
 	if n != nil && !n.isClosed() {
+		n.titleMetricsValid = false
 		n.queueTitleInfo()
 	}
 }
 
-// linuxTitlePosition 将真实GTK控件分配在内容区顶部的左右两侧
+// linuxTitlePosition 将真实GTK控件分配在内容区顶部的左右两侧，复用按钮测量缓存避免每帧双向布局死循环
 // 入参: overlay 叠放容器, child 原生控件, allocation 输出分配区域, data 用户数据
 // 返回: uintptr 是否提供分配区域
 func linuxTitlePosition(overlay, child uintptr, allocation *linuxRectangle, data uintptr) uintptr {
@@ -972,14 +981,17 @@ func linuxTitlePosition(overlay, child uintptr, allocation *linuxRectangle, data
 	if n == nil || overlay != n.captionOverlay {
 		return 0
 	}
-	height, widths := n.measureTitleControls()
+	wasValid := n.titleMetricsValid
+	height, widths := n.cachedTitleControls()
 	for side, controls := range n.captionControls {
 		if child == controls {
 			*allocation = linuxRectangle{Width: widths[side], Height: height}
 			if side == 1 {
 				allocation.X = gtk.WidgetWidth(overlay) - allocation.Width
 			}
-			n.queueTitleInfo()
+			if !wasValid || n.titleMetricsDiffer(height, widths) {
+				n.queueTitleInfo()
+			}
 			return 1
 		}
 	}
@@ -1573,6 +1585,7 @@ func (a *nativeApp) syncSystemTheme() {
 	if a.gtkReady {
 		for _, w := range a.windows {
 			if !w.isClosed() && w.titleBarColors == (TitleBarColors{}) {
+				w.titleMetricsValid = false
 				w.applyWindowTheme(dark)
 				w.queueTitleInfo()
 			}
@@ -1764,8 +1777,7 @@ func (n *nativeWindow) setup(dir string) error {
 	if webkit.RegisterMessage(n.manager, "guigo", 0) == 0 {
 		return errors.New("register script message handler")
 	}
-	_, maxPending := resolveCallLimits(n.options.MaxConcurrentCalls)
-	script := webkit.ScriptNew(linuxBridgeScript(n.bridgeToken, n.receiveToken, maxPending, n.options.DirectCalls), 1, 0, 0, 0)
+	script := webkit.ScriptNew(linuxBridgeScript(n.bridgeToken, n.receiveToken), 1, 0, 0, 0)
 	webkit.AddScript(n.manager, script)
 	webkit.ScriptUnref(script)
 	if !n.options.DevTools {
@@ -1858,7 +1870,9 @@ func (n *nativeWindow) destroy() {
 		n.clearCloseTimer()
 		n.closeRequested = false
 		n.events.close()
+		n.eventFlusher.close()
 		n.replies.close()
+		n.replyFlusher.close()
 		n.webMessages.close()
 		n.cancel()
 		if n.pageCancel != nil {
@@ -2078,7 +2092,7 @@ func (n *nativeWindow) newPage() {
 		n.pageCancel()
 	}
 	n.pageCtx, n.pageCancel = context.WithCancel(n.ctx)
-	n.calls = newCallQueue(n.pageCtx, n.options.MaxConcurrentCalls, n.options.DirectCalls)
+	n.calls = newCallQueue(n.pageCtx)
 	n.generation++
 	n.ready = false
 	n.events.setReady(false)
@@ -2105,47 +2119,36 @@ func (n *nativeWindow) markResponsiveAsync() {
 	})
 }
 
-// acquireReceiveScript 复用池化缓冲构造携带接收凭据的页面消息投递脚本字节
+// acquireReceiveScript 复用池化缓冲构造以零结尾的页面消息投递脚本字节，免purego堆复制
 // 入参: raw JSON消息字节
-// 返回: *linuxByteBuffer 池化脚本缓冲
+// 返回: *linuxByteBuffer 池化脚本缓冲，末尾附带零终止符
 func (n *nativeWindow) acquireReceiveScript(raw []byte) *linuxByteBuffer {
 	prefix := n.receivePrefix
 	if prefix == "" {
 		prefix = "window.__guigoReceive?.(" + bridgeScriptQuoted(n.receiveToken) + ","
 	}
 	buf := acquireLinuxScriptBuffer()
-	need := len(prefix) + len(raw) + 1
+	need := len(prefix) + len(raw) + 2
 	if cap(buf.data) < need {
 		buf.data = make([]byte, 0, need)
 	}
 	buf.data = append(buf.data, prefix...)
 	buf.data = append(buf.data, raw...)
-	buf.data = append(buf.data, ')')
+	buf.data = append(buf.data, ')', 0)
 	return buf
 }
 
-// receiveScript 使用预缓存接收前缀与池化缓冲构造携带接收凭据的页面消息投递脚本
-// 入参: raw JSON消息字节
-// 返回: string 可执行脚本
-func (n *nativeWindow) receiveScript(raw []byte) string {
-	buf := n.acquireReceiveScript(raw)
-	script := string(buf.data)
-	releaseLinuxScriptBuffer(buf)
-	return script
-}
-
-// evaluateBuffer 在原生主线程以零字符串拷贝方式执行池化脚本缓冲
-// 入参: buf 池化脚本缓冲
+// evaluateBuffer 在原生主线程以零字符串拷贝指针方式执行池化脚本缓冲
+// 入参: buf 末尾含零终止符的池化脚本缓冲
 func (n *nativeWindow) evaluateBuffer(buf *linuxByteBuffer) {
-	if buf == nil || len(buf.data) == 0 || n.view == 0 {
+	if buf == nil || len(buf.data) <= 1 || n.view == 0 {
 		return
 	}
-	script := unsafe.String(&buf.data[0], len(buf.data))
-	webkit.Evaluate(n.view, script, int64(len(buf.data)), 0, 0, 0, 0, 0)
+	webkit.Evaluate(n.view, &buf.data[0], int64(len(buf.data)-1), 0, 0, 0, 0, 0)
 	runtime.KeepAlive(buf)
 }
 
-// enqueueReply 将已编码的RPC响应压入窗口微批合包队列并合并唤醒GTK主线程求值投递
+// enqueueReply 将已编码的RPC响应压入窗口微批合包队列（小回复写入连续环形字节Arena）并唤醒后台双缓冲预编码循环
 // 入参: generation 页面代际, jb 池化JSON编码缓冲, raw 已编码JSON字节, cancelQueue 失败待取消调用队列, cancelID 失败待取消调用标识
 func (n *nativeWindow) enqueueReply(generation uint64, jb *jsonBuffer, raw []byte, cancelQueue *callQueue, cancelID string) {
 	if n.isClosed() {
@@ -2155,28 +2158,15 @@ func (n *nativeWindow) enqueueReply(generation uint64, jb *jsonBuffer, raw []byt
 		}
 		return
 	}
-	item := replyItem{generation: generation, cancelQueue: cancelQueue, cancelID: cancelID}
-	if len(raw) <= replyCopyThreshold {
-		copied := make([]byte, len(raw))
-		copy(copied, raw)
-		releaseJSONBuffer(jb)
-		item.raw = copied
-	} else {
-		item.raw = raw
-		item.jb = jb
-	}
-	needWake, ok := n.replies.push(item)
+	needWake, ok := n.replies.pushBytes(generation, jb, raw, cancelQueue, cancelID)
 	if !ok {
-		if item.jb != nil {
-			releaseJSONBuffer(item.jb)
-		}
 		if cancelQueue != nil {
 			cancelQueue.remove(cancelID)
 		}
 		return
 	}
 	if needWake {
-		if err := n.enqueue(n.flushReplies); err != nil {
+		if err := n.replyFlusher.wake(n.flushReplies); err != nil {
 			n.replies.clearScheduled()
 			if errors.Is(err, ErrClosed) {
 				n.replies.close()
@@ -2185,34 +2175,75 @@ func (n *nativeWindow) enqueueReply(generation uint64, jb *jsonBuffer, raw []byt
 	}
 }
 
-// flushReplies 在GTK主线程按4ms公平时间预算将同代际积压RPC响应合并为replies信封发送，超预算重投避免主循环饥饿
-func (n *nativeWindow) flushReplies() {
-	start := time.Now()
+// flushReplies 在后台Goroutine微批合并并发RPC响应、预拼装脚本缓冲并串行投递GTK主线程，释放GTK主线程开销
+// 入参: notify 入队唤醒通道, posted GTK投递完成回执通道, stop 窗口关闭停止通道
+func (n *nativeWindow) flushReplies(notify, posted, stop chan struct{}) {
+	type replyAck struct {
+		queue *callQueue
+		id    string
+	}
+	cancelAcks := func(acks []replyAck) {
+		for _, ack := range acks {
+			ack.queue.remove(ack.id)
+		}
+	}
+	signalPosted := func() {
+		select {
+		case posted <- struct{}{}:
+		default:
+		}
+	}
 	var batch []replyItem
 	for {
-		var generation uint64
-		batch, generation = n.replies.drainBatch(batch)
-		if len(batch) == 0 {
+		select {
+		case <-stop:
 			return
+		case <-notify:
 		}
-		if !n.isClosed() && generation == n.generation && n.pageCtx != nil && n.pageCtx.Err() == nil {
+		for {
+			if n.isClosed() {
+				return
+			}
+			var generation uint64
+			batch, generation = n.replies.drainBatch(batch)
+			if len(batch) == 0 {
+				break
+			}
+			var acks []replyAck
+			for i := range batch {
+				if batch[i].cancelQueue != nil {
+					acks = append(acks, replyAck{queue: batch[i].cancelQueue, id: batch[i].cancelID})
+				}
+			}
 			jb, raw := buildReplyBatchBuffer(batch)
 			scriptBuf := n.acquireReceiveScript(raw)
 			releaseJSONBuffer(jb)
-			releaseReplyItems(batch, false)
-			n.evaluateBuffer(scriptBuf)
-			releaseLinuxScriptBuffer(scriptBuf)
-		} else {
-			releaseReplyItems(batch, true)
-		}
-		if time.Since(start) >= linuxReplyFlushBudget {
-			if err := n.enqueue(n.flushReplies); err != nil {
-				n.replies.clearScheduled()
-				if errors.Is(err, ErrClosed) {
-					n.replies.close()
+			n.replies.releaseBatch(batch, false)
+			if err := n.enqueueCleanup(func() {
+				defer releaseLinuxScriptBuffer(scriptBuf)
+				defer signalPosted()
+				if !n.isClosed() && n.view != 0 && generation == n.generation && n.pageCtx != nil && n.pageCtx.Err() == nil {
+					n.evaluateBuffer(scriptBuf)
+				} else {
+					cancelAcks(acks)
 				}
+			}, func() {
+				releaseLinuxScriptBuffer(scriptBuf)
+				cancelAcks(acks)
+				signalPosted()
+			}); err != nil {
+				releaseLinuxScriptBuffer(scriptBuf)
+				cancelAcks(acks)
+				if errors.Is(err, ErrClosed) {
+					return
+				}
+				continue
 			}
-			return
+			select {
+			case <-posted:
+			case <-stop:
+				return
+			}
 		}
 	}
 }
@@ -2308,46 +2339,85 @@ func (n *nativeWindow) handleWebMessage(item linuxWebMessageItem) {
 			n.evaluateEnvelopeAsync(item.generation, envelope{Type: "upload", ID: message.ID}, calls, message.ID)
 			return
 		}
-		go n.runWebMessageCall(calls, call, item.generation, message.ID)
+		globalCallWorkers.submit(callWork{
+			run:        n.runWebMessageCall,
+			calls:      calls,
+			call:       call,
+			generation: item.generation,
+			id:         message.ID,
+		})
 	}
 }
 
-// evaluateEventBatch 在原生主线程将一批积压事件合并为单条信封并复用池化脚本缓冲一次求值发送
-// 入参: batch 待发送事件切片
-func (n *nativeWindow) evaluateEventBatch(batch [][]byte) {
-	if len(batch) == 0 || n.view == 0 {
-		return
+// flushEvents 在后台Goroutine合并事件批、预拼装脚本缓冲并串行投递GTK主线程，释放GTK主线程开销
+// 入参: notify 入队唤醒通道, posted GTK投递完成回执通道, stop 窗口关闭停止通道
+func (n *nativeWindow) flushEvents(notify, posted, stop chan struct{}) {
+	signalPosted := func() {
+		select {
+		case posted <- struct{}{}:
+		default:
+		}
 	}
-	jb, raw := buildEventBatchBuffer(batch)
-	scriptBuf := n.acquireReceiveScript(raw)
-	releaseJSONBuffer(jb)
-	n.evaluateBuffer(scriptBuf)
-	releaseLinuxScriptBuffer(scriptBuf)
+	for {
+		select {
+		case <-stop:
+			return
+		case <-notify:
+		}
+		for {
+			if n.isClosed() {
+				return
+			}
+			batch, generation := n.events.drainBatchGen()
+			if len(batch) == 0 {
+				break
+			}
+			jb, raw := buildEventBatchBuffer(batch)
+			scriptBuf := n.acquireReceiveScript(raw)
+			releaseJSONBuffer(jb)
+			n.events.recycleBatch(batch)
+			if err := n.enqueueCleanup(func() {
+				defer releaseLinuxScriptBuffer(scriptBuf)
+				defer signalPosted()
+				if !n.isClosed() && n.view != 0 && n.ready && generation == n.generation {
+					n.evaluateBuffer(scriptBuf)
+				}
+			}, func() {
+				releaseLinuxScriptBuffer(scriptBuf)
+				signalPosted()
+			}); err != nil {
+				releaseLinuxScriptBuffer(scriptBuf)
+				if errors.Is(err, ErrClosed) {
+					return
+				}
+				n.reportError(err)
+				continue
+			}
+			select {
+			case <-posted:
+			case <-stop:
+				return
+			}
+		}
+	}
 }
 
-// flushEvents 在原生主线程排空待发事件队列并批合并发送
-func (n *nativeWindow) flushEvents() {
-	if n.isClosed() || n.view == 0 {
-		return
-	}
-	batch := n.events.drainBatch()
-	if len(batch) == 0 {
-		return
-	}
-	n.evaluateEventBatch(batch)
-	n.events.recycleBatch(batch)
+// wakeEvents 唤醒后台事件批预编码Goroutine
+// 返回: error 窗口关闭错误
+func (n *nativeWindow) wakeEvents() error {
+	return n.eventFlusher.wake(n.flushEvents)
 }
 
-// emit 非阻塞将已编码事件入队并合并唤醒原生主线程
+// emit 非阻塞将已编码事件入队并合并唤醒后台事件编码循环
 // 入参: raw 已编码事件项字节
-// 返回: error 队列上限或关闭错误
+// 返回: error 关闭错误
 func (n *nativeWindow) emit(raw []byte) error {
 	if n.isClosed() {
 		return ErrClosed
 	}
 	needWake, err := n.events.push(raw)
 	if needWake {
-		if wakeErr := n.enqueue(n.flushEvents); wakeErr != nil {
+		if wakeErr := n.wakeEvents(); wakeErr != nil {
 			n.events.clearScheduled()
 			if errors.Is(wakeErr, ErrClosed) {
 				return ErrClosed
@@ -2360,39 +2430,14 @@ func (n *nativeWindow) emit(raw []byte) error {
 	return err
 }
 
-// emitContext 带上下文背压将已编码事件入队并在队满时等待原生主线程排空
-// 入参: ctx 等待上下文, raw 已编码事件项字节
+// emitContext 带上下文将已编码事件入队并合并唤醒后台事件编码循环
+// 入参: ctx 调用上下文, raw 已编码事件项字节
 // 返回: error 上下文取消或关闭错误
 func (n *nativeWindow) emitContext(ctx context.Context, raw []byte) error {
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if n.isClosed() {
-			return ErrClosed
-		}
-		needWake, waitCh, err := n.events.pushOrWait(raw)
-		if needWake {
-			if wakeErr := n.enqueue(n.flushEvents); wakeErr != nil {
-				n.events.clearScheduled()
-				if errors.Is(wakeErr, ErrClosed) {
-					return ErrClosed
-				}
-				return wakeErr
-			}
-		}
-		if err == nil {
-			return nil
-		}
-		if !errors.Is(err, ErrEventQueueFull) {
-			return err
-		}
-		select {
-		case <-waitCh:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	return n.emit(raw)
 }
 
 // activate 首次显示后请求桌面恢复最小化窗口并激活
@@ -2730,6 +2775,7 @@ func (n *nativeWindow) setTitleBarColors(colors TitleBarColors) error {
 		}
 		n.freeTitleBarColors()
 		n.titleBarColors = colors
+		n.titleMetricsValid = false
 		n.initTitleBarColors()
 		n.updateTitleInfo()
 		return nil
@@ -2824,17 +2870,38 @@ func (n *nativeWindow) measureTitleControls() (int32, [2]int32) {
 	return height, widths
 }
 
-// updateTitleInfo 更新缓存并在后台发送变化通知，避免业务回调阻塞原生线程
+// cachedTitleControls 优先返回缓存的标题栏按钮测量结果，仅在首次或状态变更失效时重新测量
+// 返回: int32 高度, [2]int32 左右原生控件宽度
+func (n *nativeWindow) cachedTitleControls() (int32, [2]int32) {
+	if !n.titleMetricsValid {
+		n.titleControlsHeight, n.titleControlsWidths = n.measureTitleControls()
+		n.titleMetricsValid = true
+	}
+	return n.titleControlsHeight, n.titleControlsWidths
+}
+
+// titleMetricsDiffer 判断当前测得的标题栏按钮几何是否与已记录状态不同
+// 入参: height 按钮栏高度, widths 左右按钮宽度
+// 返回: bool 几何是否发生变化
+func (n *nativeWindow) titleMetricsDiffer(height int32, widths [2]int32) bool {
+	return !n.titleInfoSet || n.titleInfo.Height != float64(height) || n.titleInfo.Left != float64(widths[0]) || n.titleInfo.Right != float64(widths[1])
+}
+
+// updateTitleInfo 更新缓存并在后台发送变化通知，避免业务回调阻塞原生线程与无意义重设最小尺寸
 func (n *nativeWindow) updateTitleInfo() {
 	n.titleUpdatePending = false
 	scale := gtk.ScaleFactor(n.window)
 	info := TitleBarInfo{Active: gtk.IsActive(n.window) != 0, Maximized: gtk.IsMaximized(n.window) != 0, Material: WindowSolid}
 	if n.options.TitleBar == TitleBarContent {
 		info.Colors = n.titleBarColors
-		height, widths := n.measureTitleControls()
+		height, widths := n.cachedTitleControls()
 		info.Height, info.Left, info.Right = float64(height), float64(widths[0]), float64(widths[1])
-		if n.captionOverlay != 0 {
-			gtk.Minimum(n.captionOverlay, widths[0]+widths[1], height)
+		minW := widths[0] + widths[1]
+		if n.captionOverlay != 0 && (!n.captionMinSet || n.captionMinWidth != minW || n.captionMinHeight != height) {
+			gtk.Minimum(n.captionOverlay, minW, height)
+			n.captionMinSet = true
+			n.captionMinWidth = minW
+			n.captionMinHeight = height
 		}
 	}
 	n.mu.Lock()

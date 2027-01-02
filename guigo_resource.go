@@ -29,9 +29,6 @@ import (
 	"time"
 )
 
-// maxMemStreamSize 限制纯内存原生流快路径处理的单响应字节上限
-const maxMemStreamSize = 16 << 20
-
 // unixEpochTime 标记用于过滤零值或Unix纪元修改时间的基准时间
 var unixEpochTime = time.Unix(0, 0)
 

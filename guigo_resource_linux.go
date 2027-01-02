@@ -37,7 +37,7 @@ import (
 // linuxPipeCopySize 定义非内存管道响应拷贝使用的池化大缓冲尺寸
 const linuxPipeCopySize = 256 << 10
 
-// Linux请求头同步遍历目标、零拷贝固定内存句柄表及大管道拷贝缓冲池
+// Linux请求头同步遍历目标、零拷贝固定内存句柄表、池化读写缓冲及预缓存零结尾C字符串表
 var (
 	linuxHeaderTarget http.Header
 	linuxPinnedBytes  sync.Map
@@ -48,6 +48,47 @@ var (
 			return &b
 		},
 	}
+	linuxCStringPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 0, 256)
+			return &b
+		},
+	}
+	cstrStatusTexts           [600]*byte
+	cstrEmpty                 = linuxCString("")
+	cstrGuigoDone             = linuxCString("guigo-done")
+	cstrOctetStream           = linuxCString("application/octet-stream")
+	cstrAppJSON               = linuxCString("application/json")
+	cstrTextPlain             = linuxCString("text/plain")
+	cstrTextHTML              = linuxCString("text/html; charset=utf-8")
+	cstrImageSVG              = linuxCString("image/svg+xml")
+	cstrNoStore               = linuxCString("no-store")
+	cstrBytes                 = linuxCString("bytes")
+	cstrOne                   = linuxCString("1")
+	cstrHeaderToken           = linuxCString("X-Guigo-Token")
+	cstrHeaderID              = linuxCString("X-Guigo-Id")
+	cstrHeaderName            = linuxCString("X-Guigo-Name")
+	cstrHeaderRaw             = linuxCString("X-Guigo-Raw")
+	cstrHeaderFormat          = linuxCString("X-Guigo-Format")
+	cstrHeaderLength          = linuxCString("X-Guigo-Length")
+	cstrHeaderError           = linuxCString("X-Guigo-Error")
+	cstrHeaderContentType     = linuxCString("Content-Type")
+	cstrHeaderContentLength   = linuxCString("Content-Length")
+	cstrHeaderCacheControl    = linuxCString("Cache-Control")
+	cstrHeaderETag            = linuxCString("ETag")
+	cstrHeaderRange           = linuxCString("Range")
+	cstrHeaderIfNoneMatch     = linuxCString("If-None-Match")
+	cstrHeaderIfModifiedSince = linuxCString("If-Modified-Since")
+	cstrHeaderOrigin          = linuxCString("Origin")
+	cstrHeaderReferer         = linuxCString("Referer")
+	cstrHeaderSecFetchMode    = linuxCString("Sec-Fetch-Mode")
+	cstrHeaderSecFetchDest    = linuxCString("Sec-Fetch-Dest")
+	cstrHeaderSecFetchSite    = linuxCString("Sec-Fetch-Site")
+	cstrHeaderAccept          = linuxCString("Accept")
+	cstrHeaderAcceptEncoding  = linuxCString("Accept-Encoding")
+	cstrHeaderUserAgent       = linuxCString("User-Agent")
+	cstrHeaderAcceptRanges    = linuxCString("Accept-Ranges")
+	cstrHeaderLastModified    = linuxCString("Last-Modified")
 )
 
 // fastResourceHeaders 保存Linux同步快路径按需懒加载的原生请求与SoupMessageHeaders句柄
@@ -76,13 +117,18 @@ type linuxHeaderSpec struct {
 	omitLength    bool
 }
 
-// linuxInput 持有原生请求流及取消标识
+// linuxInput 持有原生请求流、取消标识与256KiB池化预读缓冲以减少FFI调用次数
 type linuxInput struct {
-	mu     sync.Mutex
-	closed bool
-	stream uintptr
-	cancel uintptr
-	stop   func() bool
+	mu          sync.Mutex
+	closed      bool
+	activeReads int
+	stream      uintptr
+	cancel      uintptr
+	stop        func() bool
+	bufPtr      *[]byte
+	buf         []byte
+	pos         int
+	end         int
 }
 
 // linuxWriter 把HTTP响应直接写入原生管道
@@ -97,6 +143,183 @@ type linuxWriter struct {
 	pipe    *os.File
 	err     error
 	stop    func() bool
+}
+
+// init 预缓存标准HTTP状态码对应的零结尾C字符串只读指针表
+func init() {
+	for code := 200; code < len(cstrStatusTexts); code++ {
+		if text := http.StatusText(code); text != "" {
+			cstrStatusTexts[code] = linuxCString(text)
+		}
+	}
+}
+
+// linuxCString 构造以零结尾的静态只读C字符串指针，供高频FFI零拷贝复用
+// 入参: s 源字符串
+// 返回: *byte 零结尾字节指针
+func linuxCString(s string) *byte {
+	b := make([]byte, len(s)+1)
+	copy(b, s)
+	return &b[0]
+}
+
+// linuxStatusText 查表返回状态码对应的预缓存零结尾C字符串指针
+// 入参: status 已规范化HTTP状态码
+// 返回: *byte 零结尾状态文本指针
+func linuxStatusText(status int) *byte {
+	if status >= 0 && status < len(cstrStatusTexts) && cstrStatusTexts[status] != nil {
+		return cstrStatusTexts[status]
+	}
+	return cstrEmpty
+}
+
+// lookupLinuxHeaderName 返回常见HTTP头名对应的预缓存零结尾指针，未命中返回nil
+// 入参: name HTTP头名
+// 返回: *byte 预缓存零结尾指针
+func lookupLinuxHeaderName(name string) *byte {
+	switch name {
+	case "Content-Type":
+		return cstrHeaderContentType
+	case "Content-Length":
+		return cstrHeaderContentLength
+	case "Cache-Control":
+		return cstrHeaderCacheControl
+	case "ETag":
+		return cstrHeaderETag
+	case "Range":
+		return cstrHeaderRange
+	case "If-None-Match":
+		return cstrHeaderIfNoneMatch
+	case "If-Modified-Since":
+		return cstrHeaderIfModifiedSince
+	case "Origin":
+		return cstrHeaderOrigin
+	case "Referer":
+		return cstrHeaderReferer
+	case "Sec-Fetch-Mode":
+		return cstrHeaderSecFetchMode
+	case "Sec-Fetch-Dest":
+		return cstrHeaderSecFetchDest
+	case "Sec-Fetch-Site":
+		return cstrHeaderSecFetchSite
+	case "Accept":
+		return cstrHeaderAccept
+	case "Accept-Encoding":
+		return cstrHeaderAcceptEncoding
+	case "User-Agent":
+		return cstrHeaderUserAgent
+	case "Accept-Ranges":
+		return cstrHeaderAcceptRanges
+	case "Last-Modified":
+		return cstrHeaderLastModified
+	case "X-Guigo-Token":
+		return cstrHeaderToken
+	case "X-Guigo-Id":
+		return cstrHeaderID
+	case "X-Guigo-Name":
+		return cstrHeaderName
+	case "X-Guigo-Raw":
+		return cstrHeaderRaw
+	case "X-Guigo-Format":
+		return cstrHeaderFormat
+	case "X-Guigo-Length":
+		return cstrHeaderLength
+	case "X-Guigo-Error":
+		return cstrHeaderError
+	default:
+		return nil
+	}
+}
+
+// lookupLinuxHeaderValue 返回高频HTTP头值对应的预缓存零结尾指针，未命中返回nil
+// 入参: value HTTP头值
+// 返回: *byte 预缓存零结尾指针
+func lookupLinuxHeaderValue(value string) *byte {
+	switch value {
+	case "":
+		return cstrEmpty
+	case "application/octet-stream":
+		return cstrOctetStream
+	case "application/json":
+		return cstrAppJSON
+	case "text/plain":
+		return cstrTextPlain
+	case "text/html; charset=utf-8":
+		return cstrTextHTML
+	case "image/svg+xml":
+		return cstrImageSVG
+	case "no-store":
+		return cstrNoStore
+	case "bytes":
+		return cstrBytes
+	case "1":
+		return cstrOne
+	default:
+		return nil
+	}
+}
+
+// withLinuxCString 使用栈上小缓冲或池化缓冲将Go字符串临时转为零结尾C字符串，免堆分配
+// 入参: s 源字符串, fn 消费零结尾指针的回调
+func withLinuxCString(s string, fn func(*byte)) {
+	if len(s) == 0 {
+		fn(cstrEmpty)
+		return
+	}
+	if len(s) < 128 {
+		var stack [128]byte
+		copy(stack[:], s)
+		stack[len(s)] = 0
+		fn(&stack[0])
+		runtime.KeepAlive(&stack)
+		return
+	}
+	bufPtr := linuxCStringPool.Get().(*[]byte)
+	buf := append((*bufPtr)[:0], s...)
+	buf = append(buf, 0)
+	*bufPtr = buf
+	fn(&buf[0])
+	runtime.KeepAlive(bufPtr)
+	if cap(buf) <= maxPooledLinuxMsgCap {
+		*bufPtr = buf[:0]
+		linuxCStringPool.Put(bufPtr)
+	}
+}
+
+// appendLinuxHeaderKeyPtr 向SoupMessageHeaders追加已知静态零结尾键名的HTTP响应头
+// 入参: nativeHeaders 原生响应头句柄, keyPtr 零结尾键名指针, value 响应头值
+func appendLinuxHeaderKeyPtr(nativeHeaders uintptr, keyPtr *byte, value string) {
+	if valPtr := lookupLinuxHeaderValue(value); valPtr != nil {
+		webkit.HeadersAppend(nativeHeaders, keyPtr, valPtr)
+		return
+	}
+	withLinuxCString(value, func(valPtr *byte) {
+		webkit.HeadersAppend(nativeHeaders, keyPtr, valPtr)
+	})
+}
+
+// appendLinuxHeader 向SoupMessageHeaders追加HTTP响应头，优先命中静态头名与栈缓冲避免堆分配
+// 入参: nativeHeaders 原生响应头句柄, key 响应头键名, value 响应头值
+func appendLinuxHeader(nativeHeaders uintptr, key, value string) {
+	if keyPtr := lookupLinuxHeaderName(key); keyPtr != nil {
+		appendLinuxHeaderKeyPtr(nativeHeaders, keyPtr, value)
+		return
+	}
+	withLinuxCString(key, func(keyPtr *byte) {
+		appendLinuxHeaderKeyPtr(nativeHeaders, keyPtr, value)
+	})
+}
+
+// setLinuxResponseType 设置WebKit响应Content-Type，优先命中静态常量指针或栈缓冲
+// 入参: response 原生响应句柄, contentType 内容类型
+func setLinuxResponseType(response uintptr, contentType string) {
+	if ctPtr := lookupLinuxHeaderValue(contentType); ctPtr != nil {
+		webkit.ResponseType(response, ctPtr)
+		return
+	}
+	withLinuxCString(contentType, func(ctPtr *byte) {
+		webkit.ResponseType(response, ctPtr)
+	})
 }
 
 // linuxBytesFree 作为GBytes释放通知回调，在所有分片释放后解除Pin并触发完成钩子
@@ -191,7 +414,7 @@ func newLinuxPinnedStream(parts [][]byte, onDone func()) (uintptr, bool) {
 		releasePinnedLinuxBytes(holder)
 		return stream, true
 	}
-	if nonEmpty == 1 && total <= maxMemStreamSize {
+	if nonEmpty == 1 {
 		stream := newLinuxMemoryStream(single)
 		if stream != 0 {
 			invokeDiscard(onDone)
@@ -355,14 +578,31 @@ func isLinuxPeerCanceled(err error) bool {
 	return errors.Is(err, unix.EPIPE) || errors.Is(err, os.ErrClosed) || errors.Is(err, io.ErrClosedPipe)
 }
 
-// linuxRequestHeader 按名称直接查询单条WebKit请求头，避免整表枚举
+// linuxRequestHeaderPtr 按预缓存零结尾头名指针直接查询单条WebKit请求头，避免整表枚举与堆复制
+// 入参: headers 原生SoupMessageHeaders句柄, name 零结尾请求头名称指针
+// 返回: string 请求头值，不存在返回空字符串
+func linuxRequestHeaderPtr(headers uintptr, name *byte) string {
+	if headers == 0 || name == nil {
+		return ""
+	}
+	return nativeString(webkit.HeadersGetOne(headers, name))
+}
+
+// linuxRequestHeader 按名称直接查询单条WebKit请求头，优先命中静态头名指针
 // 入参: headers 原生SoupMessageHeaders句柄, name 请求头名称
 // 返回: string 请求头值，不存在返回空字符串
 func linuxRequestHeader(headers uintptr, name string) string {
 	if headers == 0 {
 		return ""
 	}
-	return nativeString(webkit.HeadersGetOne(headers, name))
+	if namePtr := lookupLinuxHeaderName(name); namePtr != nil {
+		return nativeString(webkit.HeadersGetOne(headers, namePtr))
+	}
+	var out string
+	withLinuxCString(name, func(namePtr *byte) {
+		out = nativeString(webkit.HeadersGetOne(headers, namePtr))
+	})
+	return out
 }
 
 // linuxHeaders 复制请求头到Go对象
@@ -406,7 +646,7 @@ func attachLinuxStreamOnDone(stream uintptr, onDone func()) bool {
 	holder.refs.Store(1)
 	id := linuxBytesSeq.Add(1)
 	linuxPinnedBytes.Store(id, holder)
-	glib.ObjectSetDataFull(stream, "guigo-done", id, linuxCallbacks.bytesFree)
+	glib.ObjectSetDataFull(stream, cstrGuigoDone, id, linuxCallbacks.bytesFree)
 	return true
 }
 
@@ -721,7 +961,7 @@ func (h *fastResourceHeaders) header(name string) string {
 	if h.headers == 0 || webkit.HeadersGetOne == nil {
 		return ""
 	}
-	return nativeString(webkit.HeadersGetOne(h.headers, name))
+	return linuxRequestHeader(h.headers, name)
 }
 
 // close 清空原生WebKit请求与请求头借用句柄，防止回调外误用
@@ -951,7 +1191,7 @@ func (n *nativeWindow) deliverLinuxResource(request uintptr, method string, reqC
 // 入参: request 原生请求对象, method HTTP方法, queryID 查询参数id
 func (n *nativeWindow) resourceCallFast(request uintptr, method, queryID string) {
 	rawHeaders := webkit.RequestHeaders(request)
-	token := linuxRequestHeader(rawHeaders, "X-Guigo-Token")
+	token := linuxRequestHeaderPtr(rawHeaders, cstrHeaderToken)
 	if subtle.ConstantTimeCompare([]byte(token), []byte(n.bridgeToken)) != 1 {
 		n.finishEmptySpec(request, http.StatusForbidden, linuxHeaderSpec{cacheControl: "no-store"})
 		return
@@ -968,16 +1208,16 @@ func (n *nativeWindow) resourceCallFast(request uintptr, method, queryID string)
 	meta := callRequestMeta{
 		method:        method,
 		token:         token,
-		id:            linuxRequestHeader(rawHeaders, "X-Guigo-Id"),
+		id:            linuxRequestHeaderPtr(rawHeaders, cstrHeaderID),
 		queryID:       queryID,
-		rawName:       linuxRequestHeader(rawHeaders, "X-Guigo-Name"),
-		rawMode:       linuxRequestHeader(rawHeaders, "X-Guigo-Raw") == "1",
-		format:        linuxRequestHeader(rawHeaders, "X-Guigo-Format"),
-		rawLength:     linuxRequestHeader(rawHeaders, "X-Guigo-Length"),
-		contentType:   linuxRequestHeader(rawHeaders, "Content-Type"),
+		rawName:       linuxRequestHeaderPtr(rawHeaders, cstrHeaderName),
+		rawMode:       linuxRequestHeaderPtr(rawHeaders, cstrHeaderRaw) == "1",
+		format:        linuxRequestHeaderPtr(rawHeaders, cstrHeaderFormat),
+		rawLength:     linuxRequestHeaderPtr(rawHeaders, cstrHeaderLength),
+		contentType:   linuxRequestHeaderPtr(rawHeaders, cstrHeaderContentType),
 		contentLength: -1,
 	}
-	if cl := linuxRequestHeader(rawHeaders, "Content-Length"); cl != "" {
+	if cl := linuxRequestHeaderPtr(rawHeaders, cstrHeaderContentLength); cl != "" {
 		if parsed, err := strconv.ParseInt(cl, 10, 64); err == nil && parsed >= 0 {
 			meta.contentLength = parsed
 		}
@@ -1037,7 +1277,33 @@ func (n *nativeWindow) resourcePreloaded(request uintptr, method string, res *Re
 	}()
 }
 
-// Read 读取原生流并传递取消或读取错误
+// finishRead 释放当次FFI读持有的原生句柄并在流已关闭且无活跃读时归还池化预读缓冲
+// 入参: stream 已增引原生流句柄, cancel 已增引取消对象句柄, nextPos 下次读起始偏移, nextEnd 缓冲有效尾偏移
+func (r *linuxInput) finishRead(stream, cancel uintptr, nextPos, nextEnd int) {
+	glib.Unref(stream)
+	glib.Unref(cancel)
+	r.mu.Lock()
+	r.activeReads--
+	var putPtr *[]byte
+	if r.closed {
+		if r.activeReads == 0 && r.bufPtr != nil {
+			putPtr = r.bufPtr
+			r.bufPtr = nil
+			r.buf = nil
+			r.pos = 0
+			r.end = 0
+		}
+	} else if nextEnd >= 0 {
+		r.pos = nextPos
+		r.end = nextEnd
+	}
+	r.mu.Unlock()
+	if putPtr != nil {
+		linuxPipeCopyPool.Put(putPtr)
+	}
+}
+
+// Read 读取原生流并通过256KiB池化预读缓冲批量填充以减少小块读取时的FFI次数
 // 入参: data 输出缓冲区
 // 返回: int 读取长度, error 读取错误
 func (r *linuxInput) Read(data []byte) (int, error) {
@@ -1049,37 +1315,76 @@ func (r *linuxInput) Read(data []byte) (int, error) {
 		r.mu.Unlock()
 		return 0, io.ErrClosedPipe
 	}
+	if r.pos < r.end {
+		n := copy(data, r.buf[r.pos:r.end])
+		r.pos += n
+		r.mu.Unlock()
+		return n, nil
+	}
+	r.activeReads++
 	stream, cancel := glib.Ref(r.stream), glib.Ref(r.cancel)
+	if len(data) >= linuxPipeCopySize {
+		r.mu.Unlock()
+		var nativeErr *linuxError
+		count := glib.InputRead(stream, unsafe.Pointer(&data[0]), uintptr(len(data)), cancel, &nativeErr)
+		runtime.KeepAlive(data)
+		r.finishRead(stream, cancel, 0, -1)
+		if count < 0 {
+			return 0, nativeError(nativeErr)
+		}
+		if count == 0 {
+			return 0, io.EOF
+		}
+		return int(count), nil
+	}
+	if r.bufPtr == nil {
+		r.bufPtr = linuxPipeCopyPool.Get().(*[]byte)
+		r.buf = *r.bufPtr
+	}
+	buf := r.buf
 	r.mu.Unlock()
-	defer glib.Unref(stream)
-	defer glib.Unref(cancel)
 	var nativeErr *linuxError
-	count := glib.InputRead(stream, unsafe.Pointer(&data[0]), uintptr(len(data)), cancel, &nativeErr)
-	runtime.KeepAlive(data)
+	count := glib.InputRead(stream, unsafe.Pointer(&buf[0]), uintptr(len(buf)), cancel, &nativeErr)
 	if count < 0 {
+		r.finishRead(stream, cancel, 0, 0)
 		return 0, nativeError(nativeErr)
 	}
 	if count == 0 {
+		r.finishRead(stream, cancel, 0, 0)
 		return 0, io.EOF
 	}
-	return int(count), nil
+	copied := copy(data, buf[:count])
+	r.finishRead(stream, cancel, copied, int(count))
+	return copied, nil
 }
 
-// Close 释放请求流及取消标识
+// Close 释放请求流及取消标识并在无在途FFI读时归还池化预读缓冲
 // 返回: error 关闭错误
 func (r *linuxInput) Close() error {
 	if r.stop != nil {
 		r.stop()
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.closed {
+		r.mu.Unlock()
 		return nil
 	}
 	r.closed = true
+	var putPtr *[]byte
+	if r.activeReads == 0 && r.bufPtr != nil {
+		putPtr = r.bufPtr
+		r.bufPtr = nil
+		r.buf = nil
+		r.pos = 0
+		r.end = 0
+	}
 	glib.Cancel(r.cancel)
 	glib.Unref(r.stream)
 	glib.Unref(r.cancel)
+	r.mu.Unlock()
+	if putPtr != nil {
+		linuxPipeCopyPool.Put(putPtr)
+	}
 	return nil
 }
 
@@ -1266,12 +1571,12 @@ func (w *linuxWriter) Write(data []byte) (int, error) {
 	return n, err
 }
 
-// sendResponseSpec 免克隆向WebKit提交带扁平头与可选Header映射的原生流响应
+// sendResponseSpec 免克隆向WebKit提交带扁平头与可选Header映射的原生流响应，全程使用预缓存指针与栈缓冲避免CString堆分配
 // 入参: request 请求对象, stream 原生流, size 响应长度, status 状态码, spec 响应头规格
 func (n *nativeWindow) sendResponseSpec(request, stream uintptr, size int64, status int, spec linuxHeaderSpec) {
 	response := webkit.ResponseNew(stream, size)
 	defer glib.Unref(response)
-	webkit.ResponseStatus(response, uint32(status), http.StatusText(status))
+	webkit.ResponseStatus(response, uint32(status), linuxStatusText(status))
 	nativeHeaders := webkit.HeadersNew(1)
 	contentType := ""
 	hasCC, hasETag, hasLength := false, false, false
@@ -1299,7 +1604,7 @@ func (n *nativeWindow) sendResponseSpec(request, stream uintptr, size int64, sta
 			} else if isLength {
 				hasLength = true
 			}
-			webkit.HeadersAppend(nativeHeaders, key, value)
+			appendLinuxHeader(nativeHeaders, key, value)
 		}
 	}
 	if spec.rawHeaders != "" {
@@ -1321,26 +1626,31 @@ func (n *nativeWindow) sendResponseSpec(request, stream uintptr, size int64, sta
 			} else if strings.EqualFold(key, "ETag") {
 				hasETag = true
 			}
-			webkit.HeadersAppend(nativeHeaders, key, value)
+			appendLinuxHeader(nativeHeaders, key, value)
 		})
 	}
 	if contentType == "" && spec.contentType != "" && validHeaderValue(spec.contentType) {
 		contentType = spec.contentType
-		webkit.HeadersAppend(nativeHeaders, "Content-Type", contentType)
+		appendLinuxHeaderKeyPtr(nativeHeaders, cstrHeaderContentType, contentType)
 	}
 	if !hasCC && spec.cacheControl != "" && validHeaderValue(spec.cacheControl) {
-		webkit.HeadersAppend(nativeHeaders, "Cache-Control", spec.cacheControl)
+		appendLinuxHeaderKeyPtr(nativeHeaders, cstrHeaderCacheControl, spec.cacheControl)
 	}
 	if !hasETag && spec.etag != "" && validHeaderValue(spec.etag) {
-		webkit.HeadersAppend(nativeHeaders, "ETag", spec.etag)
+		appendLinuxHeaderKeyPtr(nativeHeaders, cstrHeaderETag, spec.etag)
 	}
 	if !spec.omitLength && !hasLength && spec.contentLength >= 0 {
-		webkit.HeadersAppend(nativeHeaders, "Content-Length", strconv.FormatInt(spec.contentLength, 10))
+		var lenBuf [24]byte
+		b := strconv.AppendInt(lenBuf[:0], spec.contentLength, 10)
+		b = append(b, 0)
+		webkit.HeadersAppend(nativeHeaders, cstrHeaderContentLength, &b[0])
+		runtime.KeepAlive(&lenBuf)
 	}
 	if contentType == "" {
-		contentType = "application/octet-stream"
+		webkit.ResponseType(response, cstrOctetStream)
+	} else {
+		setLinuxResponseType(response, contentType)
 	}
-	webkit.ResponseType(response, contentType)
 	webkit.ResponseHeaders(response, nativeHeaders)
 	webkit.FinishResponse(request, response)
 }

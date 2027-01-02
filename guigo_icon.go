@@ -18,22 +18,17 @@ import (
 	"bytes"
 	"errors"
 	"image/png"
-	"io"
 	"os"
 )
 
-// iconData 读取并校验PNG图标
+// iconData 读取并校验正方形PNG图标
 // 入参: icon 内存PNG数据, iconPath PNG文件路径
 // 返回: []byte 图标数据, error 错误信息
 func iconData(icon []byte, iconPath string) ([]byte, error) {
 	data := icon
 	if iconPath != "" {
-		file, err := os.Open(iconPath)
-		if err != nil {
-			return nil, err
-		}
-		defer file.Close()
-		data, err = io.ReadAll(io.LimitReader(file, (16<<20)+1))
+		var err error
+		data, err = os.ReadFile(iconPath)
 		if err != nil {
 			return nil, err
 		}
@@ -44,15 +39,12 @@ func iconData(icon []byte, iconPath string) ([]byte, error) {
 		}
 		return nil, nil
 	}
-	if len(data) > 16<<20 {
-		return nil, errors.New("icon exceeds 16 MiB")
-	}
 	config, err := png.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
-	if config.Width != config.Height || config.Width < 1 || config.Width > 2048 {
-		return nil, errors.New("icon must be square and no larger than 2048 pixels")
+	if config.Width != config.Height || config.Width < 1 {
+		return nil, errors.New("icon must be a non-empty square PNG")
 	}
 	if _, err := png.Decode(bytes.NewReader(data)); err != nil {
 		return nil, err

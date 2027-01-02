@@ -181,7 +181,7 @@ func cupsResolvePaper(ctx context.Context, printer, paperID string, cups cupsAPI
 	if count > 0 && destinations != nil {
 		defer cups.FreeDests(count, destinations)
 	}
-	if count < 0 || count > 65536 || count > 0 && destinations == nil {
+	if count < 0 || int64(count) > maxCallSliceSize/int64(unsafe.Sizeof(cupsDestination{})) || count > 0 && destinations == nil {
 		return PrintPaper{}, fmt.Errorf("invalid CUPS destinations")
 	}
 	selected, _ := selectCUPSDestination(destinations, count, printer)
@@ -197,7 +197,7 @@ func cupsResolvePaper(ctx context.Context, printer, paperID string, cups cupsAPI
 	}
 	defer cups.FreeInfo(info)
 	mediaCount := cups.MediaCount(0, selected, info, 0)
-	if mediaCount < 0 || mediaCount > 4096 {
+	if mediaCount < 0 {
 		return PrintPaper{}, fmt.Errorf("invalid CUPS paper count")
 	}
 	for i := int32(0); i < mediaCount; i++ {
@@ -224,7 +224,7 @@ func queryCUPSPrinter(ctx context.Context, o PrintOptions, cups cupsAPI) (Printe
 	if count > 0 && destinations != nil {
 		defer cups.FreeDests(count, destinations)
 	}
-	if count < 0 || count > 65536 || count > 0 && destinations == nil {
+	if count < 0 || int64(count) > maxCallSliceSize/int64(unsafe.Sizeof(cupsDestination{})) || count > 0 && destinations == nil {
 		return PrinterProfile{}, fmt.Errorf("invalid CUPS destinations")
 	}
 	selected, defaultName := selectCUPSDestination(destinations, count, o.Printer)
@@ -254,7 +254,7 @@ func queryCUPSPrinter(ctx context.Context, o PrintOptions, cups cupsAPI) (Printe
 		p.MaxCopies = max(1, min(999, int(upper)))
 	}
 	mediaCount := cups.MediaCount(0, selected, info, 0)
-	if mediaCount < 0 || mediaCount > 4096 {
+	if mediaCount < 0 {
 		return p, fmt.Errorf("invalid CUPS paper count")
 	}
 	for i := int32(0); i < mediaCount; i++ {
@@ -365,7 +365,7 @@ func listCUPSPrinters() ([]PrinterInfo, error) {
 	if count > 0 && destinations != nil {
 		defer cups.FreeDests(count, destinations)
 	}
-	if count < 0 || count > 65536 || count > 0 && destinations == nil {
+	if count < 0 || int64(count) > maxCallSliceSize/int64(unsafe.Sizeof(cupsDestination{})) || count > 0 && destinations == nil {
 		return nil, fmt.Errorf("invalid CUPS destinations")
 	}
 	result := []PrinterInfo{}

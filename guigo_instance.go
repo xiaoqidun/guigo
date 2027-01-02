@@ -22,34 +22,27 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 )
 
-// 单实例消息体积、错误文本与默认超时上限
-const (
-	defaultInstanceLimit   = 1 << 20
-	maxInstanceLimit       = 16 << 20
-	defaultInstanceTimeout = 10 * time.Second
-	maxInstanceErrorBytes  = 4096
-)
+// defaultInstanceTimeout 定义单实例转交的默认超时时间
+const defaultInstanceTimeout = 10 * time.Second
 
 // errInstanceWindow 表示窗口已不属于当前桌面，需要重新选择接收端
 var errInstanceWindow = errors.New("instance window is not on current desktop")
 
 // InstanceOptions 定义单实例入口的标识、转交消息及匹配策略
-// Key为非空隔离键；Payload长度不得超过MaxPayloadBytes(默认1MiB，最大16MiB)
-// Window在windows/amd64上按当前虚拟桌面最近激活的同组窗口优先转交，其他平台沿用会话单实例
+// Key为非空隔离键；Window在windows/amd64上按当前虚拟桌面最近激活的同组窗口优先转交，其他平台沿用会话单实例
 // Timeout非正值默认10秒
 type InstanceOptions struct {
-	Key             string
-	Payload         []byte
-	Window          bool
-	Timeout         time.Duration
-	MaxPayloadBytes int
+	Key     string
+	Payload []byte
+	Window  bool
+	Timeout time.Duration
 }
 
 // instanceConn 提供支持截止时间的本机通信连接
@@ -71,7 +64,6 @@ type Instance struct {
 	cancel   context.CancelFunc
 	done     chan struct{}
 	timeout  time.Duration
-	limit    int
 	closed   atomic.Bool
 	once     sync.Once
 	err      error
@@ -84,14 +76,8 @@ func normalizeInstanceOptions(options InstanceOptions) (InstanceOptions, error) 
 	if options.Key == "" || strings.ContainsRune(options.Key, 0) {
 		return InstanceOptions{}, errors.New("invalid instance options")
 	}
-	if options.MaxPayloadBytes < 0 || options.MaxPayloadBytes > maxInstanceLimit {
-		return InstanceOptions{}, errors.New("invalid instance payload limit")
-	}
-	if options.MaxPayloadBytes == 0 {
-		options.MaxPayloadBytes = defaultInstanceLimit
-	}
-	if len(options.Payload) > options.MaxPayloadBytes {
-		return InstanceOptions{}, errors.New("instance payload exceeds limit")
+	if uint64(len(options.Payload)) > math.MaxUint32 {
+		return InstanceOptions{}, errors.New("instance message too large")
 	}
 	if options.Timeout <= 0 {
 		options.Timeout = defaultInstanceTimeout
@@ -143,11 +129,11 @@ func openSessionInstance(ctx context.Context, options InstanceOptions, receive f
 			return nil, err
 		}
 		if listener != nil {
-			return startInstance(ctx, listener, options.Timeout, options.MaxPayloadBytes, receive), nil
+			return startInstance(ctx, listener, options.Timeout, receive), nil
 		}
 		conn, err := dialInstance(request, address)
 		if err == nil {
-			err = forwardInstance(request, conn, options.Payload, options.MaxPayloadBytes)
+			err = forwardInstance(request, conn, options.Payload)
 			if !errors.Is(err, ErrClosed) {
 				return nil, err
 			}
@@ -163,19 +149,19 @@ func openSessionInstance(ctx context.Context, options InstanceOptions, receive f
 }
 
 // startInstance 启动入口接收循环
-// 入参: ctx 生命周期上下文, listener 接收端, timeout 单次接收超时, limit 消息字节上限, receive 接收回调
+// 入参: ctx 生命周期上下文, listener 接收端, timeout 单次接收超时, receive 接收回调
 // 返回: *Instance 实例入口
-func startInstance(ctx context.Context, listener instanceListener, timeout time.Duration, limit int, receive func(context.Context, []byte) error) *Instance {
+func startInstance(ctx context.Context, listener instanceListener, timeout time.Duration, receive func(context.Context, []byte) error) *Instance {
 	life, stop := context.WithCancel(ctx)
-	instance := &Instance{listener: listener, cancel: stop, done: make(chan struct{}), timeout: timeout, limit: limit}
+	instance := &Instance{listener: listener, cancel: stop, done: make(chan struct{}), timeout: timeout}
 	go instance.serve(life, receive)
 	return instance
 }
 
 // forwardInstance 转交消息并读取接收结果，不重发已确认或结果不明的请求
-// 入参: ctx 请求上下文, conn 本机连接, data 消息, limit 消息字节上限
+// 入参: ctx 请求上下文, conn 本机连接, data 消息
 // 返回: error 转交错误
-func forwardInstance(ctx context.Context, conn instanceConn, data []byte, limit int) error {
+func forwardInstance(ctx context.Context, conn instanceConn, data []byte) error {
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
@@ -193,10 +179,10 @@ func forwardInstance(ctx context.Context, conn instanceConn, data []byte, limit 
 	if ready[0] != 1 {
 		return errors.New("invalid instance readiness")
 	}
-	if err := writeInstanceMessage(conn, data, limit); err != nil {
+	if err := writeInstanceMessage(conn, data); err != nil {
 		return err
 	}
-	reply, err := readInstanceMessage(conn, maxInstanceErrorBytes+1)
+	reply, err := readInstanceMessage(conn)
 	if err != nil {
 		return err
 	}
@@ -226,27 +212,27 @@ func instanceHash(identity, key string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// readInstanceMessage 读取长度受限的实例消息
-// 入参: reader 数据来源, limit 消息字节上限
+// readInstanceMessage 按协议长度头读取实例消息并防止整型溢出
+// 入参: reader 数据来源
 // 返回: []byte 消息, error 读取错误
-func readInstanceMessage(reader io.Reader, limit int) ([]byte, error) {
+func readInstanceMessage(reader io.Reader) ([]byte, error) {
 	var size uint32
 	if err := binary.Read(reader, binary.LittleEndian, &size); err != nil {
 		return nil, err
 	}
-	if int64(size) > int64(limit) {
+	if int64(size) > maxCallSliceSize {
 		return nil, errors.New("instance message too large")
 	}
-	data := make([]byte, size)
+	data := make([]byte, int(size))
 	_, err := io.ReadFull(reader, data)
 	return data, err
 }
 
-// writeInstanceMessage 写入长度受限的实例消息
-// 入参: writer 数据目标, data 消息, limit 消息字节上限
+// writeInstanceMessage 按协议长度头写入实例消息并校验uint32协议长度
+// 入参: writer 数据目标, data 消息
 // 返回: error 写入错误
-func writeInstanceMessage(writer io.Writer, data []byte, limit int) error {
-	if len(data) > limit {
+func writeInstanceMessage(writer io.Writer, data []byte) error {
+	if uint64(len(data)) > math.MaxUint32 {
 		return errors.New("instance message too large")
 	}
 	if err := binary.Write(writer, binary.LittleEndian, uint32(len(data))); err != nil {
@@ -263,23 +249,6 @@ func writeInstanceMessage(writer io.Writer, data []byte, limit int) error {
 		data = data[n:]
 	}
 	return nil
-}
-
-// truncateUTF8 按UTF-8字符边界截断超长字符串
-// 入参: text 原始文本, maxBytes 最大字节数
-// 返回: string 截断后的合法UTF-8字符串
-func truncateUTF8(text string, maxBytes int) string {
-	if maxBytes <= 0 {
-		return ""
-	}
-	if len(text) <= maxBytes {
-		return text
-	}
-	end := maxBytes
-	for end > 0 && !utf8.RuneStart(text[end]) {
-		end--
-	}
-	return text[:end]
 }
 
 // Close 停止接收并释放实例入口，可重复调用，nil及零值接收者均安全
@@ -341,7 +310,7 @@ func (i *Instance) receive(ctx context.Context, conn instanceConn, receive func(
 	if _, err := conn.Write([]byte{1}); err != nil {
 		return
 	}
-	data, err := readInstanceMessage(conn, i.limit)
+	data, err := readInstanceMessage(conn)
 	if err != nil || request.Err() != nil {
 		return
 	}
@@ -361,10 +330,10 @@ func (i *Instance) receive(ctx context.Context, conn instanceConn, receive func(
 		} else if errors.Is(receiveErr, errInstanceWindow) {
 			reply[0] = 3
 		} else {
-			reply = append([]byte{1}, []byte(truncateUTF8(receiveErr.Error(), maxInstanceErrorBytes))...)
+			reply = append([]byte{1}, receiveErr.Error()...)
 		}
 	}
-	if writeInstanceMessage(conn, reply, maxInstanceErrorBytes+1) == nil {
+	if writeInstanceMessage(conn, reply) == nil {
 		var accepted [1]byte
 		_, _ = io.ReadFull(conn, accepted[:])
 	}

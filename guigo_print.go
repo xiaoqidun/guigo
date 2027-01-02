@@ -228,7 +228,7 @@ func printPageRanges(value string) ([][2]int32, error) {
 	if value == "" {
 		return nil, nil
 	}
-	if len(value) > 4096 || strings.Trim(value, "0123456789,- ") != "" {
+	if strings.Trim(value, "0123456789,- ") != "" {
 		return nil, errors.New("invalid print page range")
 	}
 	var ranges [][2]int32

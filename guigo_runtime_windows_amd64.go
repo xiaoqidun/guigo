@@ -99,7 +99,7 @@ func runtimeRegistryString(key syscall.Handle, name string) (string, error) {
 	if err := syscall.RegQueryValueEx(key, wide(name), nil, &kind, nil, &size); err != nil {
 		return "", err
 	}
-	if kind != syscall.REG_SZ || size < 2 || size > 65536 || size%2 != 0 {
+	if kind != syscall.REG_SZ || size < 2 || size%2 != 0 || int64(size/2) > maxCallSliceSize {
 		return "", fmt.Errorf("invalid runtime registry value: %s", name)
 	}
 	data := make([]uint16, size/2)

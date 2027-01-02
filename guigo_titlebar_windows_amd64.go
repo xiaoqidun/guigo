@@ -472,9 +472,13 @@ func (n *nativeWindow) applyTitleBarMetricsSnapshot(client rect, zoomed, visible
 	n.lastZoomed = zoomed
 	n.lastVisible = visible
 	n.cachedTitleHeight = height
+	if visH := max(0, client.Bottom-offset); visH >= height || n.cachedRawTitleHeight == 0 {
+		n.cachedRawTitleHeight = height
+	}
 	n.cachedTitleBorder = border
 	n.cachedTitleOffset = offset
 	n.cachedButtonsRect = buttons
+	n.cachedButtonsWidth = buttons.Right - buttons.Left
 	n.cachedButtonRects = buttonRects
 	n.cachedButtonsExact = exact
 	n.titleBarCacheValid = true
@@ -657,19 +661,44 @@ func (n *nativeWindow) layoutTitleBarWith(recheck bool) error {
 		return nil
 	}
 	if recheck || !n.titleBarCacheValid || n.lastClientRect != client || n.lastDPI != n.dpi || n.lastZoomed != zoomed || n.lastVisible != visible {
-		if !n.titleBarApplied || n.appliedDPI != n.dpi || n.appliedZoomed != zoomed {
-			border := n.titleBarBorder()
-			offset := int32(0)
-			if zoomed {
-				offset = border
+		if n.titleBarInSizeMove && !recheck && n.titleBarCacheValid && n.lastDPI == n.dpi && n.lastZoomed == zoomed && n.lastVisible == visible {
+			visW := max(0, client.Right)
+			visH := max(0, client.Bottom-n.cachedTitleOffset)
+			rawH := n.cachedRawTitleHeight
+			if rawH == 0 {
+				rawH = n.cachedTitleHeight
 			}
-			if err := n.extendWindowFrameWith(offset, border); err != nil {
-				return err
+			height := min(visH, rawH)
+			dx := visW - max(0, n.lastClientRect.Right)
+			buttons := rect{Left: max(0, visW-n.cachedButtonsWidth), Right: visW, Bottom: height}
+			buttonRects := n.cachedButtonRects
+			if dx != 0 {
+				for i := range buttonRects {
+					if buttonRects[i].Right > buttonRects[i].Left {
+						buttonRects[i].Left += dx
+						buttonRects[i].Right += dx
+					}
+				}
 			}
+			n.lastClientRect = client
+			n.cachedTitleHeight = height
+			n.cachedButtonsRect = buttons
+			n.cachedButtonRects = buttonRects
+		} else {
+			if !n.titleBarApplied || n.appliedDPI != n.dpi || n.appliedZoomed != zoomed {
+				border := n.titleBarBorder()
+				offset := int32(0)
+				if zoomed {
+					offset = border
+				}
+				if err := n.extendWindowFrameWith(offset, border); err != nil {
+					return err
+				}
+			}
+			n.cachedButtonsRetried = false
+			height, border, offset, buttons, buttonRects, exact := n.computeTitleBarMetrics(client, zoomed, visible)
+			n.applyTitleBarMetricsSnapshot(client, zoomed, visible, height, border, offset, buttons, buttonRects, exact)
 		}
-		n.cachedButtonsRetried = false
-		height, border, offset, buttons, buttonRects, exact := n.computeTitleBarMetrics(client, zoomed, visible)
-		n.applyTitleBarMetricsSnapshot(client, zoomed, visible, height, border, offset, buttons, buttonRects, exact)
 	}
 	if n.titleBarApplied && n.appliedClientRect == client && n.appliedDPI == n.dpi && n.appliedZoomed == zoomed && n.appliedVisible == visible && n.appliedTitleHeight == n.cachedTitleHeight && n.appliedButtonsRect == n.cachedButtonsRect {
 		return nil
@@ -732,16 +761,16 @@ func (n *nativeWindow) positionTitleBarWindows(offset int32, bounds rect) error 
 	return nil
 }
 
-// applyContentWindowRegion 仅在内容区或系统按钮区域几何实际变化时重建并应用WebView宿主窗口区域
+// applyContentWindowRegion 仅在内容区或系统按钮几何实际变化时重建并应用WebView宿主窗口区域，拖拽缩放中按钮坐标未变且缩小时延迟GDI重建
 // 入参: bounds 内容客户区, buttons 系统按钮保留区
 // 返回: error 区域错误
 func (n *nativeWindow) applyContentWindowRegion(bounds, buttons rect) error {
-	if n.contentRgnApplied && n.contentRgnButtons == buttons {
-		if n.contentRgnBounds == bounds {
+	if n.contentRgnApplied {
+		if n.contentRgnBounds == bounds && n.contentRgnButtons == buttons {
 			n.contentRgnDeferred = false
 			return nil
 		}
-		if n.titleBarInSizeMove && bounds.Right <= n.contentRgnBounds.Right && bounds.Bottom <= n.contentRgnBounds.Bottom {
+		if n.titleBarInSizeMove && n.contentRgnButtons == buttons && bounds.Right <= n.contentRgnBounds.Right && bounds.Bottom <= n.contentRgnBounds.Bottom {
 			n.contentRgnDeferred = true
 			return nil
 		}
@@ -951,6 +980,9 @@ func (n *nativeWindow) titleBarProc(hwnd, msg, wparam, lparam uintptr) (uintptr,
 	}
 	if msg == 0x232 {
 		n.titleBarInSizeMove = false
+		if n.moveNotifyPending || n.moveNotifyTimerArmed {
+			n.flushMoveNotify()
+		}
 		if n.syncDPI() {
 			n.titleBarDPIDirty = true
 		}

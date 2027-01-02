@@ -27,38 +27,61 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
-// 可寻址切片上限、单块读取尺寸、提前取消ID缓冲容量、通知队列容量、直通待处理余量与JSON临时读缓冲尺寸
+// 可寻址切片上限、单块读取尺寸、JSON临时读缓冲尺寸与复用Worker空闲超时
 const (
 	maxCallSliceSize    int64 = int64(int(^uint(0) >> 1))
 	binaryCallChunkSize       = 1 << 20
-	maxPreCanceledIDs         = 1024
-	maxNotifyQueue            = 1024
-	maxDirectPending          = 64
 	jsonReadPoolSize          = 64 << 10
+	callWorkerIdleTTL         = 5 * time.Second
 )
 
-// jsonReadPool 复用读入JSON参数与二进制调用头使用的64KiB临时缓冲
-var jsonReadPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, jsonReadPoolSize)
-		return &b
-	},
+var (
+	// jsonReadPool 复用读入JSON参数与二进制调用头使用的64KiB临时缓冲
+	jsonReadPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, jsonReadPoolSize)
+			return &b
+		},
+	}
+	// globalCallWorkers 复用RPC执行Worker
+	globalCallWorkers = newCallWorkerPool()
+)
+
+// callWork 保存待复用Worker池执行的单个RPC调用或异步释放任务，免闭包堆分配
+type callWork struct {
+	run        func(*callQueue, *pendingCall, uint64, string)
+	discard    func()
+	calls      *callQueue
+	call       *pendingCall
+	generation uint64
+	id         string
 }
 
-// callQueue 管理当前页面的调用、并发上限及单向异步通知队列
+// callWorker 保存单个可复用RPC执行Goroutine的任务通道
+type callWorker struct {
+	ch chan callWork
+}
+
+// callWorkerPool 提供无并发硬上限、LIFO热复用且空闲自动回收的RPC执行Worker池
+type callWorkerPool struct {
+	mu      sync.Mutex
+	idle    []*callWorker
+	maxIdle int
+	idleTTL time.Duration
+}
+
+// callQueue 管理当前页面的调用及单向异步保序通知队列
 type callQueue struct {
-	mu           sync.Mutex
-	ctx          context.Context
-	items        map[string]*pendingCall
-	canceled     map[string]int
-	canceledRing []string
-	canceledPos  int
-	slots        chan struct{}
-	maxPending   int
-	direct       map[string]struct{}
-	notifyCh     chan notifyMessage
+	mu            sync.Mutex
+	ctx           context.Context
+	items         map[string]*pendingCall
+	canceled      map[string]struct{}
+	notifyQueue   ringQueue[notifyMessage]
+	notifyWake    chan struct{}
+	notifyStarted bool
 }
 
 // notifyMessage 保存待后台异步解码与派发的页面单向通知
@@ -130,36 +153,22 @@ func PageContext(ctx context.Context) context.Context {
 	return ctx
 }
 
-// resolveCallLimits 计算页面调用并发上限与挂起队列上限
-// 入参: maxConcurrent 期望并发上限，非正值使用默认值
-// 返回: int 并发上限, int 挂起队列上限
-func resolveCallLimits(maxConcurrent int) (int, int) {
-	if maxConcurrent <= 0 {
-		maxConcurrent = max(32, runtime.GOMAXPROCS(0)*2)
+// newCallWorkerPool 创建空闲容量自适应的复用RPC执行Worker池
+// 返回: *callWorkerPool 复用Worker池
+func newCallWorkerPool() *callWorkerPool {
+	return &callWorkerPool{
+		maxIdle: max(8, runtime.GOMAXPROCS(0)*2),
+		idleTTL: callWorkerIdleTTL,
 	}
-	return maxConcurrent, max(128, maxConcurrent*4)
 }
 
 // newCallQueue 创建页面调用队列
-// 入参: ctx 页面上下文, maxConcurrent 并发上限，非正值使用默认值, directCalls 跳过并发槽的轻量调用名
+// 入参: ctx 页面上下文
 // 返回: *callQueue 调用队列
-func newCallQueue(ctx context.Context, maxConcurrent int, directCalls []string) *callQueue {
-	maxConcurrent, maxPending := resolveCallLimits(maxConcurrent)
-	var direct map[string]struct{}
-	if len(directCalls) > 0 {
-		direct = make(map[string]struct{}, len(directCalls))
-		for _, name := range directCalls {
-			if name != "" {
-				direct[name] = struct{}{}
-			}
-		}
-	}
+func newCallQueue(ctx context.Context) *callQueue {
 	return &callQueue{
-		ctx:        ctx,
-		items:      make(map[string]*pendingCall),
-		slots:      make(chan struct{}, maxConcurrent),
-		maxPending: maxPending,
-		direct:     direct,
+		ctx:   ctx,
+		items: make(map[string]*pendingCall),
 	}
 }
 
@@ -171,6 +180,18 @@ func invokeDiscard(fn func()) {
 	}
 	defer func() { _ = recover() }()
 	fn()
+}
+
+// asyncDiscard 将业务释放回调包装为通过复用Worker池异步执行，避免阻塞原生UI或COM/GTK释放栈
+// 入参: fn 业务释放回调
+// 返回: func() 异步释放回调，入参为空时返回nil
+func asyncDiscard(fn func()) func() {
+	if fn == nil {
+		return nil
+	}
+	return func() {
+		globalCallWorkers.submit(callWork{discard: fn})
+	}
 }
 
 // marshalJSONValueBuffer 以不转义HTML的方式将单个JSON值编码到池化缓冲并隔离编码异常
@@ -264,10 +285,10 @@ func readJSONCall(ctx context.Context, body io.Reader, size int64) (any, error) 
 	return decodeJSONArgs(data)
 }
 
-// readBinaryCallBytes 直接从内存切片解码二进制调用帧并拷贝各二进制分片
-// 入参: ctx 调用上下文, raw 完整二进制帧字节
+// decodeBinaryCallBytes 从内存切片解码二进制调用帧，按copyParts决定零拷贝切分或安全复制
+// 入参: ctx 调用上下文, raw 完整二进制帧字节, copyParts 是否拷贝各分片以脱离池化缓冲
 // 返回: any 参数, error 解码错误
-func readBinaryCallBytes(ctx context.Context, raw []byte) (any, error) {
+func decodeBinaryCallBytes(ctx context.Context, raw []byte, copyParts bool) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -292,8 +313,13 @@ func readBinaryCallBytes(ctx context.Context, raw []byte) (any, error) {
 		if part.Size < 0 || part.Size > remaining || part.Size > maxCallSliceSize {
 			return nil, errors.New("invalid binary size")
 		}
-		data := make([]byte, int(part.Size))
-		copy(data, raw[offset:offset+part.Size])
+		var data []byte
+		if copyParts {
+			data = make([]byte, int(part.Size))
+			copy(data, raw[offset:offset+part.Size])
+		} else {
+			data = raw[offset : offset+part.Size : offset+part.Size]
+		}
 		if err := assignBinary(&packet.Args, part.Path, data); err != nil {
 			return nil, err
 		}
@@ -571,11 +597,6 @@ func buildCallRawResource(outcome callOutcome) *Resource {
 		} else if !headerHasValidKey(header, "Content-Type") {
 			ct = "application/octet-stream"
 		}
-		var onDone func()
-		if outcome.discard != nil {
-			discard := outcome.discard
-			onDone = func() { go invokeDiscard(discard) }
-		}
 		return &Resource{
 			StatusCode:   http.StatusOK,
 			Header:       header,
@@ -583,7 +604,7 @@ func buildCallRawResource(outcome callOutcome) *Resource {
 			CacheControl: "no-store",
 			Bytes:        outcome.rawBytes,
 			Parts:        outcome.rawParts,
-			onDone:       onDone,
+			onDone:       asyncDiscard(outcome.discard),
 		}
 	}
 	jb, data, ok := marshalJSONValueBuffer(outcome.reply.Value)
@@ -600,11 +621,6 @@ func buildCallRawResource(outcome callOutcome) *Resource {
 		}
 	}
 	header := replaceHeaderKey(outcome.header, "Content-Type", "application/json")
-	var onFail func()
-	if outcome.discard != nil {
-		discard := outcome.discard
-		onFail = func() { go invokeDiscard(discard) }
-	}
 	return &Resource{
 		StatusCode:   http.StatusOK,
 		Header:       header,
@@ -612,21 +628,87 @@ func buildCallRawResource(outcome callOutcome) *Resource {
 		CacheControl: "no-store",
 		Bytes:        data,
 		onDone:       func() { releaseJSONBuffer(jb) },
-		onFail:       onFail,
+		onFail:       asyncDiscard(outcome.discard),
 	}
 }
 
-// pendingLimit 返回指定调用允许的待处理上限，直通调用享有独立余量
-// 入参: name 调用方法名
-// 返回: int 待处理上限
-func (q *callQueue) pendingLimit(name string) int {
-	if _, ok := q.direct[name]; ok {
-		return q.maxPending + maxDirectPending
+// submit 将RPC调用无阻塞派发给空闲复用Worker，无空闲时按需新建执行
+// 入参: work 待执行RPC任务
+func (p *callWorkerPool) submit(work callWork) {
+	p.mu.Lock()
+	if n := len(p.idle); n > 0 {
+		worker := p.idle[n-1]
+		p.idle[n-1] = nil
+		p.idle = p.idle[:n-1]
+		p.mu.Unlock()
+		worker.ch <- work
+		return
 	}
-	return q.maxPending
+	p.mu.Unlock()
+	worker := &callWorker{ch: make(chan callWork, 1)}
+	go p.serve(worker, work)
 }
 
-// add 登记调用并限制待处理数量
+// serve 循环执行RPC任务并在空闲超时后安全退出，防止超时摘除与派发竞态
+// 入参: worker 当前Worker对象, first 首个待执行任务
+func (p *callWorkerPool) serve(worker *callWorker, first callWork) {
+	work := first
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		if work.run != nil {
+			work.run(work.calls, work.call, work.generation, work.id)
+		} else {
+			invokeDiscard(work.discard)
+		}
+		work = callWork{}
+		p.mu.Lock()
+		if len(p.idle) >= p.maxIdle {
+			p.mu.Unlock()
+			return
+		}
+		p.idle = append(p.idle, worker)
+		p.mu.Unlock()
+		if timer == nil {
+			timer = time.NewTimer(p.idleTTL)
+		} else {
+			timer.Reset(p.idleTTL)
+		}
+		select {
+		case work = <-worker.ch:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		case <-timer.C:
+			p.mu.Lock()
+			removed := false
+			for i := len(p.idle) - 1; i >= 0; i-- {
+				if p.idle[i] == worker {
+					last := len(p.idle) - 1
+					p.idle[i] = p.idle[last]
+					p.idle[last] = nil
+					p.idle = p.idle[:last]
+					removed = true
+					break
+				}
+			}
+			p.mu.Unlock()
+			if removed {
+				return
+			}
+			work = <-worker.ch
+		}
+	}
+}
+
+// add 登记调用
 // 入参: message 请求消息
 // 返回: *pendingCall 已登记调用, error 登记错误
 func (q *callQueue) add(message envelope) (*pendingCall, error) {
@@ -637,9 +719,6 @@ func (q *callQueue) add(message envelope) (*pendingCall, error) {
 	}
 	if message.ID == "" || message.Name == "" || q.items[message.ID] != nil {
 		return nil, errors.New("invalid call")
-	}
-	if len(q.items) >= q.pendingLimit(message.Name) {
-		return nil, errors.New("too many pending calls")
 	}
 	ctx, cancel := context.WithCancel(context.WithValue(q.ctx, pageContextKey{}, q.ctx))
 	call := &pendingCall{ctx: ctx, cancel: cancel, message: message}
@@ -659,15 +738,9 @@ func (q *callQueue) startCall(id, name string, binary bool) (*pendingCall, error
 	if id == "" || name == "" || q.items[id] != nil {
 		return nil, errors.New("invalid call")
 	}
-	if idx, canceled := q.canceled[id]; canceled {
+	if _, canceled := q.canceled[id]; canceled {
 		delete(q.canceled, id)
-		if idx >= 0 && idx < len(q.canceledRing) && q.canceledRing[idx] == id {
-			q.canceledRing[idx] = ""
-		}
 		return nil, context.Canceled
-	}
-	if len(q.items) >= q.pendingLimit(name) {
-		return nil, errors.New("too many pending calls")
 	}
 	ctx, cancel := context.WithCancel(context.WithValue(q.ctx, pageContextKey{}, q.ctx))
 	call := &pendingCall{
@@ -701,7 +774,7 @@ func (q *callQueue) take(id string) *pendingCall {
 	return call
 }
 
-// remove 取消调用并移除未执行请求，尚未登记的标识记入有界提前取消集
+// remove 取消调用并移除未执行请求，尚未登记的标识记入提前取消集合
 // 入参: id 请求标识
 func (q *callQueue) remove(id string) {
 	q.mu.Lock()
@@ -717,25 +790,9 @@ func (q *callQueue) remove(id string) {
 		return
 	}
 	if q.canceled == nil {
-		q.canceled = make(map[string]int, 16)
-		q.canceledRing = make([]string, 0, maxPreCanceledIDs)
+		q.canceled = make(map[string]struct{}, 16)
 	}
-	if _, exists := q.canceled[id]; exists {
-		return
-	}
-	var slot int
-	if len(q.canceledRing) < maxPreCanceledIDs {
-		slot = len(q.canceledRing)
-		q.canceledRing = append(q.canceledRing, id)
-	} else {
-		slot = q.canceledPos
-		if evicted := q.canceledRing[slot]; evicted != "" {
-			delete(q.canceled, evicted)
-		}
-		q.canceledRing[slot] = id
-		q.canceledPos = (q.canceledPos + 1) % maxPreCanceledIDs
-	}
-	q.canceled[id] = slot
+	q.canceled[id] = struct{}{}
 }
 
 // accept 确认页面已接收结果并移交资源所有权
@@ -764,7 +821,7 @@ func (q *callQueue) finish(call *pendingCall) {
 	invokeDiscard(discard)
 }
 
-// enqueueNotify 非阻塞将页面单向通知投递至异步保序队列，队列满或页面取消时安全丢弃
+// enqueueNotify 非阻塞将页面单向通知投递至无界异步保序队列，页面取消时安全忽略
 // 入参: name 通知名称, raw 原始JSON参数, handler 业务通知回调, onError 错误报告回调
 // 返回: bool 是否成功入队
 func (q *callQueue) enqueueNotify(name string, raw json.RawMessage, handler func(context.Context, string, any), onError func(error)) bool {
@@ -776,33 +833,57 @@ func (q *callQueue) enqueueNotify(name string, raw json.RawMessage, handler func
 		q.mu.Unlock()
 		return false
 	}
-	ch := q.notifyCh
-	if ch == nil {
-		ch = make(chan notifyMessage, maxNotifyQueue)
-		q.notifyCh = ch
-		go q.runNotifyLoop(ch, handler, onError)
+	q.notifyQueue.push(notifyMessage{name: name, raw: raw})
+	if !q.notifyStarted {
+		q.notifyStarted = true
+		q.notifyWake = make(chan struct{}, 1)
+		go q.runNotifyLoop(q.notifyWake, handler, onError)
 	}
+	wake := q.notifyWake
 	q.mu.Unlock()
 	select {
-	case ch <- notifyMessage{name: name, raw: raw}:
-		return true
+	case wake <- struct{}{}:
 	default:
-		return false
 	}
+	return true
 }
 
 // runNotifyLoop 在后台Goroutine按到达顺序解码并派发页面单向通知，页面上下文取消后自动退出
-// 入参: ch 通知队列, handler 业务通知回调, onError 错误报告回调
-func (q *callQueue) runNotifyLoop(ch chan notifyMessage, handler func(context.Context, string, any), onError func(error)) {
+// 入参: wake 通知队列唤醒通道, handler 业务通知回调, onError 错误报告回调
+func (q *callQueue) runNotifyLoop(wake chan struct{}, handler func(context.Context, string, any), onError func(error)) {
 	ctx := context.WithValue(q.ctx, pageContextKey{}, q.ctx)
+	var batch []notifyMessage
 	for {
-		select {
-		case <-ctx.Done():
+		q.mu.Lock()
+		if ctx.Err() != nil {
+			q.notifyQueue.drainAll()
+			q.mu.Unlock()
 			return
-		case msg := <-ch:
+		}
+		batch = q.notifyQueue.popBatch(batch, maxQueuedDrainBatch)
+		if len(batch) == 0 {
+			q.notifyQueue.shrink(maxRetainedRingCap)
+			q.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				q.mu.Lock()
+				q.notifyQueue.drainAll()
+				q.mu.Unlock()
+				return
+			case <-wake:
+			}
+			continue
+		}
+		q.mu.Unlock()
+		for i := range batch {
 			if ctx.Err() != nil {
+				clear(batch)
+				q.mu.Lock()
+				q.notifyQueue.drainAll()
+				q.mu.Unlock()
 				return
 			}
+			msg := batch[i]
 			value, err := decodeJSONArgs(msg.raw)
 			if err != nil {
 				if onError != nil {
@@ -819,20 +900,21 @@ func (q *callQueue) runNotifyLoop(ch chan notifyMessage, handler func(context.Co
 				handler(ctx, msg.name, value)
 			}()
 		}
+		clear(batch)
 	}
 }
 
-// runCall 等待执行额度、解码请求参数并调用业务处理器，按需标记NeedAck或提取原始直出结果
+// runCall 解码请求参数并调用业务处理器，按需标记NeedAck或提取原始直出结果
 // 入参: call 待执行调用, bindings 方法集合, body 请求流, size 请求长度, jsonBody 是否JSON参数, rawMode 是否原始响应模式
 // 返回: callOutcome 调用结果
 func (q *callQueue) runCall(call *pendingCall, bindings map[string]HandlerFunc, body io.Reader, size int64, jsonBody bool, rawMode bool) callOutcome {
-	return q.runCallData(call, bindings, body, nil, size, jsonBody, rawMode)
+	return q.runCallData(call, bindings, body, nil, false, size, jsonBody, rawMode)
 }
 
 // runCallData 支持流式或内联内存切片参数解码，在后台Goroutine反序列化参数并调用业务处理器
-// 入参: call 待执行调用, bindings 方法集合, body 请求流, inlineBytes 已内联请求体字节, size 请求长度, jsonBody 是否JSON参数, rawMode 是否原始响应模式
+// 入参: call 待执行调用, bindings 方法集合, body 请求流, inlineBytes 已内联请求体字节, inlinePooled 内联字节是否来自池化缓冲, size 请求长度, jsonBody 是否JSON参数, rawMode 是否原始响应模式
 // 返回: callOutcome 调用结果
-func (q *callQueue) runCallData(call *pendingCall, bindings map[string]HandlerFunc, body io.Reader, inlineBytes []byte, size int64, jsonBody bool, rawMode bool) callOutcome {
+func (q *callQueue) runCallData(call *pendingCall, bindings map[string]HandlerFunc, body io.Reader, inlineBytes []byte, inlinePooled bool, size int64, jsonBody bool, rawMode bool) callOutcome {
 	delivered := false
 	defer func() {
 		if !delivered {
@@ -842,14 +924,7 @@ func (q *callQueue) runCallData(call *pendingCall, bindings map[string]HandlerFu
 	q.mu.Lock()
 	call.started = true
 	q.mu.Unlock()
-	if _, ok := q.direct[call.message.Name]; !ok {
-		select {
-		case q.slots <- struct{}{}:
-			defer func() { <-q.slots }()
-		case <-call.ctx.Done():
-			return callOutcome{reply: envelope{ID: call.message.ID, Type: "reply", Error: call.ctx.Err().Error(), ErrorName: "AbortError", Code: "canceled"}}
-		}
-	} else if err := call.ctx.Err(); err != nil {
+	if err := call.ctx.Err(); err != nil {
 		return callOutcome{reply: envelope{ID: call.message.ID, Type: "reply", Error: err.Error(), ErrorName: "AbortError", Code: "canceled"}}
 	}
 	var args any
@@ -858,7 +933,7 @@ func (q *callQueue) runCallData(call *pendingCall, bindings map[string]HandlerFu
 		if jsonBody {
 			args, decodeErr = decodeJSONArgs(inlineBytes)
 		} else {
-			args, decodeErr = readBinaryCallBytes(call.ctx, inlineBytes)
+			args, decodeErr = decodeBinaryCallBytes(call.ctx, inlineBytes, inlinePooled)
 		}
 	} else if body != nil {
 		if jsonBody {
@@ -948,7 +1023,7 @@ func (q *callQueue) runCallData(call *pendingCall, bindings map[string]HandlerFu
 	return callOutcome{reply: reply}
 }
 
-// run 等待执行额度并调用业务处理器
+// run 执行调用并返回响应消息
 // 入参: call 待执行调用, bindings 方法集合, body 二进制请求流, size 请求长度
 // 返回: envelope 调用结果
 func (q *callQueue) run(call *pendingCall, bindings map[string]HandlerFunc, body io.Reader, size int64) envelope {

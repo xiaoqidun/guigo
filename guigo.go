@@ -52,16 +52,17 @@ const (
 	WindowAcrylic WindowMaterial = "acrylic"
 )
 
-// 内部缓冲池上限、事件队列容量、主线程单批调度预算与RPC响应微批常量
+// 内部缓冲池上限、主线程单批调度预算、RPC响应微批与连续环形字节Arena常量
 const (
-	maxPooledJSONBuffer = 4 << 20
-	maxPendingEvents    = 1024
-	maxQueuedDrainBatch = 64
-	maxQueuedDrainTime  = 4 * time.Millisecond
-	maxRetainedRingCap  = 1024
-	maxReplyBatchCount  = 64
-	maxReplyBatchBytes  = 2 << 20
-	replyCopyThreshold  = 64 << 10
+	maxPooledJSONBuffer   = 4 << 20
+	maxQueuedDrainBatch   = 64
+	maxQueuedDrainTime    = 4 * time.Millisecond
+	maxRetainedRingCap    = 1024
+	maxReplyBatchCount    = 64
+	maxReplyBatchBytes    = 2 << 20
+	replyCopyThreshold    = 64 << 10
+	replyArenaInitCap     = 64 << 10
+	maxRetainedReplyArena = 1 << 20
 )
 
 // 宿主公开错误值与内部复用对象池
@@ -78,8 +79,6 @@ var (
 	ErrDialogBusy = errors.New("another dialog is active")
 	// ErrRuntimeUnavailable 表示系统原生浏览器或窗口运行时不可用
 	ErrRuntimeUnavailable = errors.New("native runtime unavailable")
-	// ErrEventQueueFull 表示窗口待发事件队列已满
-	ErrEventQueueFull = errors.New("event queue full")
 	// jsonBufferPool 复用关闭HTML转义的JSON编码缓冲
 	jsonBufferPool = sync.Pool{
 		New: func() any {
@@ -151,7 +150,7 @@ type TitleBarInfo struct {
 
 // AppOptions 定义应用级原生事件循环宿主、默认资源、单实例入口及生命周期回调
 // Run启动时不加载WebView运行时也不创建数据目录，仅在首次创建窗口时按需解析UserDataDir或AppID
-// Icon与IconPath互斥，均要求边长不超过2048像素且不超过16MiB的正方形PNG，作为托盘与窗口默认图标
+// Icon与IconPath互斥，均要求正方形PNG，作为托盘与窗口默认图标
 // Instance传入OpenInstance返回的入口并由调用方关闭；OnReady在事件循环就绪后于后台执行，OnClose在宿主退出后执行
 // OnSystemThemeChanged在系统深浅色外观切换时异步通知
 type AppOptions struct {
@@ -174,47 +173,43 @@ type AppOptions struct {
 // Icon与IconPath互斥且为空时沿用应用默认图标；Hidden为真时首屏加载完成后保持隐藏，可用Activate恢复
 // Width/Height零值默认1024x768，Min/Max零值不限，FixedSize生效时忽略Maximized
 // Handler非空时忽略FS；FastResourceHandler在原生UI线程同步调用，不可阻塞或重入窗口方法，可经FastResourceRequest.Header按需定向查询请求头，命中纯内存或无体响应时免后台调度直出，未命中时依次回退ResourceHandler、Handler或FS
-// MaxFastMemoryStreamBytes限制纯内存原生流直出阈值，零值默认4MiB；MaxConcurrentCalls限制页面调用并发上限，非正值默认max(32,GOMAXPROCS*2)；DirectCalls指定不占并发槽并享有额外待处理余量的轻量调用名
 // DevTools为假时按桌面应用关闭开发者工具、浏览器状态条、滑动导航、浏览器快捷键并仅保留编辑区右键菜单
 // OnNotify异步保序处理页面通过window.guigo.notify(name, args)发出的单向无回包通知
 // OnProcessFailed在浏览器或渲染进程异常终止导致窗口销毁前触发，允许宿主记录或提示后再销毁窗口
 type WindowOptions struct {
-	Title                    string
-	TitleBar                 TitleBarMode
-	TitleBarColors           TitleBarColors
-	WindowMaterial           WindowMaterial
-	BackgroundColor          string
-	Icon                     []byte
-	IconPath                 string
-	Width                    int
-	Height                   int
-	MinWidth                 int
-	MinHeight                int
-	MaxWidth                 int
-	MaxHeight                int
-	FixedSize                bool
-	Center                   bool
-	Maximized                bool
-	Hidden                   bool
-	DevTools                 bool
-	UserDataDir              string
-	LibraryPath              string
-	EntryPath                string
-	FS                       fs.FS
-	Handler                  http.Handler
-	FastResourceHandler      func(*FastResourceRequest) (*Resource, bool)
-	ResourceHandler          func(*http.Request) (*Resource, error)
-	Bindings                 map[string]HandlerFunc
-	MaxFastMemoryStreamBytes int
-	MaxConcurrentCalls       int
-	DirectCalls              []string
-	OnNotify                 func(ctx context.Context, name string, value any)
-	OnTitleBarChanged        func(TitleBarInfo)
-	OnClosing                func(context.Context) bool
-	OnClose                  func()
-	OnDrop                   func([]string)
-	OnProcessFailed          func(error)
-	OnError                  func(error)
+	Title               string
+	TitleBar            TitleBarMode
+	TitleBarColors      TitleBarColors
+	WindowMaterial      WindowMaterial
+	BackgroundColor     string
+	Icon                []byte
+	IconPath            string
+	Width               int
+	Height              int
+	MinWidth            int
+	MinHeight           int
+	MaxWidth            int
+	MaxHeight           int
+	FixedSize           bool
+	Center              bool
+	Maximized           bool
+	Hidden              bool
+	DevTools            bool
+	UserDataDir         string
+	LibraryPath         string
+	EntryPath           string
+	FS                  fs.FS
+	Handler             http.Handler
+	FastResourceHandler func(*FastResourceRequest) (*Resource, bool)
+	ResourceHandler     func(*http.Request) (*Resource, error)
+	Bindings            map[string]HandlerFunc
+	OnNotify            func(ctx context.Context, name string, value any)
+	OnTitleBarChanged   func(TitleBarInfo)
+	OnClosing           func(context.Context) bool
+	OnClose             func()
+	OnDrop              func([]string)
+	OnProcessFailed     func(error)
+	OnError             func(error)
 }
 
 // Resource 提供已就绪的响应内容，Bytes与Parts优先于Body走纯内存快路径且调用方保证只读不可变，零关闭开销
@@ -292,16 +287,25 @@ type eventItem struct {
 	Value any    `json:"value"`
 }
 
-// eventQueue 管理窗口有界待发事件队列与合并唤醒状态
+// eventQueue 管理窗口待发事件队列与合并唤醒状态
 type eventQueue struct {
 	mu         sync.Mutex
 	items      [][]byte
 	drain      [][]byte
-	waiters    chan struct{}
 	generation uint64
 	ready      bool
 	scheduled  bool
 	closed     bool
+}
+
+// eventFlusher 管理窗口专属后台合包预编码工作Goroutine，仅允许单批在途进入UI主线程
+type eventFlusher struct {
+	mu      sync.Mutex
+	notify  chan struct{}
+	posted  chan struct{}
+	stop    chan struct{}
+	started bool
+	closed  bool
 }
 
 // ringQueue 实现支持O(1)头尾推进、超时逆推留队首及有界缩容的环形队列
@@ -312,19 +316,34 @@ type ringQueue[T any] struct {
 	count int
 }
 
-// replyItem 保存待微批合包发送的单条RPC响应载荷、页面代际及失败取消回调信息
-type replyItem struct {
-	raw         []byte
-	jb          *jsonBuffer
-	generation  uint64
-	cancelQueue *callQueue
-	cancelID    string
+// replyArena 管理小RPC回复的连续环形字节缓冲，消除每条小回复独立堆分配
+type replyArena struct {
+	buf      []byte
+	gen      uint64
+	freeHead int
+	tail     int
+	wrap     int
+	inUse    int
 }
 
-// replyQueue 管理窗口RPC响应微批队列与单次合并唤醒状态
+// replyItem 保存待微批合包发送的单条RPC响应载荷、Arena回收坐标、页面代际及失败取消回调信息
+type replyItem struct {
+	raw          []byte
+	jb           *jsonBuffer
+	arenaGen     uint64
+	arenaEnd     int
+	arenaWrapped bool
+	inArena      bool
+	generation   uint64
+	cancelQueue  *callQueue
+	cancelID     string
+}
+
+// replyQueue 管理窗口RPC响应微批队列、连续环形字节Arena与单次合并唤醒状态
 type replyQueue struct {
 	mu        sync.Mutex
 	items     ringQueue[replyItem]
+	arena     replyArena
 	scheduled bool
 	closed    bool
 }
@@ -796,9 +815,6 @@ func validateApp(o *AppOptions) error {
 	if len(o.Icon) > 0 && o.IconPath != "" {
 		return errors.New("icon data and path are mutually exclusive")
 	}
-	if len(o.Icon) > 16<<20 {
-		return errors.New("icon exceeds 16 MiB")
-	}
 	o.Icon = append([]byte(nil), o.Icon...)
 	return nil
 }
@@ -833,9 +849,6 @@ func validateWindow(o *WindowOptions) error {
 	if err := validateBackgroundColor(o.BackgroundColor); err != nil {
 		return err
 	}
-	if o.MaxFastMemoryStreamBytes < 0 {
-		return errors.New("invalid fast memory stream limit")
-	}
 	for _, value := range []string{o.Title, o.IconPath, o.EntryPath, o.LibraryPath, o.UserDataDir} {
 		if strings.ContainsRune(value, 0) {
 			return errors.New("option contains NUL")
@@ -846,9 +859,6 @@ func validateWindow(o *WindowOptions) error {
 	}
 	if len(o.Icon) > 0 && o.IconPath != "" {
 		return errors.New("icon data and path are mutually exclusive")
-	}
-	if len(o.Icon) > 16<<20 {
-		return errors.New("icon exceeds 16 MiB")
 	}
 	o.Icon = append([]byte(nil), o.Icon...)
 	for _, value := range []int{o.Width, o.Height, o.MinWidth, o.MinHeight, o.MaxWidth, o.MaxHeight} {
@@ -884,7 +894,6 @@ func validateWindow(o *WindowOptions) error {
 		bindings[k] = v
 	}
 	o.Bindings = bindings
-	o.DirectCalls = append([]string(nil), o.DirectCalls...)
 	return nil
 }
 
@@ -1055,7 +1064,7 @@ func (e *BridgeError) Error() string {
 }
 
 // Emit 非阻塞向页面事件队列投递命名事件，前端通过window.guigo.on(name, listener)订阅
-// 队列容量为1024条，UI线程按帧批合并发送，队列满返回ErrEventQueueFull，窗口关闭返回ErrClosed
+// UI线程按帧批合并发送，窗口关闭返回ErrClosed
 // 入参: name 非空事件名称, value 可JSON编码的数据
 // 返回: error 错误信息
 func (w *Window) Emit(name string, value any) error {
@@ -1072,9 +1081,8 @@ func (w *Window) Emit(name string, value any) error {
 	return w.native.emit(item)
 }
 
-// EmitContext 带上下文背压向页面事件队列投递命名事件，队列满时阻塞等待UI线程排空
-// 仅应在后台Goroutine调用，避免阻塞UI主线程，上下文取消返回ctx.Err()，窗口关闭返回ErrClosed
-// 入参: ctx 等待上下文, name 非空事件名称, value 可JSON编码的数据
+// EmitContext 带上下文向页面事件队列投递命名事件，上下文取消返回ctx.Err()，窗口关闭返回ErrClosed
+// 入参: ctx 调用上下文, name 非空事件名称, value 可JSON编码的数据
 // 返回: error 错误信息
 func (w *Window) EmitContext(ctx context.Context, name string, value any) error {
 	if ctx == nil {
@@ -1303,21 +1311,14 @@ func (w *Window) OpenDirectory(ctx context.Context, options DialogOptions) (stri
 	return w.native.dialog(ctx, options, 2)
 }
 
-// push 向有界事件队列追加单条事件并返回是否需要唤醒主线程
+// push 向事件队列追加单条事件并返回是否需要唤醒主线程
 // 入参: item 已编码事件字节
-// 返回: bool 是否需要投递唤醒, error 队列满或已关闭错误
+// 返回: bool 是否需要投递唤醒, error 已关闭错误
 func (q *eventQueue) push(item []byte) (bool, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed {
 		return false, ErrClosed
-	}
-	if len(q.items) >= maxPendingEvents {
-		if q.ready && !q.scheduled {
-			q.scheduled = true
-			return true, ErrEventQueueFull
-		}
-		return false, ErrEventQueueFull
 	}
 	q.items = append(q.items, item)
 	if q.ready && !q.scheduled {
@@ -1325,42 +1326,6 @@ func (q *eventQueue) push(item []byte) (bool, error) {
 		return true, nil
 	}
 	return false, nil
-}
-
-// pushOrWait 向有界事件队列追加单条事件，队满时返回空位唤醒通道与ErrEventQueueFull
-// 入参: item 已编码事件字节
-// 返回: bool 是否需要投递唤醒, <-chan struct{} 空位或关闭唤醒通道, error 队列满或已关闭错误
-func (q *eventQueue) pushOrWait(item []byte) (bool, <-chan struct{}, error) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.closed {
-		return false, nil, ErrClosed
-	}
-	if len(q.items) >= maxPendingEvents {
-		if q.waiters == nil {
-			q.waiters = make(chan struct{})
-		}
-		needWake := false
-		if q.ready && !q.scheduled {
-			q.scheduled = true
-			needWake = true
-		}
-		return needWake, q.waiters, ErrEventQueueFull
-	}
-	q.items = append(q.items, item)
-	if q.ready && !q.scheduled {
-		q.scheduled = true
-		return true, nil, nil
-	}
-	return false, nil, nil
-}
-
-// notifyWaitersLocked 在持锁状态下广播唤醒所有等待队空或关闭的发送者
-func (q *eventQueue) notifyWaitersLocked() {
-	if q.waiters != nil {
-		close(q.waiters)
-		q.waiters = nil
-	}
 }
 
 // clearScheduled 在主线程唤醒投递失败时复位调度标记
@@ -1385,7 +1350,6 @@ func (q *eventQueue) setReady(ready bool) [][]byte {
 	batch := q.items
 	q.items = q.drain[:0]
 	q.drain = nil
-	q.notifyWaitersLocked()
 	return batch
 }
 
@@ -1416,19 +1380,10 @@ func (q *eventQueue) drainBatchGen() ([][]byte, uint64) {
 	batch := q.items
 	q.items = q.drain[:0]
 	q.drain = nil
-	gen := q.generation
-	q.notifyWaitersLocked()
-	return batch, gen
+	return batch, q.generation
 }
 
-// drainBatch 在主线程移交当前全部待发事件独占所有权，消费后通过recycleBatch归还复用
-// 返回: [][]byte 待发送事件批
-func (q *eventQueue) drainBatch() [][]byte {
-	batch, _ := q.drainBatchGen()
-	return batch
-}
-
-// recycleBatch 清空已消费事件批引用并在队列未关闭且容量未超限时归还复用槽
+// recycleBatch 清空已消费事件批引用并在队列未关闭且容量未超驻留上限时归还复用槽
 // 入参: batch 已消费完毕的事件批
 func (q *eventQueue) recycleBatch(batch [][]byte) {
 	if batch == nil {
@@ -1436,7 +1391,7 @@ func (q *eventQueue) recycleBatch(batch [][]byte) {
 	}
 	q.mu.Lock()
 	clear(batch)
-	if !q.closed && q.drain == nil && cap(batch) <= maxPendingEvents {
+	if !q.closed && q.drain == nil && cap(batch) <= maxRetainedRingCap {
 		q.drain = batch[:0]
 	}
 	q.mu.Unlock()
@@ -1452,8 +1407,46 @@ func (q *eventQueue) close() {
 	q.items = nil
 	clear(q.drain)
 	q.drain = nil
-	q.notifyWaitersLocked()
 	q.mu.Unlock()
+}
+
+// wake 非阻塞唤醒后台合包预编码Goroutine并按需拉起专属循环
+// 入参: run 后台合包预编码循环
+// 返回: error 已关闭返回ErrClosed
+func (f *eventFlusher) wake(run func(notify, posted, stop chan struct{})) error {
+	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		return ErrClosed
+	}
+	if !f.started {
+		f.started = true
+		f.notify = make(chan struct{}, 1)
+		f.posted = make(chan struct{}, 1)
+		f.stop = make(chan struct{})
+		go run(f.notify, f.posted, f.stop)
+	}
+	select {
+	case f.notify <- struct{}{}:
+	default:
+	}
+	f.mu.Unlock()
+	return nil
+}
+
+// close 停止并唤醒后台合包预编码Goroutine退出
+func (f *eventFlusher) close() {
+	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		return
+	}
+	f.closed = true
+	stop := f.stop
+	f.mu.Unlock()
+	if stop != nil {
+		close(stop)
+	}
 }
 
 // len 返回环形队列当前元素数量
@@ -1593,14 +1586,120 @@ func (q *ringQueue[T]) shrink(maxCap int) {
 	}
 }
 
-// push 将单条已编码RPC响应入队并返回是否需要触发微批发送唤醒
-// 入参: item RPC响应项
+// alloc 在连续环形字节Arena中分配一段连续空间并拷贝源数据，满时按2的幂扩容换代以保证在途批次零竞态
+// 入参: src 源字节切片
+// 返回: []byte 目标连续切片, uint64 所属Arena代际, int 结束偏移, bool 是否从头部回绕分配
+func (a *replyArena) alloc(src []byte) ([]byte, uint64, int, bool) {
+	n := len(src)
+	if n == 0 {
+		return nil, a.gen, a.tail, false
+	}
+	var start int
+	wrapped := false
+	if a.wrap == 0 {
+		if len(a.buf)-a.tail >= n {
+			start = a.tail
+			a.tail += n
+		} else if a.inUse > 0 && a.freeHead >= n {
+			a.wrap = a.tail
+			start = 0
+			a.tail = n
+			wrapped = true
+		} else {
+			newCap := max(replyArenaInitCap, len(a.buf)*2)
+			for newCap < n {
+				newCap <<= 1
+			}
+			a.buf = make([]byte, newCap)
+			a.gen++
+			a.freeHead = 0
+			a.wrap = 0
+			a.inUse = 0
+			start = 0
+			a.tail = n
+		}
+	} else {
+		if a.freeHead-a.tail >= n {
+			start = a.tail
+			a.tail += n
+		} else {
+			newCap := max(replyArenaInitCap, len(a.buf)*2)
+			for newCap < n {
+				newCap <<= 1
+			}
+			a.buf = make([]byte, newCap)
+			a.gen++
+			a.freeHead = 0
+			a.wrap = 0
+			a.inUse = 0
+			start = 0
+			a.tail = n
+		}
+	}
+	dst := a.buf[start : start+n : start+n]
+	copy(dst, src)
+	a.inUse++
+	return dst, a.gen, start + n, wrapped
+}
+
+// release 按FIFO顺序归还单条Arena分配并在全部排空时复位游标及收缩超大缓冲
+// 入参: gen 所属Arena代际, end 条目结束偏移, wrapped 是否从头部回绕分配
+func (a *replyArena) release(gen uint64, end int, wrapped bool) {
+	if gen != a.gen || a.inUse <= 0 {
+		return
+	}
+	a.inUse--
+	if a.inUse == 0 {
+		a.freeHead = 0
+		a.tail = 0
+		a.wrap = 0
+		if len(a.buf) > maxRetainedReplyArena {
+			a.buf = nil
+			a.gen++
+		}
+		return
+	}
+	if wrapped {
+		a.wrap = 0
+	}
+	a.freeHead = end
+	if a.wrap > 0 && a.freeHead >= a.wrap {
+		a.freeHead = 0
+		a.wrap = 0
+	}
+}
+
+// reset 清空并释放连续环形字节Arena底层缓冲
+func (a *replyArena) reset() {
+	a.buf = nil
+	a.gen++
+	a.freeHead = 0
+	a.tail = 0
+	a.wrap = 0
+	a.inUse = 0
+}
+
+// pushBytes 将已编码RPC响应入队，小回复直接写入连续环形字节Arena并立即归还池化JSON缓冲，大回复零拷贝入队
+// 入参: generation 页面代际, jb 池化JSON编码缓冲, raw 已编码JSON字节, cancelQueue 失败待取消调用队列, cancelID 失败待取消调用标识
 // 返回: bool 是否需要唤醒发送器, bool 是否入队成功
-func (q *replyQueue) push(item replyItem) (bool, bool) {
+func (q *replyQueue) pushBytes(generation uint64, jb *jsonBuffer, raw []byte, cancelQueue *callQueue, cancelID string) (bool, bool) {
 	q.mu.Lock()
 	if q.closed {
 		q.mu.Unlock()
+		releaseJSONBuffer(jb)
 		return false, false
+	}
+	item := replyItem{generation: generation, cancelQueue: cancelQueue, cancelID: cancelID}
+	releaseJB := false
+	if len(raw) <= replyCopyThreshold {
+		if len(raw) > 0 {
+			item.raw, item.arenaGen, item.arenaEnd, item.arenaWrapped = q.arena.alloc(raw)
+			item.inArena = true
+		}
+		releaseJB = true
+	} else {
+		item.raw = raw
+		item.jb = jb
 	}
 	q.items.push(item)
 	needWake := !q.scheduled
@@ -1608,7 +1707,26 @@ func (q *replyQueue) push(item replyItem) (bool, bool) {
 		q.scheduled = true
 	}
 	q.mu.Unlock()
+	if releaseJB {
+		releaseJSONBuffer(jb)
+	}
 	return needWake, true
+}
+
+// releaseBatch 归还已消费批次占用的Arena字节空间与池化JSON缓冲并按需触发失败取消
+// 入参: items 已消费响应项切片, cancel 是否触发待确认调用取消
+func (q *replyQueue) releaseBatch(items []replyItem, cancel bool) {
+	if len(items) == 0 {
+		return
+	}
+	q.mu.Lock()
+	for i := range items {
+		if items[i].inArena {
+			q.arena.release(items[i].arenaGen, items[i].arenaEnd, items[i].arenaWrapped)
+		}
+	}
+	q.mu.Unlock()
+	releaseReplyItems(items, cancel)
 }
 
 // clearScheduled 在唤醒投递失败时复位调度标记
@@ -1653,7 +1771,7 @@ func (q *replyQueue) drainBatch(dst []replyItem) ([]replyItem, uint64) {
 	return dst, gen
 }
 
-// close 关闭RPC响应微批队列并释放全部尚未发送的缓冲与待确认调用
+// close 关闭RPC响应微批队列并释放全部尚未发送的Arena缓冲、JSON缓冲与待确认调用
 func (q *replyQueue) close() {
 	q.mu.Lock()
 	if q.closed {
@@ -1662,6 +1780,7 @@ func (q *replyQueue) close() {
 	}
 	q.closed = true
 	q.scheduled = false
+	q.arena.reset()
 	leftover := q.items.drainAll()
 	q.mu.Unlock()
 	releaseReplyItems(leftover, true)

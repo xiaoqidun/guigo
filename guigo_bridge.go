@@ -18,17 +18,15 @@ package guigo
 
 import (
 	"encoding/json"
-	"strconv"
 	"strings"
 )
 
-// bridgeScriptCore 为双平台共用的Promise调用桥与事件订阅主体，依赖外层提供transport、bridgeToken、dropEnabled、maxPending、maxDirectPending与directCalls
+// bridgeScriptCore 为双平台共用的Promise调用桥与事件订阅主体，依赖外层提供transport、bridgeToken与dropEnabled
 const bridgeScriptCore = `(() => {
 	let serial = 0;
 	let closed = false;
 	const pending = new Map();
 	const listeners = new Map();
-	const uploads = [];
 	const hasOwn = Object.prototype.hasOwnProperty;
 	const textEncoder = new TextEncoder();
 	const responseProto = typeof Response === "function" ? Response.prototype : null;
@@ -227,36 +225,6 @@ const bridgeScriptCore = `(() => {
 			return this._consume(responseBytes);
 		};
 	}
-	const pendingLimit = name => directCalls?.has(name) ? maxPending + maxDirectPending : maxPending;
-	let uploadBytes = 0;
-	let uploadCount = 0;
-	const drain = () => {
-		while (uploads.length) {
-			const next = uploads[0];
-			if (uploadCount >= 4 || uploadCount && uploadBytes + next.size > 32 * 1024 * 1024) break;
-			uploads.shift();
-			next.cleanup();
-			if (next.signal?.aborted) { next.reject(next.signal.reason); continue; }
-			uploadCount++;
-			uploadBytes += next.size;
-			next.resolve(() => { uploadCount--; uploadBytes -= next.size; drain(); });
-		}
-	};
-	const reserve = (size, signal) => new Promise((resolve, reject) => {
-		const abort = () => {
-			const index = uploads.indexOf(item);
-			if (index < 0) return;
-			uploads.splice(index, 1);
-			item.cleanup();
-			reject(signal.reason);
-			drain();
-		};
-		const item = {size, signal, resolve, reject, cleanup:() => signal?.removeEventListener("abort", abort)};
-		uploads.push(item);
-		signal?.addEventListener("abort", abort, {once:true});
-		if (signal?.aborted) abort();
-		else drain();
-	});
 	const packet = args => {
 		if (!args || typeof args !== "object") return {args};
 		const parts = [];
@@ -319,7 +287,7 @@ const bridgeScriptCore = `(() => {
 		const header = textEncoder.encode(JSON.stringify({args:value, parts}));
 		if (header.length > 0xffffffff) throw new RangeError("binary header too large");
 		const size = 4 + header.length + parts.reduce((total, part) => total + part.size, 0);
-		if (!hasBlob && size <= 65536) {
+		if (!hasBlob && (size <= 65536 || transport.body)) {
 			const frame = new Uint8Array(size);
 			new DataView(frame.buffer).setUint32(0, header.length, true);
 			frame.set(header, 4);
@@ -396,136 +364,124 @@ const bridgeScriptCore = `(() => {
 				if (typeof name !== "string" || !name) throw new TypeError("method must be a non-empty string");
 				const signal = options?.signal;
 				signal?.throwIfAborted();
-				if (pending.size + uploads.length >= pendingLimit(name)) throw new Error("too many pending calls");
 				const data = packet(args);
-				let release;
-				if (data.parts) release = await reserve(data.size, signal);
-				try {
-					if (closed) throw new Error("document closed");
-					const body = data.parts ? (data.parts.length === 1 && !(data.parts[0] instanceof Blob) ? data.parts[0] : new Blob(data.parts)) : null;
-					return await new Promise((resolve, reject) => {
-						const id = String(++serial);
-						const abort = () => {
-							const call = pending.get(id);
-							if (!call) return;
-							cancel(id);
-							pending.delete(id);
-							call.cleanup();
-							reject(signal.reason);
-						};
-						const cleanup = () => signal?.removeEventListener("abort", abort);
-						const upload = async () => {
-							try {
-								const payload = body instanceof Blob && transport.body ? await transport.body(body) : body;
-								const response = await transport.fetch("/__guigo/call", {method:"POST", body:payload, signal, headers:{"X-Guigo-Length":String(data.size), "X-Guigo-Token":bridgeToken, "X-Guigo-Id":id, "X-Guigo-Name":encodeURIComponent(name)}});
-								if (!response.ok) throw new Error("binary call failed");
-								settle(await response.json());
-							} catch (error) {
-								if (!pending.has(id)) return;
-								cancel(id);
-								pending.delete(id);
-								cleanup();
-								reject(error);
-							}
-						};
-						pending.set(id, {resolve, reject, cleanup, upload});
-						signal?.addEventListener("abort", abort, {once:true});
-						if (signal?.aborted) { abort(); return; }
-						if (body) { upload(); return; }
+				const body = data.parts ? (data.parts.length === 1 && !(data.parts[0] instanceof Blob) ? data.parts[0] : new Blob(data.parts)) : null;
+				return await new Promise((resolve, reject) => {
+					const id = String(++serial);
+					const abort = () => {
+						const call = pending.get(id);
+						if (!call) return;
+						cancel(id);
+						pending.delete(id);
+						call.cleanup();
+						reject(signal.reason);
+					};
+					const cleanup = () => signal?.removeEventListener("abort", abort);
+					const upload = async () => {
 						try {
-							transport.postMessage({type:"call", id, name, args:data.args});
+							const payload = body instanceof Blob && transport.body ? await transport.body(body) : body;
+							const response = await transport.fetch("/__guigo/call", {method:"POST", body:payload, signal, headers:{"X-Guigo-Length":String(data.size), "X-Guigo-Token":bridgeToken, "X-Guigo-Id":id, "X-Guigo-Name":encodeURIComponent(name)}});
+							if (!response.ok) throw new Error("binary call failed");
+							settle(await response.json());
 						} catch (error) {
+							if (!pending.has(id)) return;
+							cancel(id);
 							pending.delete(id);
 							cleanup();
 							reject(error);
 						}
-					});
-				} finally { release?.(); }
+					};
+					pending.set(id, {resolve, reject, cleanup, upload});
+					signal?.addEventListener("abort", abort, {once:true});
+					if (signal?.aborted) { abort(); return; }
+					if (body) { upload(); return; }
+					try {
+						transport.postMessage({type:"call", id, name, args:data.args});
+					} catch (error) {
+						pending.delete(id);
+						cleanup();
+						reject(error);
+					}
+				});
 			},
 			async callRaw(name, args = null, options = {}) {
 				if (closed) throw new Error("document closed");
 				if (typeof name !== "string" || !name) throw new TypeError("method must be a non-empty string");
 				const signal = options?.signal;
 				signal?.throwIfAborted();
-				if (pending.size + uploads.length >= pendingLimit(name)) throw new Error("too many pending calls");
 				const data = packet(args);
-				let release;
-				if (data.parts) release = await reserve(data.size, signal);
-				try {
-					if (closed) throw new Error("document closed");
-					const id = String(++serial);
-					const headers = {"X-Guigo-Token":bridgeToken, "X-Guigo-Id":id, "X-Guigo-Name":encodeURIComponent(name), "X-Guigo-Raw":"1"};
-					let body;
-					if (data.parts) {
-						headers["X-Guigo-Length"] = String(data.size);
-						if (data.parts.length === 1 && !(data.parts[0] instanceof Blob)) {
-							body = data.parts[0];
-						} else {
-							const blob = new Blob(data.parts);
-							body = transport.body ? await transport.body(blob) : blob;
-						}
+				const id = String(++serial);
+				const headers = {"X-Guigo-Token":bridgeToken, "X-Guigo-Id":id, "X-Guigo-Name":encodeURIComponent(name), "X-Guigo-Raw":"1"};
+				let body;
+				if (data.parts) {
+					headers["X-Guigo-Length"] = String(data.size);
+					if (data.parts.length === 1 && !(data.parts[0] instanceof Blob)) {
+						body = data.parts[0];
 					} else {
-						headers["X-Guigo-Format"] = "json";
-						if (data.args !== null && data.args !== undefined) {
-							headers["Content-Type"] = "application/json";
-							body = JSON.stringify(data.args);
-						}
+						const blob = new Blob(data.parts);
+						body = transport.body ? await transport.body(blob) : blob;
 					}
-					if (closed) throw new Error("document closed");
-					signal?.throwIfAborted();
-					const controller = new AbortController();
-					let awaitingHead = true;
-					let disposed = false;
-					const unbind = () => signal?.removeEventListener("abort", abort);
-					const dispose = () => {
-						if (disposed) return;
-						disposed = true;
-						awaitingHead = false;
-						pending.delete(id);
-						unbind();
-					};
-					const abort = () => {
-						const sendCancel = awaitingHead;
+				} else {
+					headers["X-Guigo-Format"] = "json";
+					if (data.args !== null && data.args !== undefined) {
+						headers["Content-Type"] = "application/json";
+						body = JSON.stringify(data.args);
+					}
+				}
+				if (closed) throw new Error("document closed");
+				signal?.throwIfAborted();
+				const controller = new AbortController();
+				let awaitingHead = true;
+				let disposed = false;
+				const unbind = () => signal?.removeEventListener("abort", abort);
+				const dispose = () => {
+					if (disposed) return;
+					disposed = true;
+					awaitingHead = false;
+					pending.delete(id);
+					unbind();
+				};
+				const abort = () => {
+					const sendCancel = awaitingHead;
+					dispose();
+					if (sendCancel) cancel(id);
+					controller.abort(signal.reason);
+				};
+				pending.set(id, {cleanup:dispose, reject:reason => { cancel(id); controller.abort(reason); }});
+				signal?.addEventListener("abort", abort, {once:true});
+				try {
+					const response = await transport.fetch("/__guigo/call", {method:"POST", headers, body, signal:controller.signal});
+					if (!response.ok) {
+						let failure;
+						if (response.headers.get("X-Guigo-Error") === "1") {
+							try { failure = await response.json(); } catch {}
+						}
 						dispose();
-						if (sendCancel) cancel(id);
-						controller.abort(signal.reason);
-					};
-					pending.set(id, {cleanup:dispose, reject:reason => { cancel(id); controller.abort(reason); }});
-					signal?.addEventListener("abort", abort, {once:true});
-					try {
-						const response = await transport.fetch("/__guigo/call", {method:"POST", headers, body, signal:controller.signal});
-						if (!response.ok) {
-							let failure;
-							if (response.headers.get("X-Guigo-Error") === "1") {
-								try { failure = await response.json(); } catch {}
-							}
-							dispose();
-							const error = new Error(failure?.error || "raw call failed");
-							error.name = failure?.errorName || "Error";
-							if (failure?.code) error.code = failure.code;
-							throw error;
-						}
-						if (signal?.aborted) {
-							abort();
-							throw signal.reason;
-						}
-						awaitingHead = false;
-						pending.delete(id);
-						if (!signal) return response;
-						if (response.status === 204 || response.status === 205 || response.status === 304) {
-							dispose();
-							return response;
-						}
-						return new RawResponse(response, {refs:1, dispose});
-					} catch (error) {
-						const sendCancel = awaitingHead;
-						dispose();
-						if (signal?.aborted) throw signal.reason;
-						if (closed) throw new Error("document closed");
-						if (sendCancel) cancel(id);
+						const error = new Error(failure?.error || "raw call failed");
+						error.name = failure?.errorName || "Error";
+						if (failure?.code) error.code = failure.code;
 						throw error;
 					}
-				} finally { release?.(); }
+					if (signal?.aborted) {
+						abort();
+						throw signal.reason;
+					}
+					awaitingHead = false;
+					pending.delete(id);
+					if (!signal) return response;
+					if (response.status === 204 || response.status === 205 || response.status === 304) {
+						dispose();
+						return response;
+					}
+					return new RawResponse(response, {refs:1, dispose});
+				} catch (error) {
+					const sendCancel = awaitingHead;
+					dispose();
+					if (signal?.aborted) throw signal.reason;
+					if (closed) throw new Error("document closed");
+					if (sendCancel) cancel(id);
+					throw error;
+				}
 			},
 			notify(name, args = null) {
 				if (typeof name !== "string" || !name) throw new TypeError("notify name must be a non-empty string");
@@ -551,7 +507,6 @@ const bridgeScriptCore = `(() => {
 		closed = true;
 		for (const call of pending.values()) { call.cleanup(); call.reject(new Error("document closed")); }
 		pending.clear();
-		for (const call of uploads.splice(0)) { call.cleanup(); call.reject(new Error("document closed")); }
 	});
 	if (dropEnabled && transport.postMessageWithAdditionalObjects) {
 		addEventListener("dragover", event => {
@@ -570,36 +525,14 @@ const bridgeScriptCore = `(() => {
 // parsedResourceOrigin 预解析当前平台的宿主来源以加速高频同源判定
 var parsedResourceOrigin = parseOrigin(resourceOrigin)
 
-// bridgeScript 拼接平台适配语句、挂起调用上限、直通白名单与共用调用桥主体
-// 入参: maxPending 挂起调用上限, directCalls 享有独立待处理余量的直通调用名, lines 外层初始化语句
+// bridgeScript 拼接平台适配语句与共用调用桥主体
+// 入参: lines 外层初始化语句
 // 返回: string 完整文档初始化脚本
-func bridgeScript(maxPending int, directCalls []string, lines ...string) string {
-	if maxPending < 128 {
-		maxPending = 128
-	}
-	directExpr := "null"
-	if len(directCalls) > 0 {
-		filtered := make([]string, 0, len(directCalls))
-		for _, name := range directCalls {
-			if name != "" {
-				filtered = append(filtered, name)
-			}
-		}
-		if len(filtered) > 0 {
-			data, _ := json.Marshal(filtered)
-			directExpr = "new Set(" + string(data) + ")"
-		}
-	}
-	parts := make([]string, 0, len(lines)+6)
+func bridgeScript(lines ...string) string {
+	parts := make([]string, 0, len(lines)+3)
 	parts = append(parts, `(() => {`)
 	parts = append(parts, lines...)
-	parts = append(parts,
-		`const maxPending = `+strconv.Itoa(maxPending)+`;`,
-		`const maxDirectPending = `+strconv.Itoa(maxDirectPending)+`;`,
-		`const directCalls = `+directExpr+`;`,
-		bridgeScriptCore,
-		`})();`,
-	)
+	parts = append(parts, bridgeScriptCore, `})();`)
 	return strings.Join(parts, "\n")
 }
 

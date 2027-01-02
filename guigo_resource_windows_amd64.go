@@ -35,24 +35,20 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Windows资源请求流块尺寸、STA时间片预算、STA内联小请求体上限、默认纯内存流直出上限及分级缓冲池规格
+// Windows资源请求流块尺寸、STA时间片预算、STA内联小请求体上限、轻量内存流分流阈值及ServeStream缓冲池规格
 const (
-	requestBodyChunkSize     = 4 << 20
-	requestCopyChunkSize     = 1 << 20
-	requestBodySTATimeSlice  = 2 * time.Millisecond
-	requestBodyPoolMaxBytes  = 16 << 20
-	windowsMemStreamLimit    = 4 << 20
-	inlineRequestBodyLimit   = 256 << 10
-	memStreamTierSmallSize   = 256 << 10
-	memStreamTierMediumSize  = 2 << 20
-	memStreamTierLargeSize   = 8 << 20
-	memStreamTierSmallItems  = 8
-	memStreamTierMediumItems = 4
-	memStreamTierLargeItems  = 2
-	memStreamPoolMaxBytes    = 24 << 20
+	requestBodyChunkSize    = 4 << 20
+	requestCopyChunkSize    = 1 << 20
+	requestBodySTATimeSlice = 2 * time.Millisecond
+	requestBodyPoolMaxBytes = 16 << 20
+	memStreamCopyThreshold  = 64 << 10
+	inlineRequestBodyLimit  = 256 << 10
+	memStreamTierSmallSize  = 64 << 10
+	memStreamTierSmallItems = 16
+	memStreamPoolMaxBytes   = 1 << 20
 )
 
-// 池化拷贝缓冲、有界请求预读缓冲池、分级内存流缓冲池、响应头编码缓冲、预缓存状态文本与协议头UTF16名称表
+// 池化拷贝缓冲、有界请求预读缓冲池、ServeStream轻量缓冲池、响应头编码缓冲、预缓存状态文本与协议头UTF16名称表
 var (
 	requestCopyPool = sync.Pool{
 		New: func() any {
@@ -75,8 +71,6 @@ var (
 	memStreamPool = newMemStreamBufferPool(
 		memStreamPoolMaxBytes,
 		memStreamTierSpec{size: memStreamTierSmallSize, maxItems: memStreamTierSmallItems},
-		memStreamTierSpec{size: memStreamTierMediumSize, maxItems: memStreamTierMediumItems},
-		memStreamTierSpec{size: memStreamTierLargeSize, maxItems: memStreamTierLargeItems},
 	)
 	headerBufPool = sync.Pool{
 		New: func() any {
@@ -1374,9 +1368,9 @@ func (p *memStreamBufferPool) release(tierIdx int, bufPtr *[]byte) {
 }
 
 // callResourceMeta 校验凭据后按协议元信息执行调用，复用池化缓冲零复制构造Resource
-// 入参: calls 页面调用队列, meta 调用协议元信息, inlineBytes 已内联请求体字节, body 流式请求体, hasBody 是否携带请求体
+// 入参: calls 页面调用队列, meta 调用协议元信息, inlineBytes 已内联请求体字节, inlinePooled 内联字节是否来自池化缓冲, body 流式请求体, hasBody 是否携带请求体
 // 返回: *Resource 调用响应, error 请求错误
-func (n *nativeWindow) callResourceMeta(calls *callQueue, meta callRequestMeta, inlineBytes []byte, body io.Reader, hasBody bool) (*Resource, error) {
+func (n *nativeWindow) callResourceMeta(calls *callQueue, meta callRequestMeta, inlineBytes []byte, inlinePooled bool, body io.Reader, hasBody bool) (*Resource, error) {
 	if subtle.ConstantTimeCompare([]byte(meta.token), []byte(n.bridgeToken)) != 1 {
 		return &Resource{StatusCode: 403, Bytes: []byte{}}, nil
 	}
@@ -1417,7 +1411,7 @@ func (n *nativeWindow) callResourceMeta(calls *callQueue, meta callRequestMeta, 
 			rb.setContext(call.ctx)
 		}
 	}
-	outcome := calls.runCallData(call, n.options.Bindings, body, inlineBytes, size, jsonBody, rawMode)
+	outcome := calls.runCallData(call, n.options.Bindings, body, inlineBytes, inlinePooled, size, jsonBody, rawMode)
 	if rawMode {
 		return buildCallRawResource(outcome), nil
 	}
@@ -1444,23 +1438,13 @@ func (n *nativeWindow) callResourceMeta(calls *callQueue, meta callRequestMeta, 
 // 入参: calls 页面调用队列, r 资源请求
 // 返回: *Resource 调用响应, error 请求错误
 func (n *nativeWindow) callResource(calls *callQueue, r *http.Request) (*Resource, error) {
-	return n.callResourceMeta(calls, callMetaFromRequest(r), nil, r.Body, r.Body != nil)
+	return n.callResourceMeta(calls, callMetaFromRequest(r), nil, false, r.Body, r.Body != nil)
 }
 
-// fastMemStreamLimit 返回当前窗口允许直接经SHCreateMemStream交付的纯内存响应字节上限
-// 返回: int64 字节上限
-func (n *nativeWindow) fastMemStreamLimit() int64 {
-	if n.options.MaxFastMemoryStreamBytes > 0 {
-		return min(int64(n.options.MaxFastMemoryStreamBytes), int64(^uint32(0)))
-	}
-	return windowsMemStreamLimit
-}
-
-// tryRespondFast 在STA线程同步完成不超过阈值的纯内存、多段或无体资源响应，跳过Deferral与Goroutine调度
+// tryRespondFast 在STA线程同步完成任意大小的纯内存、多段或无体资源响应，<=64KiB走SHCreateMemStream，>64KiB走零拷贝IStream
 // 入参: args 请求参数, method 请求方法, res 同步命中资源
 // 返回: bool 是否已同步完成响应
 func (n *nativeWindow) tryRespondFast(args *comObject, method string, res *Resource) bool {
-	limit := n.fastMemStreamLimit()
 	rawStatus := res.StatusCode
 	if rawStatus == 0 {
 		rawStatus = http.StatusOK
@@ -1480,13 +1464,11 @@ func (n *nativeWindow) tryRespondFast(args *comObject, method string, res *Resou
 		return true
 	}
 	if res.Bytes != nil {
-		if int64(len(res.Bytes)) > limit {
-			return false
-		}
 		if res.Body != nil {
 			_ = res.Body.Close()
 		}
-		hdrWide := encodeResourceHeadersWide(res, int64(len(res.Bytes)), false)
+		total := int64(len(res.Bytes))
+		hdrWide := encodeResourceHeadersWide(res, total, false)
 		if method == http.MethodHead {
 			ok := n.setResponseWide(args, nil, status, hdrWide)
 			releaseWideBuffer(hdrWide)
@@ -1496,8 +1478,18 @@ func (n *nativeWindow) tryRespondFast(args *comObject, method string, res *Resou
 			invokeDiscard(res.onDone)
 			return true
 		}
-		stream, err := createMemStream(res.Bytes)
-		invokeDiscard(res.onDone)
+		var stream *comObject
+		var err error
+		if total <= memStreamCopyThreshold {
+			stream, err = createMemStream(res.Bytes)
+			invokeDiscard(res.onDone)
+		} else {
+			var pool *mtaPool
+			if n.app != nil {
+				pool = n.app.mta
+			}
+			stream, err = newImmutableNativeStreamDirect(pool, res.Bytes, nil, total, nil, res.onDone)
+		}
 		if err != nil {
 			releaseWideBuffer(hdrWide)
 			invokeDiscard(res.onFail)
@@ -1533,7 +1525,7 @@ func (n *nativeWindow) tryRespondFast(args *comObject, method string, res *Resou
 		if total == 0 {
 			stream, err = createMemStream(nil)
 			invokeDiscard(res.onDone)
-		} else if nonEmpty == 1 && total <= 64<<10 {
+		} else if nonEmpty == 1 && total <= memStreamCopyThreshold {
 			stream, err = createMemStream(single)
 			invokeDiscard(res.onDone)
 		} else {
@@ -1572,18 +1564,17 @@ func (n *nativeWindow) tryRespondFast(args *comObject, method string, res *Resou
 	return false
 }
 
-// deliverResource 异步交付Resource对象，小体走SHCreateMemStream，大Bytes与多段Parts走零拷贝只读IStream
+// deliverResource 异步交付Resource对象，<=64KiB走SHCreateMemStream，>64KiB与多段Parts统一走零拷贝只读IStream
 // 入参: args 请求参数, req HTTP请求, reqCancel 请求取消函数, resource 响应资源
 // 返回: bool 取消函数所有权是否已转交responseSpool
 func (n *nativeWindow) deliverResource(args *comObject, req *http.Request, reqCancel context.CancelFunc, resource *Resource) bool {
 	return n.deliverResourceMethod(args, req.Method, req.Context(), reqCancel, resource)
 }
 
-// deliverResourceMethod 按请求方法与上下文异步交付Resource，大Bytes与多段Parts零拷贝直出
+// deliverResourceMethod 按请求方法与上下文异步交付Resource，<=64KiB走SHCreateMemStream，>64KiB与多段Parts零拷贝直出
 // 入参: args 请求参数, method HTTP方法, reqCtx 请求上下文, reqCancel 请求取消函数, resource 响应资源
 // 返回: bool 取消函数所有权是否已转交原生流
 func (n *nativeWindow) deliverResourceMethod(args *comObject, method string, reqCtx context.Context, reqCancel context.CancelFunc, resource *Resource) bool {
-	limit := n.fastMemStreamLimit()
 	rawStatus := resource.StatusCode
 	if rawStatus == 0 {
 		rawStatus = http.StatusOK
@@ -1602,13 +1593,14 @@ func (n *nativeWindow) deliverResourceMethod(args *comObject, method string, req
 		if resource.Body != nil {
 			_ = resource.Body.Close()
 		}
-		hdrWide := encodeResourceHeadersWide(resource, int64(len(resource.Bytes)), false)
+		total := int64(len(resource.Bytes))
+		hdrWide := encodeResourceHeadersWide(resource, total, false)
 		if method == http.MethodHead {
 			invokeDiscard(resource.onDone)
 			n.deliverNativeStreamWide(args, nil, status, hdrWide, resource.onFail)
 			return false
 		}
-		if int64(len(resource.Bytes)) <= limit {
+		if total <= memStreamCopyThreshold {
 			stream, err := createMemStream(resource.Bytes)
 			invokeDiscard(resource.onDone)
 			if err != nil {
@@ -1626,7 +1618,7 @@ func (n *nativeWindow) deliverResourceMethod(args *comObject, method string, req
 			n.deliverNativeStreamWide(args, stream, status, hdrWide, resource.onFail)
 			return false
 		}
-		n.deliverImmutableWide(args, resource.Bytes, nil, int64(len(resource.Bytes)), status, hdrWide, reqCancel, resource.onDone, resource.onFail)
+		n.deliverImmutableWide(args, resource.Bytes, nil, total, status, hdrWide, reqCancel, resource.onDone, resource.onFail)
 		return true
 	}
 	if resource.Parts != nil {
@@ -1640,7 +1632,7 @@ func (n *nativeWindow) deliverResourceMethod(args *comObject, method string, req
 			n.deliverNativeStreamWide(args, nil, status, hdrWide, resource.onFail)
 			return false
 		}
-		if total == 0 || (nonEmpty == 1 && total <= 64<<10) {
+		if total == 0 || (nonEmpty == 1 && total <= memStreamCopyThreshold) {
 			var data []byte
 			if total > 0 {
 				data = single
@@ -1834,7 +1826,7 @@ func (n *nativeWindow) resourceCallFast(args, request *comObject, method, queryI
 					handlerErr = fmt.Errorf("resource handler panic: %v", v)
 				}
 			}()
-			resource, handlerErr = n.callResourceMeta(calls, meta, inlineBytes, reader, hasBody)
+			resource, handlerErr = n.callResourceMeta(calls, meta, inlineBytes, inlineBufPtr != nil, reader, hasBody)
 		}()
 		if handlerErr != nil {
 			if resource != nil {
@@ -2124,34 +2116,39 @@ func (n *nativeWindow) resource(args *comObject) {
 				n.deliverNativeStreamWide(args, nil, w.status, hdrWide, nil)
 				return
 			}
-			if w.directSize <= min(n.fastMemStreamLimit(), memStreamTierLargeSize) {
+			if w.directSize == 0 {
+				_ = w.direct.Close()
+				stream, streamErr := createMemStream(nil)
+				if streamErr == nil {
+					n.deliverNativeStreamWide(args, stream, w.status, hdrWide, nil)
+					return
+				}
+				empty := &responseSpool{immutable: true, complete: true, refs: 1, cancel: reqCancel, pool: n.app.mta}
+				cancelTransferred = true
+				defer empty.drop()
+				n.deliverWithFailWide(args, empty, w.status, hdrWide, nil)
+				return
+			}
+			if w.directSize <= memStreamCopyThreshold {
+				bufPtr, tier := memStreamPool.acquire(w.directSize)
 				var data []byte
-				var bufPtr *[]byte
-				tier := -1
-				if w.directSize > 0 {
-					bufPtr, tier = memStreamPool.acquire(w.directSize)
+				if bufPtr != nil {
 					data = (*bufPtr)[:int(w.directSize)]
+				} else {
+					data = make([]byte, int(w.directSize))
 				}
 				_, readErr := w.direct.Seek(0, io.SeekStart)
-				if readErr == nil && len(data) > 0 {
+				if readErr == nil {
 					_, readErr = io.ReadFull(w.direct, data)
 				}
 				_ = w.direct.Close()
 				if readErr == nil {
-					stream, streamErr := createMemStream(data)
-					memStreamPool.release(tier, bufPtr)
-					if streamErr == nil {
-						n.deliverNativeStreamWide(args, stream, w.status, hdrWide, nil)
-						return
+					var onDone func()
+					if bufPtr != nil {
+						onDone = func() { memStreamPool.release(tier, bufPtr) }
 					}
-					releaseWideBuffer(hdrWide)
-					if req.Context().Err() == nil {
-						n.reportError(streamErr)
-					}
-					_ = n.enqueue(func() {
-						n.respond(args, nil, 500, "")
-						n.finishResource(args)
-					})
+					cancelTransferred = true
+					n.deliverImmutableWide(args, data, nil, w.directSize, w.status, hdrWide, reqCancel, onDone, nil)
 					return
 				}
 				memStreamPool.release(tier, bufPtr)
@@ -2195,7 +2192,7 @@ func (n *nativeWindow) resource(args *comObject) {
 			n.deliverNativeStreamWide(args, nil, w.status, hdrWide, nil)
 			return
 		}
-		if w.spool.file == nil && int64(len(w.spool.memory)) <= n.fastMemStreamLimit() {
+		if w.spool.file == nil && int64(len(w.spool.memory)) <= memStreamCopyThreshold {
 			stream, streamErr := createMemStream(w.spool.memory)
 			if streamErr == nil {
 				n.deliverNativeStreamWide(args, stream, w.status, hdrWide, nil)

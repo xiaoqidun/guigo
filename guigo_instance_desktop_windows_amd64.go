@@ -215,7 +215,7 @@ func selectWindowInstance(ctx, request context.Context, address string, options 
 				}
 				return nil, err
 			}
-			err = forwardInstance(request, conn, options.Payload, options.MaxPayloadBytes)
+			err = forwardInstance(request, conn, options.Payload)
 			if errors.Is(err, errInstanceWindow) {
 				retry = true
 				break
@@ -245,7 +245,7 @@ func newWindowInstance(ctx context.Context, address string, options InstanceOpti
 		return nil, errors.New("instance window entry already exists")
 	}
 	entry := &windowInstance{instanceListener: listener, property: strings.TrimPrefix(address, `\\.\pipe\`), id: id, bound: make(chan struct{}), windows: make(map[*nativeWindow]bool)}
-	return startInstance(ctx, entry, options.Timeout, options.MaxPayloadBytes, func(ctx context.Context, data []byte) error {
+	return startInstance(ctx, entry, options.Timeout, func(ctx context.Context, data []byte) error {
 		entry.mu.Lock()
 		app, closed := entry.app, entry.closed
 		windows := make([]*nativeWindow, 0, len(entry.windows))

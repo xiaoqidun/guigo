@@ -36,12 +36,15 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Windows宿主保留资源来源、池化缓冲上限、属性窗口定时标识、无响应探测超时与DPI感知常量
+// Windows宿主保留资源来源、池化缓冲上限、定时器与自定义消息标识、无响应探测超时与DPI感知常量
 const (
 	resourceOrigin                       = "https://guigo.localhost"
 	maxPooledWideCap                     = 2 << 20
 	maxPooledUTF8Cap                     = 2 << 20
 	printerPropsTimerID                  = 0x5001
+	moveNotifyTimerID                    = 0x5003
+	moveNotifyMsg                        = 0x8004
+	moveNotifyInterval                   = 16 * time.Millisecond
 	closeProbeTimeout                    = 500 * time.Millisecond
 	dpiAwarenessContextSystemAware       = ^uintptr(1)
 	dpiAwarenessContextPerMonitorAware   = ^uintptr(2)
@@ -342,12 +345,17 @@ type nativeWindow struct {
 	dragRgnRects         []rect
 	dragRgnScratch       []rect
 	cachedTitleHeight    int32
+	cachedRawTitleHeight int32
 	cachedTitleBorder    int32
 	cachedTitleOffset    int32
 	cachedButtonsRect    rect
+	cachedButtonsWidth   int32
 	cachedButtonRects    [4]rect
 	cachedButtonsExact   bool
 	cachedButtonsRetried bool
+	moveNotifyPending    bool
+	moveNotifyTimerArmed bool
+	lastMoveNotify       time.Time
 	titleBarMu           sync.RWMutex
 	titleBarSnapshot     TitleBarInfo
 	titleBarSnapshotSet  bool
@@ -427,16 +435,6 @@ type webMessageQueue struct {
 	notify  chan struct{}
 	closed  bool
 	started bool
-}
-
-// eventFlusher 管理窗口专属后台事件批合并与UTF16预编码工作Goroutine，仅允许单批在途进入STA
-type eventFlusher struct {
-	mu      sync.Mutex
-	notify  chan struct{}
-	posted  chan struct{}
-	stop    chan struct{}
-	started bool
-	closed  bool
 }
 
 // appendWide 过滤空字符并将UTF8字符串编码为以零结尾的UTF16切片追加至目标缓冲
@@ -621,7 +619,7 @@ func wideIsLocalOrigin(p *uint16) bool {
 	return localURL(windows.UTF16PtrToString(p))
 }
 
-// decodeWidePtrToUTF8 将以零结尾的UTF16指针解码追加到复用UTF8字节缓冲
+// decodeWidePtrToUTF8 将以零结尾的UTF16指针解码追加到复用UTF8字节缓冲，热路径8×uint16批量展开ASCII
 // 入参: dst 复用目标缓冲, p 以零结尾的UTF16指针
 // 返回: []byte 解码后的UTF8切片
 func decodeWidePtrToUTF8(dst []byte, p *uint16) []byte {
@@ -641,6 +639,36 @@ func decodeWidePtrToUTF8(dst []byte, p *uint16) []byte {
 		out = make([]byte, 0, n)
 	}
 	for i := 0; i < len(src); {
+		if i+8 <= len(src) {
+			if cap(out)-len(out) < 8 {
+				grown := make([]byte, len(out), max(cap(out)*2, len(out)+len(src)-i))
+				copy(grown, out)
+				out = grown
+			}
+			for i+8 <= len(src) && len(out)+8 <= cap(out) {
+				s8 := src[i : i+8]
+				c0, c1, c2, c3 := s8[0], s8[1], s8[2], s8[3]
+				c4, c5, c6, c7 := s8[4], s8[5], s8[6], s8[7]
+				if (c0|c1|c2|c3|c4|c5|c6|c7)&0xff80 != 0 {
+					break
+				}
+				pos := len(out)
+				out = out[:pos+8]
+				d8 := out[pos : pos+8]
+				d8[0] = byte(c0)
+				d8[1] = byte(c1)
+				d8[2] = byte(c2)
+				d8[3] = byte(c3)
+				d8[4] = byte(c4)
+				d8[5] = byte(c5)
+				d8[6] = byte(c6)
+				d8[7] = byte(c7)
+				i += 8
+			}
+			if i >= len(src) {
+				break
+			}
+		}
 		c := src[i]
 		if c < 0x80 {
 			out = append(out, byte(c))
@@ -1013,16 +1041,16 @@ func newScalarCallback(iid string, fn func(uintptr, uintptr) uintptr) (*comCallb
 	return c, p
 }
 
-// buildWindowsBridgeScript 构造带随机凭据隔离、动态挂起上限与直通白名单的Windows文档初始化脚本
-// 入参: token 仅向顶层宿主页面注入的随机凭据, dropEnabled 是否启用文件拖放桥接, maxPending 挂起调用上限, directCalls 享有独立待处理余量的直通调用名
+// buildWindowsBridgeScript 构造带随机凭据隔离的Windows文档初始化脚本
+// 入参: token 仅向顶层宿主页面注入的随机凭据, dropEnabled 是否启用文件拖放桥接
 // 返回: string 文档初始化脚本
-func buildWindowsBridgeScript(token string, dropEnabled bool, maxPending int, directCalls []string) string {
+func buildWindowsBridgeScript(token string, dropEnabled bool) string {
 	encoded := bridgeScriptQuoted(token)
 	drop := "false"
 	if dropEnabled {
 		drop = "true"
 	}
-	return bridgeScript(maxPending, directCalls,
+	return bridgeScript(
 		`if (location.origin !== "`+resourceOrigin+`" || window !== window.top) return;`,
 		`const bridgeToken = `+encoded+`;`,
 		`const dropEnabled = `+drop+`;`,
@@ -1491,8 +1519,16 @@ func windowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 			n.resizeForSize(wparam)
 			return 0
 		case 3:
-			if n.controller != nil {
-				com0(n.controller, 23)
+			n.scheduleMoveNotify()
+		case moveNotifyMsg:
+			if n.moveNotifyPending {
+				n.flushMoveNotify()
+			}
+			return 0
+		case 0x0113:
+			if wparam == moveNotifyTimerID {
+				n.flushMoveNotify()
+				return 0
 			}
 		case 6:
 			if wparam&0xffff != 0 && a.options.Instance != nil {
@@ -2525,45 +2561,6 @@ func (q *webMessageQueue) close() {
 	}
 }
 
-// wake 非阻塞唤醒后台事件批编码Goroutine并按需拉起专属循环
-// 入参: run 后台事件编码循环
-// 返回: error 已关闭返回ErrClosed
-func (f *eventFlusher) wake(run func(notify, posted, stop chan struct{})) error {
-	f.mu.Lock()
-	if f.closed {
-		f.mu.Unlock()
-		return ErrClosed
-	}
-	if !f.started {
-		f.started = true
-		f.notify = make(chan struct{}, 1)
-		f.posted = make(chan struct{}, 1)
-		f.stop = make(chan struct{})
-		go run(f.notify, f.posted, f.stop)
-	}
-	select {
-	case f.notify <- struct{}{}:
-	default:
-	}
-	f.mu.Unlock()
-	return nil
-}
-
-// close 停止并唤醒后台事件批编码Goroutine退出
-func (f *eventFlusher) close() {
-	f.mu.Lock()
-	if f.closed {
-		f.mu.Unlock()
-		return
-	}
-	f.closed = true
-	stop := f.stop
-	f.mu.Unlock()
-	if stop != nil {
-		close(stop)
-	}
-}
-
 // createController 在环境与Win32窗口双双就绪后异步创建WebView2控制器并执行setup
 // 入参: ctx 创建上下文
 func (n *nativeWindow) createController(ctx context.Context) {
@@ -2803,6 +2800,7 @@ func (n *nativeWindow) destroy() {
 		n.contentRgnDeferred = false
 		n.dragRgnDeferred = false
 		n.clearTitleBarRecheckTimer()
+		n.clearMoveNotifyTimer()
 		if n.app.options.AppID != "" {
 			_ = n.setAppID("")
 		}
@@ -2898,6 +2896,7 @@ func (n *nativeWindow) hide() error {
 		n.contentRgnDeferred = false
 		n.dragRgnDeferred = false
 		n.clearTitleBarRecheckTimer()
+		n.clearMoveNotifyTimer()
 		procShowWindow.Call(n.hwnd, 0)
 	})
 }
@@ -3011,7 +3010,7 @@ func (n *nativeWindow) postWebMessage(msg []uint16) error {
 	return hresult(hr)
 }
 
-// enqueueReply 将已编码的RPC响应压入窗口微批合包队列并按需唤醒后台预编码循环
+// enqueueReply 将已编码的RPC响应压入窗口微批合包队列（小回复写入连续环形字节Arena）并按需唤醒后台预编码循环
 // 入参: generation 页面代际, jb 池化JSON编码缓冲, raw 已编码JSON字节, cancelQueue 失败待取消调用队列, cancelID 失败待取消调用标识
 func (n *nativeWindow) enqueueReply(generation uint64, jb *jsonBuffer, raw []byte, cancelQueue *callQueue, cancelID string) {
 	if n.closed.Load() {
@@ -3021,21 +3020,8 @@ func (n *nativeWindow) enqueueReply(generation uint64, jb *jsonBuffer, raw []byt
 		}
 		return
 	}
-	item := replyItem{generation: generation, cancelQueue: cancelQueue, cancelID: cancelID}
-	if len(raw) <= replyCopyThreshold {
-		copied := make([]byte, len(raw))
-		copy(copied, raw)
-		releaseJSONBuffer(jb)
-		item.raw = copied
-	} else {
-		item.raw = raw
-		item.jb = jb
-	}
-	needWake, ok := n.replies.push(item)
+	needWake, ok := n.replies.pushBytes(generation, jb, raw, cancelQueue, cancelID)
 	if !ok {
-		if item.jb != nil {
-			releaseJSONBuffer(item.jb)
-		}
 		if cancelQueue != nil {
 			cancelQueue.remove(cancelID)
 		}
@@ -3094,7 +3080,7 @@ func (n *nativeWindow) flushReplies(notify, posted, stop chan struct{}) {
 			jb, raw := buildReplyBatchBuffer(batch)
 			msgBuf := acquireWideBytes(raw)
 			releaseJSONBuffer(jb)
-			releaseReplyItems(batch, false)
+			n.replies.releaseBatch(batch, false)
 			if err := n.enqueueCleanup(func() {
 				defer releaseWideBuffer(msgBuf)
 				defer signalPosted()
@@ -3215,7 +3201,13 @@ func (n *nativeWindow) handleWebMessage(item webMessageItem) {
 			n.postEnvelopeAsync(item.generation, envelope{ID: message.ID, Type: "upload"}, calls, message.ID)
 			return
 		}
-		go n.runWebMessageCall(calls, call, item.generation, message.ID)
+		globalCallWorkers.submit(callWork{
+			run:        n.runWebMessageCall,
+			calls:      calls,
+			call:       call,
+			generation: item.generation,
+			id:         message.ID,
+		})
 	}
 }
 
@@ -3287,7 +3279,7 @@ func (n *nativeWindow) wakeEvents() error {
 
 // emit 非阻塞将已编码事件入队并合并唤醒后台事件编码循环
 // 入参: raw 已编码事件项字节
-// 返回: error 队列上限或关闭错误
+// 返回: error 关闭错误
 func (n *nativeWindow) emit(raw []byte) error {
 	if n.isClosed() {
 		return ErrClosed
@@ -3307,39 +3299,14 @@ func (n *nativeWindow) emit(raw []byte) error {
 	return err
 }
 
-// emitContext 带上下文背压将已编码事件入队并在队满时等待排空
-// 入参: ctx 等待上下文, raw 已编码事件项字节
+// emitContext 带上下文将已编码事件入队并合并唤醒后台事件编码循环
+// 入参: ctx 调用上下文, raw 已编码事件项字节
 // 返回: error 上下文取消或关闭错误
 func (n *nativeWindow) emitContext(ctx context.Context, raw []byte) error {
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if n.isClosed() {
-			return ErrClosed
-		}
-		needWake, waitCh, err := n.events.pushOrWait(raw)
-		if needWake {
-			if wakeErr := n.wakeEvents(); wakeErr != nil {
-				n.events.clearScheduled()
-				if errors.Is(wakeErr, ErrClosed) {
-					return ErrClosed
-				}
-				return wakeErr
-			}
-		}
-		if err == nil {
-			return nil
-		}
-		if !errors.Is(err, ErrEventQueueFull) {
-			return err
-		}
-		select {
-		case <-waitCh:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	return n.emit(raw)
 }
 
 // setTitle 设置原生标题
@@ -3496,6 +3463,54 @@ func (n *nativeWindow) syncDPI() bool {
 	return true
 }
 
+// clearMoveNotifyTimer 停止并清除WM_MOVE节流合并定时器及待通知标记
+func (n *nativeWindow) clearMoveNotifyTimer() {
+	n.moveNotifyPending = false
+	if !n.moveNotifyTimerArmed {
+		return
+	}
+	n.moveNotifyTimerArmed = false
+	if n.hwnd != 0 {
+		procKillTimer.Call(n.hwnd, moveNotifyTimerID)
+	}
+}
+
+// flushMoveNotify 立即执行合并后的NotifyParentWindowPositionChanged并清除节流状态
+func (n *nativeWindow) flushMoveNotify() {
+	n.clearMoveNotifyTimer()
+	if n.controller == nil || n.closed.Load() {
+		return
+	}
+	com0(n.controller, 23)
+	n.lastMoveNotify = time.Now()
+}
+
+// scheduleMoveNotify 合并并按帧节流WM_MOVE触发的WebView2父窗口位置变更通知，拖拽期间以16ms上限合批
+func (n *nativeWindow) scheduleMoveNotify() {
+	if n.controller == nil || n.hwnd == 0 {
+		return
+	}
+	if !n.titleBarInSizeMove && !n.moveNotifyTimerArmed && (n.lastMoveNotify.IsZero() || time.Since(n.lastMoveNotify) >= moveNotifyInterval) {
+		if n.moveNotifyPending {
+			return
+		}
+		n.moveNotifyPending = true
+		if ok, _, _ := procPostMessageW.Call(n.hwnd, moveNotifyMsg, 0, 0); ok == 0 {
+			n.flushMoveNotify()
+		}
+		return
+	}
+	n.moveNotifyPending = true
+	if n.moveNotifyTimerArmed {
+		return
+	}
+	if id, _, _ := procSetTimer.Call(n.hwnd, moveNotifyTimerID, uintptr(moveNotifyInterval/time.Millisecond), 0); id != 0 {
+		n.moveNotifyTimerArmed = true
+		return
+	}
+	n.flushMoveNotify()
+}
+
 // syncControllerBounds 按当前宿主客户区同步WebView2视口尺寸并通知父窗口位置变更
 func (n *nativeWindow) syncControllerBounds() {
 	if n.controller == nil || n.hwnd == 0 {
@@ -3512,7 +3527,7 @@ func (n *nativeWindow) syncControllerBounds() {
 	}
 	procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&r)))
 	com1(n.controller, 6, uintptr(unsafe.Pointer(&r)))
-	com0(n.controller, 23)
+	n.flushMoveNotify()
 }
 
 // sizeChangeNeedsRecheck 判断WM_SIZE状态码是否涉及最大化或还原切换而需复测标题栏
@@ -3734,7 +3749,7 @@ func (n *nativeWindow) setup(createCtx context.Context) error {
 			n.pageCancel()
 		}
 		n.pageCtx, n.pageCancel = context.WithCancel(n.ctx)
-		n.calls = newCallQueue(n.pageCtx, n.options.MaxConcurrentCalls, n.options.DirectCalls)
+		n.calls = newCallQueue(n.pageCtx)
 		n.ready = false
 		n.events.setReady(false)
 		n.markResponsive()
@@ -3947,8 +3962,7 @@ func (n *nativeWindow) setup(createCtx context.Context) error {
 		return 0
 	})
 	defer releaseCallback(completedObj)
-	_, maxPending := resolveCallLimits(n.options.MaxConcurrentCalls)
-	script := buildWindowsBridgeScript(n.bridgeToken, n.options.OnDrop != nil, maxPending, n.options.DirectCalls)
+	script := buildWindowsBridgeScript(n.bridgeToken, n.options.OnDrop != nil)
 	return hresult(com(n.webview, 27, uintptr(unsafe.Pointer(wide(script))), completed))
 }
 
